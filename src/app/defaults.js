@@ -22,6 +22,11 @@ export const defaults = {
   // keiser bike options
   keiserAddress: undefined,      // optional MAC filter for Keiser discovery
   keiserEquipmentId: undefined,  // optional Keiser equipment ID (0-200) filter; survives MAC rotation
+
+  // generic FTMS bike options
+  ftmsAddress: undefined,        // optional MAC filter; otherwise any FTMS advertiser
+  ftmsIdleTimeout: 600,          // seconds without pedalling before releasing the bike
+  ftmsConsoleSleep: 240,         // seconds the console stays awake once released (SP900: ~238s measured)
   
 
   // peloton bike options

@@ -144,7 +144,8 @@ Common options:
 
 | Option | Purpose |
 | --- | --- |
-| `bike` | Select a fixed profile such as `flywheel`, `peloton`, `ic4`, `ic5`, `ic8`, `keiser`, `bot`, or `autodetect`. |
+| `bike` | Select a fixed profile such as `flywheel`, `peloton`, `ic4`, `ic5`, `ic8`, `ftms`, `keiser`, `bot`, or `autodetect`. |
+| `ftmsAddress` | Pin the `ftms` profile to one bike by MAC address. |
 | `defaultBike` | Fallback profile when autodetect does not find a supported bike. |
 | `serverName` | Bluetooth advertisement name shown to training apps. |
 | `bikeReceiveTimeout` | Seconds without bike telemetry before the outputs report zero (`0` disables). |
@@ -170,6 +171,7 @@ Most users can leave the defaults in place and rely on autodetection.
 | Schwinn 290 recumbent | Bluetooth LE FTMS | Auto-detected through the IC4-compatible FTMS profile. Unverified: no capture from a real 290 has been validated yet. |
 | Keiser M Series (M3i, M3i-TBT, M3iX) | Bluetooth broadcast | Select by MAC address or by a unique console equipment ID; use `keiserEquipmentId` for rotating MAC addresses. |
 | LifeFitness IC5 | Bluetooth LE | Uses the FTMS profile and reports native power when the console publishes it. IC5-specific power estimation is not implemented. |
+| Abilica SP900 (iConsole+) and other standard FTMS bikes | Bluetooth LE FTMS | `ftms` profile. iConsole+ consoles are auto-detected; for other FTMS bikes set `"bike": "ftms"` (add `ftmsAddress` if several FTMS devices are nearby). An idle bike is released after `ftmsIdleTimeout` seconds so its console can sleep. |
 
 Known limitations:
 
