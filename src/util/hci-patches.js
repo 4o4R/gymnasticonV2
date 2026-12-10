@@ -111,3 +111,92 @@ export function patchPeripheralMainHandle(hci) {
     return result;
   };
 }
+
+// noble asks for a 7.5-15 ms interval on links it opens. On a single radio that also serves a
+// Garmin (150 ms supervision timeout) the controller misses the Garmin's slots and drops it.
+// The bike only notifies at ~2 Hz, so request 30-50 ms instead.
+const LE_CREATE_CONN = [0x01, 0x0d, 0x20, 0x19];
+const CONN_INTERVAL_MIN = 0x0018; // 30 ms (1.25 ms units)
+const CONN_INTERVAL_MAX = 0x0028; // 50 ms
+
+export function patchCentralConnInterval(hci) {
+  const socket = hci?._socket;
+  if (!socket || typeof socket.write !== 'function' || socket.__gymnasticonConnIntervalPatched) {
+    return;
+  }
+  const originalWrite = socket.write.bind(socket);
+  socket.write = (data) => {
+    if (Buffer.isBuffer(data) && data.length === 29 && LE_CREATE_CONN.every((b, i) => data[i] === b)) {
+      data = Buffer.from(data);
+      data.writeUInt16LE(CONN_INTERVAL_MIN, 17);
+      data.writeUInt16LE(CONN_INTERVAL_MAX, 19);
+    }
+    return originalWrite(data);
+  };
+  socket.__gymnasticonConnIntervalPatched = true;
+}
+
+// The peripheral link is opened by the Garmin, which picks a 150 ms supervision timeout; sharing
+// the radio with the bike link, it still drops occasionally. Ask it for the same 30-50 ms interval
+// and a 4 s timeout (L2CAP Connection Parameter Update Request), and log what it uses.
+const L2CAP_SIGNALING_CID = 0x0005;
+const CONN_PARAM_UPDATE_REQ = 0x12;
+const CONN_PARAM_UPDATE_RSP = 0x13;
+const SUPERVISION_TIMEOUT = 400; // 4 s (10 ms units)
+const CONN_PARAM_REQUEST_DELAY_MS = 3000; // after the central's GATT discovery
+
+export function buildConnParamUpdateRequest(identifier) {
+  const req = Buffer.alloc(12);
+  req.writeUInt8(CONN_PARAM_UPDATE_REQ, 0);
+  req.writeUInt8(identifier, 1);
+  req.writeUInt16LE(8, 2);
+  req.writeUInt16LE(CONN_INTERVAL_MIN, 4);
+  req.writeUInt16LE(CONN_INTERVAL_MAX, 6);
+  req.writeUInt16LE(0, 8);
+  req.writeUInt16LE(SUPERVISION_TIMEOUT, 10);
+  return req;
+}
+
+export function patchPeripheralLink(hci, {log = console.log, delayMs = CONN_PARAM_REQUEST_DELAY_MS} = {}) {
+  if (!hci || typeof hci.on !== 'function' || hci.__gymnasticonPeripheralLinkPatched) {
+    return;
+  }
+  hci.__gymnasticonPeripheralLinkPatched = true;
+
+  let identifier = 0;
+  let peripheralHandle = null;
+  let timer = null;
+  hci.on('leConnComplete', (status, handle, role, _addressType, address, interval, latency, timeout) => {
+    if (status !== 0 || role !== 1) {
+      return;
+    }
+    peripheralHandle = handle;
+    log(`[ble-link] central ${address} connected: interval=${interval}ms latency=${latency} timeout=${timeout}ms`);
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (peripheralHandle !== handle || typeof hci.queueAclDataPkt !== 'function') {
+        return;
+      }
+      identifier = (identifier % 255) + 1;
+      hci.queueAclDataPkt(handle, L2CAP_SIGNALING_CID, buildConnParamUpdateRequest(identifier));
+    }, delayMs);
+    timer.unref?.();
+  });
+  hci.on('leConnUpdateComplete', (status, handle, interval, latency, timeout) => {
+    if (handle === peripheralHandle) {
+      log(`[ble-link] central link updated: status=${status} interval=${interval}ms latency=${latency} timeout=${timeout}ms`);
+    }
+  });
+  hci.on('aclDataPkt', (handle, cid, data) => {
+    if (handle === peripheralHandle && cid === L2CAP_SIGNALING_CID && data?.[0] === CONN_PARAM_UPDATE_RSP && data.length >= 6) {
+      log(`[ble-link] central ${data.readUInt16LE(4) === 0 ? 'accepted' : 'rejected'} the connection parameter request`);
+    }
+  });
+  hci.on('disconnComplete', (handle, reason) => {
+    if (handle === peripheralHandle) {
+      peripheralHandle = null;
+      clearTimeout(timer);
+      log(`[ble-link] central disconnected: reason=0x${reason.toString(16).padStart(2, '0')}`);
+    }
+  });
+}

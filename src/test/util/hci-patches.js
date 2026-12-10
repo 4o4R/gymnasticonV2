@@ -1,5 +1,6 @@
 import test from '../support/tape.js';
-import {patchHciFilterSize, patchCentralAttRequests, patchCompleteLocalName, patchPeripheralMainHandle} from '../../util/hci-patches.js';
+import {EventEmitter} from 'events';
+import {patchHciFilterSize, patchCentralAttRequests, patchCompleteLocalName, patchPeripheralMainHandle, patchCentralConnInterval, patchPeripheralLink} from '../../util/hci-patches.js';
 
 function fakeHci() {
   const written = [];
@@ -95,5 +96,48 @@ test('patchPeripheralMainHandle() keeps bleno tracking the central, not noble\'s
   t.equal(hci._mainHandle, 65, 'the watch link is adopted');
   hci.processLeConnComplete(0, connComplete(66, 0));
   t.equal(hci._mainHandle, 65, 'a bike reconnect does not steal the handle');
+  t.end();
+});
+
+test('patchCentralConnInterval() rewrites LE Create Connection to a 30-50 ms interval', t => {
+  const hci = fakeHci();
+  patchCentralConnInterval(hci);
+  // Captured from noble: 7.5-15 ms interval, 2 s supervision timeout.
+  const createConn = Buffer.from('010d20196000300000018026c601dfe00006000c000000c80004000600', 'hex');
+  hci._socket.write(createConn);
+  const sent = hci.written[0];
+  t.equal(sent.readUInt16LE(17), 0x18, 'min interval 30 ms');
+  t.equal(sent.readUInt16LE(19), 0x28, 'max interval 50 ms');
+  t.equal(sent.subarray(0, 17).toString('hex'), createConn.subarray(0, 17).toString('hex'), 'address and scan params untouched');
+  t.equal(sent.subarray(21).toString('hex'), createConn.subarray(21).toString('hex'), 'latency and timeouts untouched');
+  t.equal(createConn.readUInt16LE(17), 0x06, 'caller buffer not mutated');
+  hci._socket.write(Buffer.from('010c20020001', 'hex'));
+  t.equal(hci.written[1].toString('hex'), '010c20020001', 'other commands pass through');
+  t.end();
+});
+
+function fakeLinkHci() {
+  const hci = new EventEmitter();
+  hci.queued = [];
+  hci.queueAclDataPkt = (handle, cid, data) => hci.queued.push({handle, cid, data});
+  return hci;
+}
+
+test('patchPeripheralLink() asks the central for a 30-50 ms interval and 4 s timeout', async t => {
+  const hci = fakeLinkHci();
+  const logs = [];
+  patchPeripheralLink(hci, {log: (m) => logs.push(m), delayMs: 5});
+  hci.emit('leConnComplete', 0, 64, 0, 'random', 'bike', 30, 0, 2000);
+  hci.emit('leConnComplete', 0, 65, 1, 'random', 'garmin', 7.5, 0, 150);
+  await new Promise(r => setTimeout(r, 20));
+  t.equal(hci.queued.length, 1, 'one request, only for the central link');
+  const {handle, cid, data} = hci.queued[0];
+  t.equal(handle, 65);
+  t.equal(cid, 5, 'L2CAP signaling channel');
+  t.equal(data.toString('hex'), '1201080018002800000090' + '01', 'conn param update request');
+  hci.emit('aclDataPkt', 65, 5, Buffer.from('130106000000', 'hex'));
+  hci.emit('disconnComplete', 65, 0x08);
+  t.ok(logs.some(l => l.includes('accepted')), 'logs the response');
+  t.ok(logs.some(l => l.includes('reason=0x08')), 'logs the disconnect reason');
   t.end();
 });

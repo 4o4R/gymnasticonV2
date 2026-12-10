@@ -489,6 +489,7 @@ const entries = [];
 for (const adapter of ['hci0', 'hci1']) entries.push({adapter, server: await createServer(adapter), createServer: () => createServer(adapter)});
 const multi = new MultiBleServer(entries, {log() {}, warn() {}, error() {}}, {startupTimeoutMs: 50});
 const socket = server => server.bleno._bindings._hci._socket;
+const commands = server => socket(server).writes.filter(buffer => buffer[0] === 1).length; // ACL data (e.g. a link parameter request) is not a command
 const measurement = server => server.cpsService.characteristics[0];
 const connect = (server, handle, role = 1) => socket(server).emit('data', Buffer.from([
   4, 62, 19, 1, 0, handle & 255, handle >> 8, role, 0, 6, 5, 4, 3, 2, 1, 24, 0, 0, 0, 200, 0, 0,
@@ -517,7 +518,7 @@ try {
   assert.strictEqual(healthy.bleno._bindings._handle, 30);
   assert.strictEqual(healthy.connectionCount, 1);
   assert.strictEqual(measurement(healthy).updateValueCallback, subscription);
-  const healthyWrites = socket(healthy).writes.length;
+  const healthyWrites = commands(healthy);
   radioUp.set(1, true); await pause(1100);
   assert.strictEqual(await multi.recover(), true);
   assert.strictEqual(multi.degraded, false, 'a late adapter joins without a bike reconnect');
@@ -546,7 +547,7 @@ try {
   assert.strictEqual(socket(old).writes.length, oldWrites, 'late commands cannot touch a replacement');
   assert.strictEqual(old.bleno._bindings._hci.listenerCount('leAdvertiseEnableSet'), 1, 'retirement removes the pending restart observer');
   assert.strictEqual(entries[0].server, healthy);
-  assert.strictEqual(socket(healthy).writes.length, healthyWrites, 'healthy connected mirror receives no recovery commands');
+  assert.strictEqual(commands(healthy), healthyWrites, 'healthy connected mirror receives no recovery commands');
   assert.strictEqual(healthy.connectionCount, 1);
   assert.strictEqual(measurement(healthy).updateValueCallback, subscription);
   await multi.stop();
