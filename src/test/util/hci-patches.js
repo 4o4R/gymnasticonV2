@@ -1,5 +1,5 @@
 import test from '../support/tape.js';
-import {patchHciFilterSize, patchCompleteLocalName} from '../../util/hci-patches.js';
+import {patchHciFilterSize, patchCentralAttRequests, patchCompleteLocalName} from '../../util/hci-patches.js';
 
 function fakeHci() {
   const written = [];
@@ -37,5 +37,36 @@ test('patchCompleteLocalName() turns bleno\'s shortened scan-response name into 
   t.equal(sent[0].adv.toString('hex'), '020106' + complete, 'and in the advertisement');
   gap.startAdvertisingWithEIRData(Buffer.from('020106', 'hex'), Buffer.from('0308abcd', 'hex'));
   t.equal(sent[1].scan.toString('hex'), '0308abcd', 'explicit EIR payloads pass through');
+  t.end();
+});
+
+function fakeGattClass() {
+  class Gatt {
+    constructor() { this.sent = []; this.handled = []; this._currentCommand = null; }
+    onAclStreamData(cid, data) { this.handled.push(data.toString('hex')); }
+    writeAtt(data) { this.sent.push(data.toString('hex')); }
+    errorResponse(opcode, handle, status) { return Buffer.from([0x01, opcode, handle & 0xff, handle >> 8, status]); }
+  }
+  return Gatt;
+}
+
+test('patchCentralAttRequests() answers peer requests on noble links in multi-role mode', t => {
+  const previous = process.env.NOBLE_MULTI_ROLE;
+  process.env.NOBLE_MULTI_ROLE = '1';
+  try {
+    const Gatt = fakeGattClass();
+    patchCentralAttRequests(Gatt);
+    const gatt = new Gatt();
+    gatt.onAclStreamData(4, Buffer.from('02f700', 'hex'));
+    t.equal(gatt.sent[0], '030001', 'MTU request answered with 256');
+    gatt.onAclStreamData(4, Buffer.from('0a0300', 'hex'));
+    t.equal(gatt.sent[1], '010a000006', 'other requests get REQ_NOT_SUPP');
+    gatt.onAclStreamData(4, Buffer.from('1b0300aa', 'hex'));
+    gatt.onAclStreamData(4, Buffer.from('520300aa', 'hex'));
+    t.deepEqual(gatt.handled, ['1b0300aa', '520300aa'], 'notifications and commands reach noble');
+  } finally {
+    if (previous === undefined) delete process.env.NOBLE_MULTI_ROLE;
+    else process.env.NOBLE_MULTI_ROLE = previous;
+  }
   t.end();
 });
