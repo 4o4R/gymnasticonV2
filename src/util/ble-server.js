@@ -3,6 +3,7 @@ import util from 'util';
 
 import { resolveStartupTimeout, STARTUP_TIMEOUT_CODE, waitForPoweredOn } from './ble-startup.js';
 import {stopBluetoothStack} from './bluetooth-shutdown.js';
+import {monotonicMs} from './time.js';
 
 /**
  * Bluetooth LE GATT server helper built on top of bleno.
@@ -46,7 +47,7 @@ export class BleServer extends EventEmitter {
   get needsRecovery() {
     const health = this.bleno.__gymnasticonAdvertising;
     return this.radioLost || Boolean(health?.error) ||
-      (health?.restartAt != null && Date.now() - health.restartAt >= this.startupTimeoutMs);
+      (health?.restartAt != null && monotonicMs() - health.restartAt >= this.startupTimeoutMs);
   }
 
   get healthy() {

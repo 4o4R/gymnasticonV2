@@ -5,6 +5,7 @@ import {loadDependency, toDefaultExport} from './optional-deps.js';
 import {normalizeAdapterId} from './adapter-id.js';
 import {captureBluetoothInitialization, stopBluetoothStack} from './bluetooth-shutdown.js';
 import {patchCompleteLocalName} from './hci-patches.js';
+import {monotonicMs} from './time.js';
 
 const requireFromWrapper = createRequire(import.meta.url);
 const BLENO_REQUEST = '@abandonware/bleno';
@@ -52,7 +53,7 @@ function guardSharedAdapter(bleno) {
     // A new attempt supersedes any earlier complaint: only the latest
     // acknowledgement, or its absence, describes the current advertiser.
     health.error = null;
-    health.restartAt = Date.now();
+    health.restartAt = monotonicMs();
     onComplete = status => {
       onComplete = null;
       health.restartAt = null;

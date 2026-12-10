@@ -1,4 +1,5 @@
 import { EventEmitter } from 'events';
+import { monotonicMs } from './time.js';
 
 export class HealthMonitor extends EventEmitter {
   constructor(checkInterval = 5000) {
@@ -37,13 +38,13 @@ export class HealthMonitor extends EventEmitter {
   recordMetric(name, value) {
     this.metrics.set(name, {
       value,
-      timestamp: Date.now(),
+      timestamp: monotonicMs(),
       staleEmitted: false
     });
   }
 
   checkHealth() {
-    const now = Date.now();
+    const now = monotonicMs();
     for (const [name, metric] of this.metrics) {
       const stale = now - metric.timestamp > this.checkInterval * 2;
       // Teaching note: emit 'stale' only on the transition into staleness, and
