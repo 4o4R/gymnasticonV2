@@ -119,7 +119,7 @@ export class App {
     if (this.antEnabled) { // Only create ANT+ resources when needed to avoid probing hardware unnecessarily.
       this.antStick = createAntStick(); // Create the ANT+ stick interface (falls back to stubs during development).
       this.antStickClosed = false; // Track whether we have manually closed the stick to avoid double-close errors.
-      this.antServer = new AntServer(this.antStick, { deviceId: opts.antDeviceId }); // ANT+ Bicycle Power broadcaster using gd-ant-plus APIs.
+      this.antServer = new AntServer(this.antStick, { deviceId: opts.antDeviceId }); // ANT+ Bicycle Power + Speed/Cadence broadcaster using gd-ant-plus APIs.
     } else {
       this.antStick = null; // Mark hardware resources as absent when ANT+ broadcasting is disabled.
       this.antStickClosed = true; // Treat the stick as already closed so stopAnt does nothing.
@@ -1518,7 +1518,8 @@ export class App {
 
     const circumference = this.speedOptions.circumferenceM || defaults.speedFallback.circumferenceM; // Pull the wheel circumference to map speed to revolutions.
     const safeSpeed = Number.isFinite(speed) ? Math.max(0, speed) : 0; // Guard against bogus speed readings.
-    const wheelIncrement = circumference > 0 ? (safeSpeed / circumference) * dt : 0; // Convert linear speed back to wheel revolutions.
+    const wheelRevsPerSecond = circumference > 0 ? safeSpeed / circumference : 0; // Wheel rotation rate implied by this sample's speed.
+    const wheelIncrement = wheelRevsPerSecond * dt; // Convert linear speed back to wheel revolutions.
     this.kinematics.wheelRevolutions += wheelIncrement; // Accumulate wheel revolutions for the CSC service.
     this.kinematics.wheelRevolutions %= 0x100000000; // Apply 32-bit wrap so the counter mirrors BLE behavior.
 
@@ -1531,7 +1532,21 @@ export class App {
       this.kinematics.lastCrankEventTimestamp = now;
     }
     if (nextWheelRevolutions !== this.wheel.revolutions) {
-      this.kinematics.lastWheelEventTimestamp = now;
+      // Teaching note: receivers compute speed as (revolutions x circumference)
+      // / (time between "last wheel event" stamps). Stamping the sample arrival
+      // time made that ratio swing with whole-revolution rounding and BLE
+      // delivery jitter (e.g. 3 or 4 revs per ~1 s sample read as 23/30/38 km/h
+      // at a steady 30 km/h). Instead, back-date the stamp to when the
+      // accumulator actually crossed the last whole revolution at this
+      // sample's rate, so any two stamps reproduce the bike's speed exactly.
+      const fractionPastLastRevolution = this.kinematics.wheelRevolutions - Math.floor(this.kinematics.wheelRevolutions);
+      const secondsSinceLastRevolution = wheelRevsPerSecond > 0 ? fractionPastLastRevolution / wheelRevsPerSecond : 0;
+      // The crossing happened inside this sample's window, so never stamp it
+      // before the previous sample or the previous wheel event.
+      this.kinematics.lastWheelEventTimestamp = Math.max(
+        now - Math.min(secondsSinceLastRevolution, dt),
+        this.kinematics.lastWheelEventTimestamp,
+      );
     }
 
     this.crank = { // Build the BLE-friendly crank snapshot (16-bit revolutions + last event timestamp in seconds).
@@ -1551,8 +1566,8 @@ export class App {
       this.server.updatePower({ power: this.power, cadence: this.currentCadence, crank: this.crank }); // Send Cycling Power measurements including crank events.
       this.server.updateCsc({ wheel: this.wheel, crank: this.crank }); // Send CSC measurements with cumulative wheel/crank counters.
     }
-    if (this.antServer?.isRunning) { // Forward to ANT+ bicycle power profile when broadcasting is active.
-      this.antServer.updateMeasurement({ power: this.power, cadence: this.currentCadence });
+    if (this.antServer?.isRunning) { // Forward to ANT+ bicycle power and speed/cadence profiles when broadcasting is active.
+      this.antServer.updateMeasurement({ power: this.power, cadence: this.currentCadence, crank: this.crank, wheel: this.wheel });
     }
   }
 

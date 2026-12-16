@@ -106,7 +106,11 @@ test('App.integrateKinematics() keeps CSC event timestamps stable until revoluti
     t.ok(app.crank.revolutions > 0, 'crank revolutions advance when cadence is positive');
     t.ok(app.wheel.revolutions > 0, 'wheel revolutions advance when speed is positive');
     t.equal(app.crank.timestamp, 111, 'crank timestamp moves to the sample time when a crank revolution occurs');
-    t.equal(app.wheel.timestamp, 111, 'wheel timestamp moves to the sample time when a wheel revolution occurs');
+    // 8 m/s on a 2.1 m wheel is 3.8095 rev/s, so 1 s ends 0.8095 rev past
+    // revolution 3: that revolution happened 0.8095 / 3.8095 s before 111.
+    t.equal(app.wheel.revolutions, 3, 'whole wheel revolutions are reported');
+    t.ok(Math.abs(app.wheel.timestamp - (111 - 0.8095238 / 3.8095238)) < 1e-6,
+      `wheel timestamp marks when the last whole revolution happened (got ${app.wheel.timestamp})`);
   } finally {
     destroyTestApp(app);
   }
@@ -644,6 +648,39 @@ test('App.onPedalStroke() converts simulated milliseconds into seconds for CSC i
     t.ok(wheelDelta > 0 && wheelDelta < 1, `wheel delta stays sub-revolution (got ${wheelDelta})`);
   } finally {
     app.pingInterval.cancel();
+    destroyTestApp(app);
+  }
+
+  t.end();
+});
+
+test('App.integrateKinematics() wheel events reproduce a steady speed despite jittery sample timing', (t) => {
+  const app = createTestApp();
+  try {
+    const speed = 30 / 3.6; // 30 km/h in m/s, held constant.
+    const circumference = app.speedOptions.circumferenceM;
+    // Irregular arrival gaps model BLE notification jitter around ~1 s.
+    const gaps = [1.0, 0.93, 1.12, 0.87, 1.05, 0.98, 1.21, 0.79, 1.0, 1.1];
+    let time = 1000;
+    app.integrateKinematics(90, speed, time);
+    let previous = {...app.wheel};
+    const readings = [];
+    for (const gap of gaps) {
+      time += gap;
+      app.integrateKinematics(90, speed, time);
+      const revs = app.wheel.revolutions - previous.revolutions;
+      const seconds = app.wheel.timestamp - previous.timestamp;
+      if (revs > 0) {
+        readings.push((revs * circumference / seconds) * 3.6); // What an ANT+/BLE receiver would display (km/h).
+      }
+      previous = {...app.wheel};
+    }
+    t.ok(readings.length >= gaps.length - 1, 'every ~1 s sample produces a speed reading');
+    for (const kmh of readings) {
+      t.ok(Math.abs(kmh - 30) < 0.01, `receiver speed stays at 30 km/h (got ${kmh.toFixed(3)})`);
+    }
+    t.ok(app.wheel.timestamp <= time, 'wheel event never lands in the future');
+  } finally {
     destroyTestApp(app);
   }
 

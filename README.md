@@ -11,7 +11,7 @@ Gymnasticon turns supported indoor bikes into standards-based cycling sensors. I
 - Runs headlessly on Raspberry Pi hardware.
 - Supports Bluetooth LE bike profiles, Peloton serial data, and Keiser broadcast data.
 - Broadcasts standard Bluetooth Cycling Power and Cycling Speed/Cadence services.
-- Optionally broadcasts ANT+ Bicycle Power with a compatible USB ANT+ stick.
+- Optionally broadcasts ANT+ Bicycle Power and ANT+ Bicycle Speed and Cadence with a compatible USB ANT+ stick.
 - Includes Raspberry Pi images, a one-line installer, and manual Linux install instructions.
 - Supports dual Bluetooth adapters for more reliable scanning, advertising, and heart-rate rebroadcast.
 
@@ -123,6 +123,8 @@ For release work or customized Raspberry Pi images, use the WSL/Linux image buil
 
 Installed systems read `/etc/gymnasticon.json`. Image-based installs can also accept a `gymnasticon.json` file placed at the top level of the macOS-visible `bootfs` partition before first boot. On the running Pi, that same partition is mounted at `/boot/firmware` on Bookworm or `/boot` on Buster.
 
+A config file only needs the settings you want to change, for example `{"powerScale": 0.95}`. Anything left out uses the defaults below, and the startup log lists each setting read from the file.
+
 Default configuration:
 
 ```json
@@ -182,6 +184,7 @@ Gymnasticon presents the bike as standard fitness sensors:
 - Bluetooth LE Cycling Power Service
 - Bluetooth LE Cycling Speed and Cadence Service
 - Optional ANT+ Bicycle Power profile
+- Optional ANT+ Bicycle Speed and Cadence profile (device id = `antDeviceId` + 1)
 - Optional heart-rate rebroadcast from a standard BLE Heart Rate Service peripheral
 
 Compatible apps and devices include Zwift, TrainerRoad, Rouvy, FulGaz, mPaceline, Garmin watches and bike computers, Wahoo ELEMNT devices, and other clients that support standard BLE or ANT+ cycling sensors.
