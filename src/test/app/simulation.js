@@ -124,7 +124,7 @@ function testTimeline(timeline, t) {
   const duration = Math.max(...timestamps);
 
   const clock = sinon.useFakeTimers();
-  const sim = new Simulation();
+  const sim = new Simulation({now: () => Date.now()}); // Follow the fake clock these tests drive.
 
   // change sim.cadence at the appropriate times
   for (let {timestamp, cadence} of cadenceChanges) {
@@ -159,7 +159,7 @@ function testTimeline(timeline, t) {
 
 test('stop() cancels the pending pedal timer and latches the emitter off', t => {
   const clock = sinon.useFakeTimers();
-  const sim = new Simulation();
+  const sim = new Simulation({now: () => Date.now()}); // Follow the fake clock these tests drive.
   try {
     let pedals = 0;
     sim.on('pedal', () => { pedals += 1; });
@@ -191,7 +191,7 @@ test('stop() cancels the pending pedal timer and latches the emitter off', t => 
 
 test('start() re-arms a stopped emitter', t => {
   const clock = sinon.useFakeTimers();
-  const sim = new Simulation();
+  const sim = new Simulation({now: () => Date.now()}); // Follow the fake clock these tests drive.
   try {
     let pedals = 0;
     sim.on('pedal', () => { pedals += 1; });
@@ -217,7 +217,7 @@ test('start() re-arms a stopped emitter', t => {
 
 test('mirrorCadence() records cadence without arming the pedal timer', t => {
   const clock = sinon.useFakeTimers();
-  const sim = new Simulation();
+  const sim = new Simulation({now: () => Date.now()}); // Follow the fake clock these tests drive.
   try {
     let pedals = 0;
     sim.on('pedal', () => { pedals += 1; });

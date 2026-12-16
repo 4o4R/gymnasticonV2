@@ -1,12 +1,20 @@
 import {EventEmitter} from 'events';
+import {monotonicMs} from '../util/time.js';
 
 /**
  * Emit pedal stroke events at a rate that matches the given target cadence.
  * The target cadence can be updated on-the-fly.
  */
 export class Simulation extends EventEmitter {
-  constructor() {
+  /**
+   * @param {object} [options]
+   * @param {function(): number} [options.now] - millisecond clock for pedal timestamps.
+   *   Defaults to a monotonic clock so a system clock step cannot distort pedal timing;
+   *   tests driving fake timers pass () => Date.now().
+   */
+  constructor({now = monotonicMs} = {}) {
     super();
+    this._now = now;
     this._cadence = 0;
     this._interval = Infinity;
     this._lastPedalTime = -Infinity;
@@ -80,7 +88,7 @@ export class Simulation extends EventEmitter {
     if (this._stopped) {
       return;
     }
-    this._lastPedalTime = Number.isFinite(timestamp) ? timestamp : Date.now();
+    this._lastPedalTime = Number.isFinite(timestamp) ? timestamp : this._now();
     /**
      * Pedal event.
      * @event Simulation#pedal
@@ -114,7 +122,7 @@ export class Simulation extends EventEmitter {
   schedulePedal() {
     if (this._stopped || this._interval === Infinity) return;
 
-    let now = Date.now();
+    let now = this._now();
     let timeSinceLast = now - this._lastPedalTime;
     let timeUntilNext = Math.max(0, this._interval - timeSinceLast);
     let nextPedalTime = now + timeUntilNext;

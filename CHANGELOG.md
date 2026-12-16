@@ -3,10 +3,11 @@
 ## [Unreleased]
 ### Fixed
 - A partial `gymnasticon.json` is no longer ignored. A file missing the required `bike` or `serverName` used to be discarded entirely (except a few adapter/ANT+ keys read earlier), so settings such as `powerScale` silently did not apply. Missing required fields are now filled from the defaults and marked `(not in file; default)` in the startup log.
-- Wheel speed shown by ANT+ and Bluetooth receivers no longer jumps above and below the bike's displayed speed. The "last wheel event" time is now the moment the last whole wheel revolution was completed instead of the time the bike's stats message arrived, so whole-revolution rounding and Bluetooth delivery jitter no longer distort the computed speed. Revolution counts (and therefore distance) are unchanged.
+- Speed and cadence shown by ANT+ and Bluetooth receivers no longer jump above and below the bike's displayed values (for example a steady 90 rpm read as alternating 60/120 rpm). The "last wheel/crank event" times are now the moments the last whole revolutions were completed instead of the time the bike's stats message arrived, so whole-revolution rounding and Bluetooth delivery jitter no longer distort the computed values. Revolution counts (and therefore distance) are unchanged.
+- Revolution timing uses a monotonic clock instead of the wall clock, so the system clock being set after boot (common on a Pi with no real-time clock) can no longer add phantom distance or produce a speed spike. Event times also come from an internal timeline that only moves forward, so even a backwards timestamp from any source cannot freeze them.
 
 ### Added
-- ANT+ output now also broadcasts the Bicycle Speed and Cadence profile (device type 0x79) on a second channel, so ANT+ head units and apps receive speed alongside power. The sensor uses `antDeviceId` + 1 and reuses the wheel/crank counters already sent over BLE CSC.
+- ANT+ output now also broadcasts the Bicycle Speed and Cadence profile (device type 0x79) on a second channel, so ANT+ head units and apps receive speed alongside power. The sensor uses `antDeviceId` + 1 and reuses the wheel/crank counters already sent over BLE CSC. An `antDeviceId` written as a numeric string (e.g. `"34567"`) is still honored, so existing power meter pairings are kept.
 - Startup now prints every setting read from `gymnasticon.json` (one `key = value` per line, comment keys skipped) without needing `DEBUG`. A setting replaced by a command-line flag or a startup adjustment such as a missing-adapter fallback shows the value actually used. A missing config file that is created from defaults is reported as such.
 
 ## [3.0.1] - 2026-10-25

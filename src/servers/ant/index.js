@@ -32,7 +32,7 @@ const defaults = {
  * ANT+ combined Speed and Cadence data page.
  *
  * Teaching note: the app keeps "last event" timestamps in SECONDS (matching
- * nowSeconds()), while ANT+ wants 1/1024 s ticks rolling over at 16 bits.
+ * monotonicSeconds()), while ANT+ wants 1/1024 s ticks rolling over at 16 bits.
  * Revolution counts also roll over at 16 bits on ANT+.
  *
  * @param {object} [crank] - {revolutions, timestamp (seconds)}
@@ -68,9 +68,7 @@ export class AntServer {
     */
   constructor(antStick, options = {}) {
     const opts = {...defaults, ...options};
-    if (!Number.isFinite(opts.deviceId)) {
-      opts.deviceId = defaults.deviceId; // An undefined CLI value must not erase the default.
-    }
+    opts.deviceId = resolveDeviceId(opts.deviceId);
     this.stick = antStick;
     this.deviceId = opts.deviceId;
     // Teaching note: give the speed sensor its own id so head units list two
@@ -211,6 +209,29 @@ export class AntServer {
     debuglog(`ANT+ broadcast speed/cadence crankRevolutions=${crankRevolutions} crankEventTime=${crankEventTime} wheelRevolutions=${wheelRevolutions} wheelEventTime=${wheelEventTime} message=${message.toString('hex')}`);
     stick.write(message);
   }
+}
+
+/**
+ * Turn a configured ANT+ device id into a usable number.
+ *
+ * Teaching note: configs written as {"antDeviceId": "34567"} (a numeric
+ * string) were passed straight through before and broadcast as 34567. Coerce
+ * them so existing head-unit pairings survive, and only fall back to the
+ * default when the value is missing or not a valid 16-bit id.
+ *
+ * @param {*} value - configured id (number, numeric string, or undefined)
+ * @returns {number} device id in 1..65535
+ */
+export function resolveDeviceId(value) {
+  if (value === undefined || value === null || value === '') {
+    return defaults.deviceId;
+  }
+  const id = typeof value === 'string' ? Number(value.trim()) : Number(value);
+  if (Number.isInteger(id) && id >= 1 && id <= 0xffff) {
+    return id;
+  }
+  console.warn(`[gym-ant] invalid ANT+ device id ${JSON.stringify(value)}; using ${defaults.deviceId}`);
+  return defaults.deviceId;
 }
 
 function openChannelMessages(channel, deviceId, deviceType, period) {

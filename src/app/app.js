@@ -38,7 +38,7 @@ import {Timer} from '../util/timer.js'; // Shared timer utility that handles rep
 import {Logger} from '../util/logger.js'; // Lightweight logger abstraction.
 import {createAntStick} from '../util/ant-stick.js'; // Factory for gd-ant-plus sticks.
 import {estimateSpeedMps} from '../util/speed-estimator.js'; // Helper that estimates speed when bikes do not report it.
-import {nowSeconds} from '../util/time.js'; // Helper to get monotonic-ish timestamps in seconds.
+import {monotonicSeconds} from '../util/time.js'; // Never-stepped clock for revolution timing (immune to NTP/system clock steps).
 import {loadDependency, toDefaultExport} from '../util/optional-deps.js'; // Optional dependency loader with stub fallback support.
 import {defaults as sharedDefaults} from './defaults.js'; // Lightweight defaults kept separate so CLI can set env vars before loading Bluetooth deps.
 
@@ -104,8 +104,10 @@ export class App {
     this.power = 0; // Track the latest scaled power value in watts.
     this.currentCadence = 0; // Track the most recent cadence in RPM for ping updates and ANT+.
     this.speedOptions = { ...defaults.speedFallback, ...(opts.speedFallback || {}) }; // Merge caller overrides with sensible defaults for speed estimation.
+    this.monotonicNow = typeof opts.monotonicNow === 'function' ? opts.monotonicNow : monotonicSeconds; // Seconds clock for kinematics; injectable for tests.
     this.kinematics = { // Maintain cumulative wheel/crank state for CSC notifications.
       lastTimestamp: null, // Last time we integrated cadence/speed samples.
+      timeline: 0, // Internal kinematics clock (seconds): only ever advances by each sample's clamped gap.
       crankRevolutions: 0, // Floating-point accumulator for crank revolutions so we can wrap at 16 bits cleanly.
       wheelRevolutions: 0, // Floating-point accumulator for wheel revolutions (32-bit field in BLE spec).
       lastCrankEventTimestamp: 0, // BLE "last crank event time" should only advance when a new crank revolution is observed.
@@ -163,7 +165,7 @@ export class App {
     this.pingInterval = new Timer(opts.serverPingInterval, {unref: true});
     this.pingInterval.on('timeout', this.onPingInterval.bind(this));
 
-    this.simulation = new Simulation();
+    this.simulation = new Simulation({now: () => this.monotonicNow() * 1000}); // Pedal times share the kinematics clock.
     this.simulation.on('pedal', this.onPedalStroke.bind(this));
 
     // Heart-rate capture: enable automatically only when we know two adapters are present.
@@ -1497,8 +1499,8 @@ export class App {
    * @param {number} speed - ground speed in meters per second.
    * @param {number} [timestampSeconds] - sample time in SECONDS (not milliseconds).
    */
-  integrateKinematics(cadence, speed, timestampSeconds) { // Seconds, matching nowSeconds() - never milliseconds.
-    const now = Number.isFinite(timestampSeconds) ? timestampSeconds : nowSeconds(); // Use provided timestamp or fall back to current wall-clock time.
+  integrateKinematics(cadence, speed, timestampSeconds) { // Seconds, matching monotonicSeconds() - never milliseconds.
+    const now = Number.isFinite(timestampSeconds) ? timestampSeconds : this.monotonicNow(); // Use provided timestamp or fall back to the monotonic clock.
     const last = this.kinematics.lastTimestamp ?? now; // When this is the first sample treat dt as zero.
     // Teaching note: clamp dt defensively. A millisecond value leaking into the
     // seconds contract (or a long suspend/clock jump) used to turn 30 ms into
@@ -1510,9 +1512,17 @@ export class App {
       dt = MAX_INTEGRATION_SECONDS; // Absurd gaps are clamped to a plausible telemetry window.
     }
     this.kinematics.lastTimestamp = now; // Persist the sample time for the next update.
+    // Teaching note: event times come from an internal timeline that only
+    // advances by the clamped gap, never from the raw input clock. Even if a
+    // caller's clock steps backwards, event times keep moving forward with the
+    // revolution counts instead of freezing (which let a receiver decode
+    // thousands of km/h once the clock caught up).
+    this.kinematics.timeline += dt;
+    const timeline = this.kinematics.timeline;
 
     const safeCadence = Number.isFinite(cadence) ? Math.max(0, cadence) : 0; // Drop NaN/negative cadences before integrating.
-    const crankIncrement = (safeCadence / 60) * dt; // Convert RPM to revolutions per second and multiply by elapsed time.
+    const crankRevsPerSecond = safeCadence / 60; // Crank rotation rate implied by this sample's cadence.
+    const crankIncrement = crankRevsPerSecond * dt; // Convert RPM to revolutions per second and multiply by elapsed time.
     this.kinematics.crankRevolutions += crankIncrement; // Accumulate crank revolutions in floating-point space for precision.
     this.kinematics.crankRevolutions %= 0x10000; // Keep the accumulator within the 16-bit wrap window to avoid floating-point blow up.
 
@@ -1528,25 +1538,20 @@ export class App {
 
     // Teaching note: per the CSC spec, "last event time" is the time of the
     // most recent revolution event, not the timestamp of the packet itself.
+    // Receivers compute speed/cadence as revolutions / (time between event
+    // stamps). Stamping the sample arrival time made that ratio swing with
+    // whole-revolution rounding and BLE delivery jitter (a steady 30 km/h read
+    // as 23/30/38 km/h, a steady 90 rpm as 60/120 rpm with ~1 s samples).
+    // Instead, back-date each stamp to when the accumulator crossed its last
+    // whole revolution at this sample's rate, so any two stamps reproduce the
+    // bike's speed and cadence.
     if (nextCrankRevolutions !== this.crank.revolutions) {
-      this.kinematics.lastCrankEventTimestamp = now;
+      this.kinematics.lastCrankEventTimestamp = lastRevolutionTime(
+        timeline, dt, this.kinematics.crankRevolutions, crankRevsPerSecond, this.kinematics.lastCrankEventTimestamp);
     }
     if (nextWheelRevolutions !== this.wheel.revolutions) {
-      // Teaching note: receivers compute speed as (revolutions x circumference)
-      // / (time between "last wheel event" stamps). Stamping the sample arrival
-      // time made that ratio swing with whole-revolution rounding and BLE
-      // delivery jitter (e.g. 3 or 4 revs per ~1 s sample read as 23/30/38 km/h
-      // at a steady 30 km/h). Instead, back-date the stamp to when the
-      // accumulator actually crossed the last whole revolution at this
-      // sample's rate, so any two stamps reproduce the bike's speed exactly.
-      const fractionPastLastRevolution = this.kinematics.wheelRevolutions - Math.floor(this.kinematics.wheelRevolutions);
-      const secondsSinceLastRevolution = wheelRevsPerSecond > 0 ? fractionPastLastRevolution / wheelRevsPerSecond : 0;
-      // The crossing happened inside this sample's window, so never stamp it
-      // before the previous sample or the previous wheel event.
-      this.kinematics.lastWheelEventTimestamp = Math.max(
-        now - Math.min(secondsSinceLastRevolution, dt),
-        this.kinematics.lastWheelEventTimestamp,
-      );
+      this.kinematics.lastWheelEventTimestamp = lastRevolutionTime(
+        timeline, dt, this.kinematics.wheelRevolutions, wheelRevsPerSecond, this.kinematics.lastWheelEventTimestamp);
     }
 
     this.crank = { // Build the BLE-friendly crank snapshot (16-bit revolutions + last event timestamp in seconds).
@@ -1582,7 +1587,7 @@ export class App {
     // Teaching note: the simulation reports pedal times in MILLISECONDS while
     // integrateKinematics works in SECONDS. Convert at this boundary; passing
     // 30 (ms) straight through integrated 30 seconds of pedaling.
-    const timestampSeconds = Number.isFinite(timestampMs) ? timestampMs / 1000 : nowSeconds();
+    const timestampSeconds = Number.isFinite(timestampMs) ? timestampMs / 1000 : this.monotonicNow();
     this.integrateKinematics(cadence, speed, timestampSeconds); // Update cumulative crank/wheel counters based on the simulated stroke.
     this.logger.log(`pedal stroke [timestamp=${timestampSeconds}s revolutions=${this.crank.revolutions} power=${this.power}W]`);
     this.publishTelemetry(); // Push the updated measurement to BLE/ANT clients.
@@ -1669,7 +1674,7 @@ export class App {
     }
 
     const speedForKinematics = Number.isFinite(processed.speed) ? processed.speed : inferredSpeed;
-    this.integrateKinematics(processed.cadence, speedForKinematics, nowSeconds()); // Update cumulative wheel/crank counters for CSC.
+    this.integrateKinematics(processed.cadence, speedForKinematics, this.monotonicNow()); // Update cumulative wheel/crank counters for CSC.
     this.publishTelemetry(); // Broadcast the updated metrics to BLE and ANT+ clients.
   }
 
@@ -1786,6 +1791,25 @@ export class App {
     }
   }
 
+}
+
+/**
+ * Time (on the kinematics timeline) at which a revolution accumulator crossed
+ * its most recent whole revolution during the sample that just ended.
+ * @param {number} timeline - kinematics time at the end of the sample (seconds).
+ * @param {number} dt - the sample's integrated gap (seconds).
+ * @param {number} accumulator - fractional cumulative revolutions after the sample.
+ * @param {number} revsPerSecond - rotation rate used for the sample.
+ * @param {number} previousEvent - the previous event time (seconds).
+ * @returns {number} event time in seconds, never earlier than previousEvent.
+ */
+function lastRevolutionTime(timeline, dt, accumulator, revsPerSecond, previousEvent) {
+  const fraction = accumulator - Math.floor(accumulator); // Revolutions completed since the last whole one.
+  const secondsSince = revsPerSecond > 0 ? fraction / revsPerSecond : 0;
+  // The crossing happened inside this sample's window, so it cannot predate the
+  // window. The timeline never moves backwards, so this backstop cannot freeze
+  // the stamp; it only guards against floating-point edge cases.
+  return Math.max(timeline - Math.min(secondsSince, dt), previousEvent);
 }
 
 function normalizeAdapterList(value) {

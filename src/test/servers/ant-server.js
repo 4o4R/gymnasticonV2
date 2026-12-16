@@ -1,5 +1,5 @@
 import test from '../support/tape.js';
-import {AntServer, toSpeedCadenceFields} from '../../servers/ant/index.js';
+import {AntServer, resolveDeviceId, toSpeedCadenceFields} from '../../servers/ant/index.js';
 
 function fakeStick() {
   const writes = [];
@@ -36,6 +36,26 @@ test('AntServer opens power and speed/cadence channels with distinct device ids'
   server.stop();
   t.notOk(server.isRunning, 'server stopped');
   t.equal(stick.writes.length, 14, 'close and unassign written for both channels');
+  t.end();
+});
+
+test('AntServer keeps a numeric-string device id so existing pairings survive', t => {
+  const server = new AntServer(fakeStick(), {deviceId: '34567'});
+  t.equal(server.deviceId, 34567, 'legacy "34567" config broadcasts power as 34567');
+  t.equal(server.speedCadenceDeviceId, 34568, 'speed/cadence sensor follows as 34568');
+  t.equal(new AntServer(fakeStick(), {deviceId: 34567}).deviceId, 34567, 'numeric id unchanged');
+  t.end();
+});
+
+test('resolveDeviceId falls back to the default only for missing or invalid ids', t => {
+  t.equal(resolveDeviceId(undefined), 21234, 'undefined uses default');
+  t.equal(resolveDeviceId(''), 21234, 'empty string uses default');
+  t.equal(resolveDeviceId(' 11234 '), 11234, 'surrounding whitespace is ignored');
+  t.equal(resolveDeviceId(65535), 65535, 'largest 16-bit id accepted');
+  t.equal(resolveDeviceId(0), 21234, 'wildcard 0 rejected');
+  t.equal(resolveDeviceId(70000), 21234, 'ids above 16 bits rejected');
+  t.equal(resolveDeviceId('abc'), 21234, 'non-numeric text rejected');
+  t.equal(resolveDeviceId(12.5), 21234, 'fractional id rejected');
   t.end();
 });
 
