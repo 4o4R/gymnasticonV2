@@ -374,7 +374,6 @@ tar \
   src \
   stubs \
   scripts \
-  types \
   deploy/gymnasticon.service \
   README.md \
   CHANGELOG.md \
