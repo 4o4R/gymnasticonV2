@@ -226,7 +226,11 @@ export function resolveDeviceId(value) {
   if (value === undefined || value === null || value === '') {
     return defaults.deviceId;
   }
-  const id = typeof value === 'string' ? Number(value.trim()) : Number(value);
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    console.warn(`[gym-ant] invalid ANT+ device id type ${typeof value}. Using ${defaults.deviceId}.`);
+    return defaults.deviceId;
+  }
+  const id = Number(value);
   if (Number.isInteger(id) && id >= 1 && id <= 0xffff) {
     return id;
   }

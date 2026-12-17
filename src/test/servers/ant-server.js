@@ -56,6 +56,10 @@ test('resolveDeviceId falls back to the default only for missing or invalid ids'
   t.equal(resolveDeviceId(70000), 21234, 'ids above 16 bits rejected');
   t.equal(resolveDeviceId('abc'), 21234, 'non-numeric text rejected');
   t.equal(resolveDeviceId(12.5), 21234, 'fractional id rejected');
+  t.equal(resolveDeviceId(true), 21234, 'a boolean cannot become device id 1');
+  t.equal(resolveDeviceId([34567]), 21234, 'an array cannot become a numeric id');
+  t.equal(new AntServer(fakeStick(), {deviceId: {toString: null}}).deviceId, 21234,
+    'a malformed JSON object does not prevent startup');
   t.end();
 });
 
