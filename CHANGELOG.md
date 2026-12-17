@@ -1,7 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## [3.1.0] - 2026-12-16
 ### Fixed
+- Malformed ANT+ device ID types fall back to the default at startup. Valid numeric strings continue to preserve existing power pairings.
+- The Raspberry Pi image builder packages its source from a clean checkout.
 - A partial `gymnasticon.json` is no longer ignored. A file missing the required `bike` or `serverName` used to be discarded entirely (except a few adapter/ANT+ keys read earlier), so settings such as `powerScale` silently did not apply. Missing required fields are now filled from the defaults and marked `(not in file; default)` in the startup log.
 - Speed and cadence shown by ANT+ and Bluetooth receivers no longer jump above and below the bike's displayed values (for example a steady 90 rpm read as alternating 60/120 rpm). The "last wheel/crank event" times are now the moments the last whole revolutions were completed instead of the time the bike's stats message arrived, so whole-revolution rounding and Bluetooth delivery jitter no longer distort the computed values. Revolution counts (and therefore distance) are unchanged.
 - Revolution timing uses a monotonic clock instead of the wall clock, so the system clock being set after boot (common on a Pi with no real-time clock) can no longer add phantom distance or produce a speed spike. Event times also come from an internal timeline that only moves forward, so even a backwards timestamp from any source cannot freeze them.
