@@ -3,6 +3,8 @@ import './test-prelude.mjs';
 
 import '../src/test/app/simulation.js';
 import '../src/test/app/app.js';
+import '../src/test/app/config-report.js';
+import '../src/test/config/config-manager.js';
 import '../src/test/bikes/autodetect.js';
 import '../src/test/bikes/bot.js';
 import '../src/test/bikes/flywheel.js';
@@ -12,6 +14,7 @@ import '../src/test/bikes/ic8.js';
 import '../src/test/bikes/keiser.js';
 import '../src/test/bikes/peloton.js';
 import '../src/test/hr/heart-rate-client.js';
+import '../src/test/servers/ant-server.js';
 import '../src/test/servers/ble-startup.js';
 import '../src/test/servers/csc-service.js';
 import '../src/test/util/ble-scan.js';

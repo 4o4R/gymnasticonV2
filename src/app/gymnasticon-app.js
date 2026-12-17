@@ -65,7 +65,6 @@ export class GymnasticonApp {
     console.log('[gym-cli] Loading config from', configPath);
     try {
       fileConfig = await this.configManager.load(); // Load persisted settings (bike type, server name, etc.).
-      console.log('[gym-cli] Loaded config:', JSON.stringify(fileConfig));
     } catch (error) {
       console.warn(`[GymnasticonApp] ${error.message}; continuing with CLI arguments only.`);
     }
@@ -138,6 +137,19 @@ export class GymnasticonApp {
         mergedOptions.serverAdapters = [mergedOptions.serverAdapter];
       }
     }
+    // Always print what was read from the config file (not gated on DEBUG) so
+    // a ride log shows which settings were in effect.
+    for (const line of formatConfigReport({
+      configPath,
+      source: this.configManager?.source,
+      fileConfig,
+      filledFromDefaults: this.configManager?.filledFromDefaults,
+      effectiveOptions: mergedOptions,
+      providedOptions: providedOptionKeys,
+    })) {
+      console.log(line);
+    }
+
     console.log('[gym-cli] Effective bike options:', JSON.stringify({
       bike: mergedOptions.bike,
       defaultBike: mergedOptions.defaultBike,
@@ -154,6 +166,66 @@ export class GymnasticonApp {
     if (this.app) {
       await this.app.stop();
     }
+  }
+}
+
+/**
+ * Build a human-readable listing of the settings read from gymnasticon.json.
+ * Each setting is printed as `key = value`; when startup uses a different
+ * value (a command-line flag, or a missing adapter fallback) that is noted.
+ * Keys starting with `_` (comments) are skipped.
+ *
+ * @param {object} params
+ * @param {string} params.configPath - path the config was read from
+ * @param {string|null} [params.source] - 'file', 'default' (file was missing and created), or null (load failed)
+ * @param {object} params.fileConfig - settings as read from the file
+ * @param {object} params.effectiveOptions - merged options handed to the App
+ * @param {string[]} [params.filledFromDefaults] - required keys the file omitted that were filled from defaults
+ * @param {Set<string>} [params.providedOptions] - camelCase keys passed explicitly on the command line
+ * @returns {string[]} lines to print
+ */
+export function formatConfigReport({configPath, source, fileConfig = {}, effectiveOptions = {}, providedOptions = new Set(), filledFromDefaults = []}) {
+  const prefix = '[gym-cli]';
+  const filled = new Set(filledFromDefaults || []);
+  const entries = Object.entries(fileConfig || {}).filter(([key]) => !key.startsWith('_'));
+  const fromFileCount = entries.filter(([key]) => !filled.has(key)).length;
+  let header;
+  if (source === 'default') {
+    header = `${prefix} Config file ${configPath} not found; created it with default settings:`;
+  } else if (source === 'file') {
+    header = `${prefix} Config read from ${configPath} (${fromFileCount} setting${fromFileCount === 1 ? '' : 's'}):`;
+  } else {
+    return [`${prefix} No settings read from ${configPath}; using command-line options and defaults.`];
+  }
+  const lines = [header];
+  if (!entries.length) {
+    lines.push(`${prefix}   (no settings)`);
+  }
+  for (const [key, value] of entries) {
+    let line = `${prefix}   ${key} = ${formatValue(value)}`;
+    if (filled.has(key)) {
+      line += '  (not in file; default)';
+    }
+    if (key in effectiveOptions) {
+      const effective = effectiveOptions[key];
+      if (formatValue(effective) !== formatValue(value)) {
+        const reason = providedOptions.has(key) ? 'command-line flag' : 'adjusted at startup';
+        line += `  -> using ${formatValue(effective)} (${reason})`;
+      }
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
+function formatValue(value) {
+  if (value === undefined) {
+    return 'undefined';
+  }
+  try {
+    return JSON.stringify(value);
+  } catch (_error) {
+    return String(value);
   }
 }
 

@@ -29,6 +29,23 @@ function createTestApp(overrides = {}) {
   });
 }
 
+// Decode what an ANT+/BLE receiver would display from consecutive event
+// snapshots ({revolutions, timestamp}). A reading needs two real events, so
+// nothing is decoded until the first revolution has been reported.
+function receiverReadings(snapshots, unitsPerRevolution) {
+  const readings = [];
+  let previous = null;
+  for (const snapshot of snapshots) {
+    if (previous && previous.revolutions > 0 && snapshot.revolutions !== previous.revolutions) {
+      const revolutions = snapshot.revolutions - previous.revolutions;
+      const seconds = snapshot.timestamp - previous.timestamp;
+      readings.push((revolutions * unitsPerRevolution) / seconds);
+    }
+    previous = snapshot;
+  }
+  return readings;
+}
+
 function destroyTestApp(app) {
   process.removeListener('unhandledRejection', app.rejectionHandler);
   process.removeListener('uncaughtException', app.errorHandler);
@@ -105,8 +122,16 @@ test('App.integrateKinematics() keeps CSC event timestamps stable until revoluti
     app.integrateKinematics(120, 8, 111);
     t.ok(app.crank.revolutions > 0, 'crank revolutions advance when cadence is positive');
     t.ok(app.wheel.revolutions > 0, 'wheel revolutions advance when speed is positive');
-    t.equal(app.crank.timestamp, 111, 'crank timestamp moves to the sample time when a crank revolution occurs');
-    t.equal(app.wheel.timestamp, 111, 'wheel timestamp moves to the sample time when a wheel revolution occurs');
+    // Event times live on the internal kinematics timeline, which advanced by
+    // the 10 s and 1 s gaps: the 111 s sample ends at timeline 11.
+    // 120 rpm for 1 s is exactly 2 crank revolutions, completed at 11.
+    t.equal(app.crank.revolutions, 2, 'whole crank revolutions are reported');
+    t.equal(app.crank.timestamp, 11, 'crank timestamp marks when the last whole revolution happened');
+    // 8 m/s on a 2.1 m wheel is 3.8095 rev/s, so 1 s ends 0.8095 rev past
+    // revolution 3: that revolution happened 0.8095 / 3.8095 s before 11.
+    t.equal(app.wheel.revolutions, 3, 'whole wheel revolutions are reported');
+    t.ok(Math.abs(app.wheel.timestamp - (11 - 0.8095238 / 3.8095238)) < 1e-6,
+      `wheel timestamp marks when the last whole revolution happened (got ${app.wheel.timestamp})`);
   } finally {
     destroyTestApp(app);
   }
@@ -644,6 +669,128 @@ test('App.onPedalStroke() converts simulated milliseconds into seconds for CSC i
     t.ok(wheelDelta > 0 && wheelDelta < 1, `wheel delta stays sub-revolution (got ${wheelDelta})`);
   } finally {
     app.pingInterval.cancel();
+    destroyTestApp(app);
+  }
+
+  t.end();
+});
+
+test('App.integrateKinematics() events reproduce a steady speed and cadence despite jittery sample timing', (t) => {
+  const app = createTestApp();
+  try {
+    const speed = 30 / 3.6; // 30 km/h in m/s, held constant.
+    const kmhPerRevolution = app.speedOptions.circumferenceM * 3.6;
+    // Irregular arrival gaps model BLE notification jitter around ~1 s.
+    const gaps = [1.0, 0.93, 1.12, 0.87, 1.05, 0.98, 1.21, 0.79, 1.0, 1.1];
+    let time = 1000;
+    app.integrateKinematics(90, speed, time);
+    const wheels = [{...app.wheel}];
+    const cranks = [{...app.crank}];
+    for (const gap of gaps) {
+      time += gap;
+      app.integrateKinematics(90, speed, time);
+      wheels.push({...app.wheel});
+      cranks.push({...app.crank});
+    }
+    const speeds = receiverReadings(wheels, kmhPerRevolution);
+    const cadences = receiverReadings(cranks, 60);
+    // The first sample only establishes the first real event; every later one decodes.
+    t.equal(speeds.length, gaps.length - 1, 'every later ~1 s sample produces a speed reading');
+    t.equal(cadences.length, gaps.length - 1, 'every later ~1 s sample produces a cadence reading');
+    for (const kmh of speeds) {
+      t.ok(Math.abs(kmh - 30) < 0.01, `receiver speed stays at 30 km/h (got ${kmh.toFixed(3)})`);
+    }
+    for (const rpm of cadences) {
+      t.ok(Math.abs(rpm - 90) < 0.01, `receiver cadence stays at 90 rpm (got ${rpm.toFixed(3)})`);
+    }
+    t.ok(app.wheel.timestamp <= app.kinematics.timeline, 'wheel event never lands in the future');
+    t.ok(app.crank.timestamp <= app.kinematics.timeline, 'crank event never lands in the future');
+  } finally {
+    destroyTestApp(app);
+  }
+
+  t.end();
+});
+
+test('App.integrateKinematics() decodes a steady 90 rpm with one-second samples (no 60/120 alternation)', (t) => {
+  const app = createTestApp();
+  try {
+    // 90 rpm is 1.5 rev/s, so whole-revolution counts alternate +1/+2 per sample.
+    const cranks = [];
+    for (let time = 2000; time <= 2012; time += 1) {
+      app.integrateKinematics(90, 0, time);
+      cranks.push({...app.crank});
+    }
+    const cadences = receiverReadings(cranks, 60);
+    t.ok(cadences.length >= 10, `cadence readings decoded (got ${cadences.length})`);
+    for (const rpm of cadences) {
+      t.ok(Math.abs(rpm - 90) < 0.01, `receiver cadence stays at 90 rpm (got ${rpm.toFixed(3)})`);
+    }
+  } finally {
+    destroyTestApp(app);
+  }
+
+  t.end();
+});
+
+test('App.integrateKinematics() survives backward and forward clock steps in its input', (t) => {
+  const app = createTestApp();
+  try {
+    const speed = 30 / 3.6;
+    const kmhPerRevolution = app.speedOptions.circumferenceM * 3.6;
+    // Steady riding, a 5 s backward step, more riding, then a one-hour forward step.
+    const times = [1000, 1001, 1002, 1003, 1004, 1005, 1001, 1002, 1003, 1004, 1005, 1006, 4606, 4607, 4608];
+    const wheels = [];
+    const cranks = [];
+    for (const time of times) {
+      app.integrateKinematics(90, speed, time);
+      wheels.push({...app.wheel});
+      cranks.push({...app.crank});
+    }
+    for (let i = 1; i < wheels.length; i++) {
+      t.ok(wheels[i].timestamp >= wheels[i - 1].timestamp, `wheel event time never moves backwards (sample ${i})`);
+      t.ok(cranks[i].timestamp >= cranks[i - 1].timestamp, `crank event time never moves backwards (sample ${i})`);
+    }
+    const speeds = receiverReadings(wheels, kmhPerRevolution);
+    const cadences = receiverReadings(cranks, 60);
+    t.ok(speeds.length >= 10, `speed readings decoded across the steps (got ${speeds.length})`);
+    for (const kmh of speeds) {
+      t.ok(Math.abs(kmh - 30) < 0.01, `no speed spike across clock steps (got ${kmh.toFixed(3)} km/h)`);
+    }
+    for (const rpm of cadences) {
+      t.ok(Math.abs(rpm - 90) < 0.01, `no cadence spike across clock steps (got ${rpm.toFixed(3)} rpm)`);
+    }
+  } finally {
+    destroyTestApp(app);
+  }
+
+  t.end();
+});
+
+test('App.onBikeStats() revolution timing ignores system (wall) clock steps', (t) => {
+  const clock = sinon.useFakeTimers({now: 1700000000000});
+  let monotonic = 500; // Injected never-stepped clock (seconds).
+  const app = createTestApp({monotonicNow: () => monotonic});
+  try {
+    const speed = 30 / 3.6;
+    const kmhPerRevolution = app.speedOptions.circumferenceM * 3.6;
+    const wheels = [];
+    for (let i = 0; i < 12; i++) {
+      if (i === 6) {
+        clock.advanceTo(Date.now() - 5000); // The system clock steps back 5 s mid-ride.
+      }
+      monotonic += 1;
+      app.onBikeStats({power: 200, cadence: 90, speed});
+      wheels.push({...app.wheel});
+    }
+    const speeds = receiverReadings(wheels, kmhPerRevolution);
+    t.ok(speeds.length >= 9, `speed readings decoded across the step (got ${speeds.length})`);
+    for (const kmh of speeds) {
+      t.ok(Math.abs(kmh - 30) < 0.01, `wall clock step does not disturb speed (got ${kmh.toFixed(3)} km/h)`);
+    }
+  } finally {
+    app.pingInterval.cancel();
+    clock.restore();
     destroyTestApp(app);
   }
 
