@@ -7,13 +7,18 @@ import path from 'path';
 const BLUETOOTH_SYSFS = '/sys/class/bluetooth';
 const HCI_VERSION_REGEX = /HCI Version:\s*(?:0x([0-9a-f]+)|(\d+))/i;
 
+// /sys/class/bluetooth also lists each open link as hciN:handle; those are not adapters.
+export function isHciAdapterName(name) {
+  return /^hci\d+$/.test(name);
+}
+
 function discoverAdapters() {
   if (!fs.existsSync(BLUETOOTH_SYSFS)) {
     return [];
   }
   return fs
     .readdirSync(BLUETOOTH_SYSFS)
-    .filter((name) => name.startsWith('hci'))
+    .filter(isHciAdapterName)
     .map((name) => {
       const node = path.join(BLUETOOTH_SYSFS, name);
       let modalias = '';
