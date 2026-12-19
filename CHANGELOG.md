@@ -1,5 +1,9 @@
 # Changelog
 
+## [3.1.1] - 2026-12-19
+### Fixed
+- Bluetooth adapter detection no longer mistakes the kernel's per-connection `hciN:handle` entries in `/sys/class/bluetooth` (for example `hci0:64`) for Bluetooth adapters. With a bike connected on a single-radio Pi, the extra entry looked like an adapter change, so Gymnasticon tried to start BLE advertising on it (failing with `Command Disallowed`) and tore down and retried instead of staying connected.
+
 ## [3.1.0] - 2026-12-16
 ### Fixed
 - Malformed ANT+ device ID types fall back to the default at startup. Valid numeric strings continue to preserve existing power pairings.
