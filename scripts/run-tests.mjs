@@ -17,6 +17,7 @@ import '../src/test/hr/heart-rate-client.js';
 import '../src/test/servers/ant-server.js';
 import '../src/test/servers/ble-startup.js';
 import '../src/test/servers/csc-service.js';
+import '../src/test/util/adapter-detect.js';
 import '../src/test/util/ble-scan.js';
 import '../src/test/util/ble-server-startup.js';
 import '../src/test/util/bluetooth-shutdown.js';
