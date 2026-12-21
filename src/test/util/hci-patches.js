@@ -1,5 +1,25 @@
 import test from '../support/tape.js';
-import {patchCompleteLocalName} from '../../util/hci-patches.js';
+import {patchHciFilterSize, patchCompleteLocalName} from '../../util/hci-patches.js';
+
+function fakeHci() {
+  const written = [];
+  const filters = [];
+  return {
+    written,
+    filters,
+    _isDevUp: true,
+    _socket: {write: (d) => written.push(d), setFilter: (f) => filters.push(f)},
+  };
+}
+
+test('patchHciFilterSize() pads the 14-byte HCI filter to 16 bytes and re-arms init', t => {
+  const hci = fakeHci();
+  patchHciFilterSize(hci);
+  hci._socket.setFilter(Buffer.alloc(14, 1));
+  t.equal(hci.filters[0].length, 16, 'filter padded');
+  t.equal(hci._isDevUp, null, 'dev-up poll will redo filter + init');
+  t.end();
+});
 
 test('patchCompleteLocalName() turns bleno\'s shortened scan-response name into a complete one', t => {
   const sent = [];
