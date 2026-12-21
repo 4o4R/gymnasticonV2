@@ -56,3 +56,37 @@ export function patchCompleteLocalName(gap) {
     return originalStartWithEir.call(this, advertisementData, scanData, ...rest);
   };
 }
+
+// NOBLE_MULTI_ROLE makes noble ignore ATT requests from peers so bleno can answer on its own
+// links, but bleno never answers on links noble opened. An unanswered request (e.g. a bike's MTU
+// exchange) hits the 30 s ATT timeout and the peer stops notifying.
+const ATT_CID = 0x0004;
+const ATT_OP_MTU_REQ = 0x02;
+const ATT_OP_MTU_RESP = 0x03;
+const ATT_ECODE_REQ_NOT_SUPP = 0x06;
+const NOBLE_SERVER_MTU = 256; // matches the MTU noble requests itself
+
+export function patchCentralAttRequests(Gatt) {
+  if (!Gatt?.prototype || Gatt.prototype.__gymnasticonAttRequestsPatched) {
+    return;
+  }
+  const originalOnAclStreamData = Gatt.prototype.onAclStreamData;
+  Gatt.prototype.onAclStreamData = function patchedOnAclStreamData(cid, data) {
+    const opcode = data?.[0];
+    const isEcho = this._currentCommand && data.equals(this._currentCommand.buffer);
+    // Even opcodes are requests; bit 6 marks commands, which take no response.
+    if (process.env.NOBLE_MULTI_ROLE && cid === ATT_CID && !isEcho && opcode % 2 === 0 && !(opcode & 0x40)) {
+      if (opcode === ATT_OP_MTU_REQ) {
+        const response = Buffer.alloc(3);
+        response.writeUInt8(ATT_OP_MTU_RESP, 0);
+        response.writeUInt16LE(NOBLE_SERVER_MTU, 1);
+        this.writeAtt(response);
+      } else {
+        this.writeAtt(this.errorResponse(opcode, 0x0000, ATT_ECODE_REQ_NOT_SUPP));
+      }
+      return;
+    }
+    return originalOnAclStreamData.call(this, cid, data);
+  };
+  Gatt.prototype.__gymnasticonAttRequestsPatched = true;
+}

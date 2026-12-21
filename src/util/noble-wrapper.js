@@ -5,7 +5,7 @@ import path from 'path';
 import {loadDependency, toDefaultExport} from './optional-deps.js';
 import {normalizeAdapterId, normalizeAdapterName} from './adapter-id.js';
 import {captureBluetoothInitialization} from './bluetooth-shutdown.js';
-import {patchHciFilterSize} from './hci-patches.js';
+import {patchHciFilterSize, patchCentralAttRequests} from './hci-patches.js';
 
 const requireFromWrapper = createRequire(import.meta.url);
 const NOBLE_REQUEST = '@abandonware/noble';
@@ -143,6 +143,14 @@ function clearDependencyCache(request) {
     if (cachedPath === entryPath || cachedPath.startsWith(packagePrefix)) {
       delete requireFromWrapper.cache[cachedPath];
     }
+  }
+}
+
+function loadNobleGatt() {
+  try {
+    return requireFromWrapper(`${NOBLE_REQUEST}/lib/hci-socket/gatt.js`);
+  } catch (_error) {
+    return null;
   }
 }
 
@@ -421,6 +429,9 @@ export const initializeBluetooth = async (adapter = 'hci0', options = {}) => {
     patchNobleInitialization(noble);
     patchNobleAdapterBinding(noble, adapter);
     patchHciFilterSize(noble?._bindings?._hci);
+    if (!usingStub) {
+      patchCentralAttRequests(loadNobleGatt());
+    }
     patchNobleMtu(noble);
     patchNobleHciInit(noble);
     patchNobleUnknownStateScan(noble);
