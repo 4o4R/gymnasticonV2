@@ -5,6 +5,7 @@ import path from 'path';
 import {loadDependency, toDefaultExport} from './optional-deps.js';
 import {normalizeAdapterId, normalizeAdapterName} from './adapter-id.js';
 import {captureBluetoothInitialization} from './bluetooth-shutdown.js';
+import {patchHciFilterSize} from './hci-patches.js';
 
 const requireFromWrapper = createRequire(import.meta.url);
 const NOBLE_REQUEST = '@abandonware/noble';
@@ -419,6 +420,7 @@ export const initializeBluetooth = async (adapter = 'hci0', options = {}) => {
 
     patchNobleInitialization(noble);
     patchNobleAdapterBinding(noble, adapter);
+    patchHciFilterSize(noble?._bindings?._hci);
     patchNobleMtu(noble);
     patchNobleHciInit(noble);
     patchNobleUnknownStateScan(noble);
