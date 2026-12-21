@@ -1,5 +1,5 @@
 import test from '../support/tape.js';
-import {patchHciFilterSize, patchCentralAttRequests, patchCompleteLocalName} from '../../util/hci-patches.js';
+import {patchHciFilterSize, patchCentralAttRequests, patchCompleteLocalName, patchPeripheralMainHandle} from '../../util/hci-patches.js';
 
 function fakeHci() {
   const written = [];
@@ -68,5 +68,32 @@ test('patchCentralAttRequests() answers peer requests on noble links in multi-ro
     if (previous === undefined) delete process.env.NOBLE_MULTI_ROLE;
     else process.env.NOBLE_MULTI_ROLE = previous;
   }
+  t.end();
+});
+
+// LE Connection Complete event parameters after the status byte: handle (2), role (1), ...
+function connComplete(handle, role) {
+  const data = Buffer.alloc(18);
+  data.writeUInt16LE(handle, 0);
+  data.writeUInt8(role, 2);
+  return data;
+}
+
+function fakeBlenoHci() {
+  return {
+    _mainHandle: null,
+    processLeConnComplete(status, data) { this._mainHandle = data.readUInt16LE(0); }, // as bleno
+  };
+}
+
+test('patchPeripheralMainHandle() keeps bleno tracking the central, not noble\'s bike link', t => {
+  const hci = fakeBlenoHci();
+  patchPeripheralMainHandle(hci);
+  hci.processLeConnComplete(0, connComplete(64, 0));
+  t.equal(hci._mainHandle, null, 'a bike link before the watch connects is not adopted');
+  hci.processLeConnComplete(0, connComplete(65, 1));
+  t.equal(hci._mainHandle, 65, 'the watch link is adopted');
+  hci.processLeConnComplete(0, connComplete(66, 0));
+  t.equal(hci._mainHandle, 65, 'a bike reconnect does not steal the handle');
   t.end();
 });

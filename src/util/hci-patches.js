@@ -90,3 +90,24 @@ export function patchCentralAttRequests(Gatt) {
   };
   Gatt.prototype.__gymnasticonAttRequestsPatched = true;
 }
+
+// bleno's HCI layer also sees the links noble opens on a shared radio, and processLeConnComplete
+// stores every new handle as bleno's main link. After a bike (re)connect, bleno then ignores the
+// watch's disconnect and never advertises again. Only adopt handles where we are the peripheral.
+const LE_ROLE_PERIPHERAL = 1;
+
+export function patchPeripheralMainHandle(hci) {
+  if (!hci || typeof hci.processLeConnComplete !== 'function' || hci.__gymnasticonMainHandlePatched) {
+    return;
+  }
+  hci.__gymnasticonMainHandlePatched = true;
+  const original = hci.processLeConnComplete;
+  hci.processLeConnComplete = function (status, data) {
+    const previous = this._mainHandle;
+    const result = original.call(this, status, data);
+    if (data?.readUInt8?.(2) !== LE_ROLE_PERIPHERAL) {
+      this._mainHandle = previous;
+    }
+    return result;
+  };
+}
