@@ -29,6 +29,7 @@ import '../src/test/util/noble-adapter-binding.js';
 import '../src/test/util/optional-deps.js';
 import '../src/test/util/runtime-regressions.js';
 import '../src/test/util/scan-coordinator.js';
+import '../src/test/util/stale-links.js';
 import '../src/test/util/timer.js';
 
 import tape from '../src/test/support/tape.js';

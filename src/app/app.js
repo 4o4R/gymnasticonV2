@@ -39,6 +39,7 @@ import {Logger} from '../util/logger.js'; // Lightweight logger abstraction.
 import {createAntStick} from '../util/ant-stick.js'; // Factory for gd-ant-plus sticks.
 import {estimateSpeedMps} from '../util/speed-estimator.js'; // Helper that estimates speed when bikes do not report it.
 import {monotonicSeconds} from '../util/time.js'; // Never-stepped clock for revolution timing (immune to NTP/system clock steps).
+import {releaseUntrackedLinks} from '../util/stale-links.js';
 import {loadDependency, toDefaultExport} from '../util/optional-deps.js'; // Optional dependency loader with stub fallback support.
 import {defaults as sharedDefaults} from './defaults.js'; // Lightweight defaults kept separate so CLI can set env vars before loading Bluetooth deps.
 
@@ -1174,6 +1175,8 @@ export class App {
           // Free the radio from optional sensor scans before bike discovery.
           await this.releaseScanOwnership('bike-connect');
           if (!this.keepRunning) break;
+          // A link noble lost track of keeps the bike connected and silent, so no scan would find it.
+          await releaseUntrackedLinks([this.noble, this.heartRateNoble], normalizeAdapterName(this.opts.bikeAdapter) || 'hci0', {log: message => this.logger.log(message)});
           // Discovery needs its own budget: autodetect consumes the scan window
           // before returning a fallback, which still needs time to connect.
           this.bike = await this.raceConnectWatchdog(this.createBikeClient({...this.opts, scanCoordinator: this.scanCoordinator}, this.noble), {discovery: true});
