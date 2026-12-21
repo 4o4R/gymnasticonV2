@@ -23,6 +23,7 @@ import '../src/test/util/ble-server-startup.js';
 import '../src/test/util/bluetooth-shutdown.js';
 import '../src/test/util/dropout-filter.js';
 import '../src/test/util/hci-patches.js';
+import '../src/test/util/health-monitor.js';
 import '../src/test/util/mac-address.js';
 import '../src/test/util/noble-adapter-binding.js';
 import '../src/test/util/optional-deps.js';
