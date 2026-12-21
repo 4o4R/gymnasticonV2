@@ -1,7 +1,12 @@
 # Changelog
 
-## [3.1.2] - 2026-12-21
+## [3.2.0] - 2026-12-21
+### Added
+- `ftms` bike profile for consoles that speak the standard Bluetooth Fitness Machine Service (Indoor Bike Data). It parses the standard fields and works with consoles that do not advertise the FTMS service; autodetect recognises iConsole+ consoles (for example the Abilica SP900) by name. For other FTMS bikes set `"bike": "ftms"`; `ftmsAddress` pins a MAC, `ftmsIdleTimeout` (default 600 s) releases an idle bike so its console can sleep, and `ftmsConsoleSleep` (default 240 s) is how long that console stays awake after release.
+- Single-radio link tuning: central links request a 30-50 ms connection interval instead of noble's 7.5-15 ms, the advertised peripheral link asks the receiver for the same interval and a 4 s supervision timeout, and link parameters, parameter-update answers and disconnect reasons are logged as `[ble-link]` lines.
+
 ### Fixed
+- The manual installer (`deploy/install.sh`) downloads Node.js from the official nodejs.org archives and verifies it against SHASUMS256.txt, because NodeSource's Node 14 setup script installs a stale signing key on current Raspberry Pi OS images.
 - Advertise the sensor with a Complete Local Name (and in the advertisement itself when it fits), so Garmin devices list it when pairing.
 - Pad the HCI socket filter from 14 to 16 bytes. Linux 6.9+ rejects the shorter filter, leaving noble stuck in state `unknown` with no devices found.
 - On a shared radio, bleno no longer adopts the bike's connection as its main link, so a watch disconnect still resumes advertising.
