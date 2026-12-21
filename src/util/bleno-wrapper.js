@@ -4,6 +4,7 @@ import path from 'path';
 import {loadDependency, toDefaultExport} from './optional-deps.js';
 import {normalizeAdapterId} from './adapter-id.js';
 import {captureBluetoothInitialization, stopBluetoothStack} from './bluetooth-shutdown.js';
+import {patchCompleteLocalName} from './hci-patches.js';
 
 const requireFromWrapper = createRequire(import.meta.url);
 const BLENO_REQUEST = '@abandonware/bleno';
@@ -116,6 +117,7 @@ export const initializeBleno = async (adapter = 'hci0', options = {}) => {
     }
     if (!usingStub) {
       guardSharedAdapter(bleno);
+      patchCompleteLocalName(bleno?._bindings?._gap);
       // SMP loads a second, management-channel socket at package import time.
       // Cache eviction gives each forced instance a different singleton, so
       // capture its owner now rather than looking up the last one at shutdown.
