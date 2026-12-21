@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.1.2] - 2026-12-21
+### Fixed
+- Advertise the sensor with a Complete Local Name (and in the advertisement itself when it fits), so Garmin devices list it when pairing.
+- Pad the HCI socket filter from 14 to 16 bytes. Linux 6.9+ rejects the shorter filter, leaving noble stuck in state `unknown` with no devices found.
+- On a shared radio, bleno no longer adopts the bike's connection as its main link, so a watch disconnect still resumes advertising.
+- In multi-role mode, peer ATT requests on links noble opens are answered (an MTU exchange gets the MTU response, other requests get Request Not Supported) instead of being ignored and timing out.
+- Close central links on the bike adapter that noble has lost track of before each bike connect attempt, so a bike left connected and silent by a missed disconnect can be found again.
+- The health monitor and advertising-stall check use the monotonic clock, so an NTP clock step after boot no longer makes fresh metrics look stale or a pending advertising restart look stalled.
+
 ## [3.1.1] - 2026-12-19
 ### Fixed
 - Bluetooth adapter detection no longer mistakes the kernel's per-connection `hciN:handle` entries in `/sys/class/bluetooth` (for example `hci0:64`) for Bluetooth adapters. With a bike connected on a single-radio Pi, the extra entry looked like an adapter change, so Gymnasticon tried to start BLE advertising on it (failing with `Command Disallowed`) and tore down and retried instead of staying connected.
