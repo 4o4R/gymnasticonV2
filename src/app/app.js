@@ -57,6 +57,9 @@ const ADAPTER_PROBE_MIN_INTERVAL_MS = 15000; // How often idle maintenance re-de
 const ADAPTER_PROBE_RIDE_INTERVAL_MS = 60000; // Throttle the synchronous sysfs/hciconfig/lsusb probe while a ride is live.
 const SERVER_RETRY_MIN_INTERVAL_MS = 15000; // Floor between automatic attempts to restore a missing BLE output.
 const ANT_PRESENCE_PROBE_INTERVAL_MS = 10000; // Throttle mid-ride ANT+ USB stick presence checks.
+const ANT_STARTUP_TIMEOUT_MS = 15000; // Close and retry a stick whose init handshake never completes.
+const ANT_RETRY_MAX_DELAY_MS = 5 * 60 * 1000; // Cap exponential ANT+ retry backoff at 5 minutes.
+const ANT_RETRY_SUMMARY_INTERVAL_MS = 10 * 60 * 1000; // Throttle repeated ANT+ failure summaries.
 const BIKE_WAIT_LOG_INTERVAL_MS = 10 * 60 * 1000; // Repeat idle bike-wait summaries at most every 10 minutes.
 const DISCOVERY_WATCHDOG_MARGIN_MS = 5000; // Give autodetect fallback a margin for event-loop stalls after its scan window.
 const DEFAULT_BIKE_CONNECT_TIMEOUT_SECONDS = 30; // Safe fallback when bikeConnectTimeout is 0/negative/invalid.
@@ -167,8 +170,13 @@ export class App {
     this.antEnabled = antRequested; // Store the resolved ANT+ enable switch for later checks.
     this.antStickClosed = true;
     this.antStartPending = false;
+    this.antStartPendingSince = 0;
     this.antStartQueued = false;
     this.antStickReleasePromise = null;
+    this.antRetryDelayMs = ANT_PRESENCE_PROBE_INTERVAL_MS;
+    this.antNextRetryAt = 0;
+    this.antFailureCount = 0;
+    this.lastAntFailureLogAt = 0;
     this.lastAntPresenceCheck = 0;
     if (this.antEnabled) { // Only create ANT+ resources when needed to avoid probing hardware unnecessarily.
       try {
@@ -777,12 +785,59 @@ export class App {
     }
   }
 
+  setAntStartPending() {
+    this.antStartPending = true;
+    this.antStartPendingSince = Date.now();
+  }
+
+  clearAntStartPending() {
+    this.antStartPending = false;
+    this.antStartPendingSince = 0;
+  }
+
+  resetAntRetryBackoff() {
+    this.antRetryDelayMs = ANT_PRESENCE_PROBE_INTERVAL_MS;
+    this.antNextRetryAt = 0;
+    this.antFailureCount = 0;
+    this.lastAntFailureLogAt = 0;
+  }
+
+  noteAntFailure(logFirstFailure) {
+    this.antFailureCount += 1;
+    const now = Date.now();
+    const retryDelay = this.antRetryDelayMs;
+    this.antNextRetryAt = now + retryDelay;
+    this.antRetryDelayMs = Math.min(ANT_RETRY_MAX_DELAY_MS, retryDelay * 2);
+    if (this.antFailureCount === 1) {
+      this.lastAntFailureLogAt = now;
+      if (typeof logFirstFailure === 'function') {
+        logFirstFailure();
+      }
+      return;
+    }
+    if (now - this.lastAntFailureLogAt >= ANT_RETRY_SUMMARY_INTERVAL_MS) {
+      this.lastAntFailureLogAt = now;
+      this.logger.warn(
+        `[gym-app] ANT+ still unavailable (${this.antFailureCount} attempts); retrying every ${Math.round(retryDelay / 1000)}s`
+      );
+    }
+  }
+
   async maintainAntOutput() {
     if (!this.antEnabled || !this.antStick || !this.antServer) return;
     const now = Date.now();
-    if (now - this.lastAntPresenceCheck < ANT_PRESENCE_PROBE_INTERVAL_MS) return;
-    this.lastAntPresenceCheck = now;
+    if (
+      this.antStartPending &&
+      this.antStartPendingSince > 0 &&
+      now - this.antStartPendingSince >= ANT_STARTUP_TIMEOUT_MS
+    ) {
+      this.stopAnt();
+      this.noteAntFailure(() => this.logger.warn('ANT+ stick did not finish starting; closing it to retry'));
+      return;
+    }
     if (this.antServer.isRunning) {
+      if (now - this.lastAntPresenceCheck < ANT_PRESENCE_PROBE_INTERVAL_MS) return;
+      this.lastAntPresenceCheck = now;
       let present = true;
       try {
         present = typeof this.antStick.probePresence === 'function'
@@ -801,6 +856,16 @@ export class App {
     if (this.antStartPending || this.antStartQueued || this.antStickReleasePromise) {
       return;
     }
+    if (this.antStick.opened === true) {
+      this.logger.log('[gym-app] ANT+ stick is open but not running; closing it before retry');
+      this.stopAnt();
+      return;
+    }
+    if (now < this.antNextRetryAt) {
+      return;
+    }
+    if (now - this.lastAntPresenceCheck < ANT_PRESENCE_PROBE_INTERVAL_MS) return;
+    this.lastAntPresenceCheck = now;
     let present = false;
     try {
       present = Boolean(this.antStick.is_present());
@@ -809,7 +874,9 @@ export class App {
       return;
     }
     if (!present) return;
-    this.logger.log('[gym-app] ANT+ stick appeared; starting ANT+ output');
+    if (this.antFailureCount === 0) {
+      this.logger.log('[gym-app] ANT+ stick appeared; starting ANT+ output');
+    }
     this.startAnt();
   }
 
@@ -2228,28 +2295,35 @@ export class App {
       });
       return;
     }
+    if (!this.antServer.isRunning && this.antStick.opened === true) {
+      this.logger.warn('[gym-app] ANT+ stick is already open but not running; closing it before retry');
+      this.stopAnt();
+      return;
+    }
     this.antStartQueued = false;
     try {
       if (!this.antStick.is_present()) { // If the stick is not detected, log and fall back to BLE-only mode.
-        this.antStartPending = false;
+        this.clearAntStartPending();
         this.logger.log('no ANT+ stick found');
         return;
       }
     } catch (err) {
-      this.antStartPending = false;
-      this.logger.error('failed to probe ANT+ stick; continuing without ANT+', err);
+      this.clearAntStartPending();
+      this.noteAntFailure(() => this.logger.error('failed to probe ANT+ stick; continuing without ANT+', err));
       return;
     }
     try {
-      this.antStartPending = true;
+      this.setAntStartPending();
       const opened = this.antStick.open();
       if (opened === false) {
-        this.antStartPending = false;
-        this.logger.error('failed to open ANT+ stick');
+        this.clearAntStartPending();
+        this.noteAntFailure(() => this.logger.error('failed to open ANT+ stick'));
         return;
       }
       this.antStickClosed = false;
-      this.logger.log('[gym-app] ANT+ stick detected; BLE adapter selection does not affect ANT+ USB transport');
+      if (this.antFailureCount === 0) {
+        this.logger.log('[gym-app] ANT+ stick detected; BLE adapter selection does not affect ANT+ USB transport');
+      }
       const hasEventEmitter = typeof this.antStick.on === 'function';
       // Teaching note: gd-ant-plus fires the 'startup' event only after its
       // init handshake (reset -> capabilities -> network key) completes. If
@@ -2261,8 +2335,8 @@ export class App {
         this.onAntStickStartup();
       }
     } catch (err) {
-      this.antStartPending = false;
-      this.logger.error('failed to open ANT+ stick', err);
+      this.clearAntStartPending();
+      this.noteAntFailure(() => this.logger.error('failed to open ANT+ stick', err));
     }
   }
 
@@ -2295,14 +2369,18 @@ export class App {
     if (!this.antStartPending) {
       return; // A late startup from a stopped/closed stick must not restart broadcasting.
     }
-    this.antStartPending = false;
-    this.logger.log('ANT+ stick opened');
+    const failedAttempts = this.antFailureCount;
+    this.clearAntStartPending();
+    this.logger.log(failedAttempts > 0
+      ? `ANT+ stick opened after ${failedAttempts} failed attempt${failedAttempts === 1 ? '' : 's'}`
+      : 'ANT+ stick opened');
     this.antStickClosed = false;
     this.antServer.start();
+    this.resetAntRetryBackoff();
   }
 
   stopAnt() {
-    this.antStartPending = false;
+    this.clearAntStartPending();
     this.antStartQueued = false;
     if (this.antServer) {
       if (this.antServer.isRunning) {

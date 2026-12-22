@@ -90,6 +90,11 @@ class DynamicAntStick extends EventEmitter {
     return Boolean(this.selectStick());
   }
 
+  /**
+   * Check whether the opened USB device is still enumerated. Probe failures
+   * and missing static enumeration return true ("present or can't prove gone")
+   * so a transient libusb error cannot stop ANT+ mid-ride.
+   */
   probePresence() {
     if (!this.opened || !this.stick) {
       return false;
@@ -105,36 +110,33 @@ class DynamicAntStick extends EventEmitter {
         return false;
       }
     });
-    if (driverClass && typeof driverClass.listDevices === 'function') {
-      try {
-        const matches = driverClass.listDevices((device) => {
-          const descriptor = device && device.deviceDescriptor;
-          return Boolean(descriptor) &&
-            descriptor.idVendor === stick.idVendor &&
-            descriptor.idProduct === stick.idProduct;
-        });
-        return Array.isArray(matches) && matches.length > 0;
-      } catch (_error) {
-        // Fall through to the driver instance probe.
-      }
+    if (!driverClass || typeof driverClass.listDevices !== 'function') {
+      return true;
     }
-    if (typeof stick.getDevices === 'function') {
-      try {
-        const devices = stick.getDevices();
-        return Array.isArray(devices) && devices.length > 0;
-      } catch (_error) {
-        return false;
-      }
+    try {
+      const openDevice = stick.device;
+      const hasOpenIdentity = Boolean(
+        openDevice &&
+        Number.isFinite(openDevice.busNumber) &&
+        Number.isFinite(openDevice.deviceAddress)
+      );
+      const matches = driverClass.listDevices((device) => {
+        if (!device) {
+          return false;
+        }
+        if (hasOpenIdentity) {
+          return device.busNumber === openDevice.busNumber &&
+            device.deviceAddress === openDevice.deviceAddress;
+        }
+        const descriptor = device.deviceDescriptor;
+        return Boolean(descriptor) &&
+          descriptor.idVendor === stick.idVendor &&
+          descriptor.idProduct === stick.idProduct;
+      });
+      return Array.isArray(matches) && matches.length > 0;
+    } catch (_error) {
+      return true;
     }
-    return false;
-  }
-
-  reset() {
-    if (!this.opened || !this.stick || typeof this.stick.reset !== 'function') {
-      return false;
-    }
-    this.stick.reset();
-    return true;
   }
 
   open() {

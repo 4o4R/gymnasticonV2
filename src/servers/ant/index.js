@@ -47,8 +47,6 @@ const HRM_PATTERN_LENGTH = 68;
 const HRM_BACKGROUND_PAGES = [0x01, 0x02, 0x03];
 const POWER_PAGE_CYCLE_LENGTH = 100; // 98 power pages + 0x50 + 0x51; below the 121-message maximum to allow for timer drift.
 const SYNC_ERROR_WINDOW_MS = 10000;
-const SYNC_RESET_THRESHOLD = 3;
-const SYNC_RESET_MIN_INTERVAL_MS = 30000;
 const SYNC_WARNING_MIN_INTERVAL_MS = 10000;
 
 // Common page 0x50/0x51 identity defaults. manufacturerId 0xFFFF is the
@@ -538,7 +536,6 @@ export class AntServer {
     this._now = typeof options.now === 'function' ? options.now : () => Date.now();
     this._syncErrorTimes = [];
     this._lastSyncWarningAt = -Infinity;
-    this._lastSyncResetAt = -Infinity;
     this._listenersAttached = false;
     this._onStickError = this.handleStickError.bind(this);
     this._onStickStartup = this.handleStickStartup.bind(this);
@@ -627,10 +624,10 @@ export class AntServer {
   }
 
   /**
-   * gd-ant-plus emits "SYNC missing" for a framing glitch and keeps reading;
-   * the radio is still usable, so do not suspend broadcasting. Repeated
-   * errors within a short window can indicate a wedged stick, so reset it at
-   * a rate-limited cadence and let the startup event reprogram channels.
+   * gd-ant-plus emits "SYNC missing" when its inbound parser loses framing and
+   * it never scans forward to resync. Resetting the stick cannot help because
+   * reprogramming channels depends on the same broken inbound path, while
+   * broadcasting is outbound only and continues. Just log, rate-limited.
    * @private
    */
   handleSyncMissing(error) {
@@ -642,24 +639,8 @@ export class AntServer {
     this._syncErrorTimes.push(now);
     if (now - this._lastSyncWarningAt >= SYNC_WARNING_MIN_INTERVAL_MS) {
       this._lastSyncWarningAt = now;
-      console.warn(`[gym-ant] ANT+ framing warning: ${describeStickError(error)}; keeping channels active`);
-    }
-    if (this._syncErrorTimes.length < SYNC_RESET_THRESHOLD) {
-      return;
-    }
-    if (now - this._lastSyncResetAt < SYNC_RESET_MIN_INTERVAL_MS) {
-      return;
-    }
-    this._lastSyncResetAt = now;
-    this._syncErrorTimes = [];
-    if (typeof this.stick?.reset !== 'function') {
-      return;
-    }
-    debuglog('ANT+ stick reset after repeated SYNC-missing errors');
-    try {
-      this.stick.reset();
-    } catch (resetError) {
-      this.handleStickFault(resetError);
+      const count = this._syncErrorTimes.length;
+      console.warn(`[gym-ant] ANT+ framing warning: ${describeStickError(error)} (${count} framing warning${count === 1 ? '' : 's'} in 10s); keeping channels active`);
     }
   }
 

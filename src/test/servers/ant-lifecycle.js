@@ -43,8 +43,10 @@ class FakeUsbAntStick extends EventEmitter {
     this.present = present;
     this.log = log;
     this.closeCalls = 0;
-    this.resetCalls = 0;
     this.opened = false;
+    this.idVendor = 0x0fcf;
+    this.idProduct = 0x1009;
+    this.device = {busNumber: 1, deviceAddress: 7};
   }
 
   is_present() {
@@ -52,11 +54,8 @@ class FakeUsbAntStick extends EventEmitter {
   }
 
   getDevices() {
-    return this.present ? [{}] : [];
-  }
-
-  reset() {
-    this.resetCalls += 1;
+    // gd-ant-plus filters USBDriver.deviceInUse, so an open device is omitted.
+    return this.opened ? [] : (this.present ? [this.device] : []);
   }
 
   open() {
@@ -71,6 +70,7 @@ class FakeUsbAntStick extends EventEmitter {
 
   close() {
     this.closeCalls += 1;
+    this.opened = false;
     this.emit('shutdown');
     // Mirrors gd-ant-plus unblocking the USB device synchronously after the
     // shutdown event in the same call stack.
@@ -223,56 +223,76 @@ test('AntServer waits for app start on initial stick startup event', t => {
   t.end();
 });
 
-test('DynamicAntStick resets and probes hardware presence without trusting the open flag', async t => {
-  let listDevicesCalls = 0;
-  class StaticProbeStick extends EventEmitter {
+test('DynamicAntStick probes hardware presence using static device identity', async t => {
+  let behavior = 'match';
+  const openDevice = {busNumber: 1, deviceAddress: 4};
+  const otherDevices = [
+    {busNumber: 1, deviceAddress: 9},
+    {busNumber: 2, deviceAddress: 4},
+  ];
+  class ProbeStick extends EventEmitter {
     constructor() {
       super();
       this.idVendor = 0x0fcf;
       this.idProduct = 0x1009;
-      this.resetCalls = 0;
-      StaticProbeStick.last = this;
     }
     is_present() { return true; }
     getDevices() { return []; }
-    open() { return true; }
-    reset() { this.resetCalls += 1; }
+    open() {
+      this.device = openDevice;
+      return true;
+    }
     close() { this.emit('shutdown'); }
     static listDevices(filterFn) {
-      listDevicesCalls += 1;
+      if (behavior === 'throw') {
+        throw new Error('transient libusb error');
+      }
+      const devices = behavior === 'match' ? [openDevice] : otherDevices;
+      return devices.filter(filterFn || (() => true));
+    }
+  }
+  const dynamic = new DynamicAntStick({GarminStick3: ProbeStick});
+  t.equal(dynamic.probePresence(), false, 'presence probe is false before open');
+  t.equal(dynamic.open(), true, 'stick opens');
+  t.equal(dynamic.probePresence(), true, 'matching busNumber/deviceAddress reports present');
+  behavior = 'different';
+  t.equal(dynamic.probePresence(), false, 'different busNumber/deviceAddress reports absent');
+  behavior = 'throw';
+  t.equal(dynamic.probePresence(), true, 'static listDevices errors count as present');
+  await dynamic.close();
+
+  class VendorStick extends EventEmitter {
+    constructor() {
+      super();
+      this.idVendor = 0x0fcf;
+      this.idProduct = 0x1009;
+    }
+    is_present() { return true; }
+    open() { return true; }
+    close() { this.emit('shutdown'); }
+    static listDevices(filterFn) {
       return [{deviceDescriptor: {idVendor: 0x0fcf, idProduct: 0x1009}}].filter(filterFn || (() => true));
     }
   }
-  const dynamic = new DynamicAntStick({GarminStick3: StaticProbeStick});
-  t.equal(dynamic.probePresence(), false, 'presence probe is false before open');
-  t.equal(dynamic.reset(), false, 'reset before open is a no-op');
-  t.equal(dynamic.open(), true, 'stick opens');
-  t.equal(dynamic.probePresence(), true, 'static listDevices detects the open device despite deviceInUse filtering');
-  t.equal(listDevicesCalls, 1, 'probe queried the static device list');
-  t.equal(dynamic.reset(), true, 'reset forwards to the open stick');
-  t.equal(StaticProbeStick.last.resetCalls, 1, 'underlying reset called once');
-  await dynamic.close();
-  t.equal(dynamic.reset(), false, 'reset after close is a no-op');
+  const vendor = new DynamicAntStick({GarminStick3: VendorStick});
+  t.equal(vendor.open(), true, 'vendor-fallback stick opens');
+  t.equal(vendor.probePresence(), true, 'vendor/product ID fallback reports present');
+  await vendor.close();
 
-  let devicePresent = true;
-  class DeviceProbeStick extends EventEmitter {
+  class NoListStick extends EventEmitter {
     constructor() {
       super();
-      this.resetCalls = 0;
-      DeviceProbeStick.last = this;
+      this.idVendor = 0x0fcf;
+      this.idProduct = 0x1009;
     }
-    is_present() { return devicePresent; }
-    getDevices() { return devicePresent ? [{}] : []; }
+    is_present() { return true; }
     open() { return true; }
-    reset() { this.resetCalls += 1; }
     close() { this.emit('shutdown'); }
   }
-  const fallback = new DynamicAntStick({GarminStick3: DeviceProbeStick});
-  t.equal(fallback.open(), true, 'second stick opens');
-  t.equal(fallback.probePresence(), true, 'fallback getDevices detects presence');
-  devicePresent = false;
-  t.equal(fallback.probePresence(), false, 'probe reports a vanished device');
-  await fallback.close();
+  const noList = new DynamicAntStick({GarminStick3: NoListStick});
+  t.equal(noList.open(), true, 'no-list stick opens');
+  t.equal(noList.probePresence(), true, 'missing static listDevices cannot prove absence');
+  await noList.close();
   t.end();
 });
 
@@ -295,65 +315,38 @@ test('AntServer keeps broadcasting after one SYNC-missing error without resettin
   t.end();
 });
 
-test('AntServer resets the stick after repeated SYNC-missing errors and reprograms channels on startup', t => {
+test('AntServer keeps broadcasting and never resets after repeated SYNC-missing errors', t => {
   let now = 1000;
   const stick = new FakeStick();
   const server = new AntServer(stick, {now: () => now});
-  server.start();
-  const initialWrites = stick.writes.length;
-  t.equal(initialWrites, 30, 'initial channel setup written');
-
-  stick.emit('error', {error: 'SYNC missing', context: Buffer.from([0])});
-  now += 1000;
-  stick.emit('error', {error: 'SYNC missing', context: Buffer.from([1])});
-  t.equal(stick.resetCalls, 0, 'two errors do not trigger a reset');
-  t.equal(server.isRunning, true, 'server remains running between glitches');
-  now += 1000;
-  stick.emit('error', {error: 'SYNC missing', context: Buffer.from([2])});
-  t.equal(stick.resetCalls, 1, 'third error inside 10s resets the stick once');
-  t.equal(server.isRunning, true, 'reset does not mark the server stopped');
-  server.onBroadcastInterval();
-  t.equal(stick.writes.length, initialWrites + 1, 'broadcasts continue while the stick restarts');
-
-  t.doesNotThrow(() => stick.emit('startup'), 'reset startup event is handled');
-  t.equal(stick.writes.length, initialWrites + 31, 'all channel setup messages are resent after reset startup');
-  const resent = stick.writes.slice(initialWrites + 1, initialWrites + 31);
-  t.equal(messageId(resent[0]), 0x42, 'resent sequence starts with assign channel');
-  server.onBroadcastInterval();
-  t.equal(stick.writes.length, initialWrites + 32, 'broadcasts resume after channel reprogramming');
-  server.close();
-  t.end();
-});
-
-test('AntServer rate-limits SYNC-missing resets to one per 30 seconds', t => {
-  let now = 5000;
-  const stick = new FakeStick();
-  const server = new AntServer(stick, {now: () => now});
-  server.start();
-  const glitch = () => stick.emit('error', {error: 'SYNC missing', context: Buffer.from([0])});
-
-  glitch();
-  now += 1000;
-  glitch();
-  now += 1000;
-  glitch();
-  t.equal(stick.resetCalls, 1, 'initial burst triggers one reset');
-
-  now += 1000;
-  glitch();
-  now += 500;
-  glitch();
-  now += 500;
-  glitch();
-  t.equal(stick.resetCalls, 1, 'a second burst inside 30s is suppressed');
-
-  now = 5000 + 30000;
-  glitch();
-  now += 1000;
-  glitch();
-  now += 1000;
-  glitch();
-  t.equal(stick.resetCalls, 2, 'reset allowed again after the 30s cooldown');
+  const warnings = [];
+  const originalWarn = console.warn;
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    server.start();
+    const initialWrites = stick.writes.length;
+    t.equal(initialWrites, 30, 'initial channel setup written');
+    for (let i = 0; i < 10; i++) {
+      stick.emit('error', {error: 'SYNC missing', context: Buffer.from([i])});
+      now += 500;
+    }
+    t.equal(stick.resetCalls, 0, 'repeated framing errors never reset the stick');
+    t.equal(server.isRunning, true, 'server remains running');
+    t.equal(server._suspended, false, 'server is not suspended');
+    server.onBroadcastInterval();
+    server.onSpeedCadenceInterval();
+    server.onHrmInterval();
+    server.onFecInterval();
+    t.equal(stick.writes.length, initialWrites + 6, 'broadcast timers keep writing after framing errors');
+    t.equal(warnings.length, 1, 'at most one warning is logged inside the 10s window');
+    t.match(warnings[0], /framing warning.*keeping channels active/i, 'warning includes framing error details');
+    now += 10000;
+    stick.emit('error', {error: 'SYNC missing', context: Buffer.from([11])});
+    t.equal(warnings.length, 2, 'warning is rate-limited to one per 10s');
+    t.equal(stick.resetCalls, 0, 'still no reset after the warning window');
+  } finally {
+    console.warn = originalWarn;
+  }
   server.close();
   t.end();
 });

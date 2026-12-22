@@ -996,6 +996,266 @@ test('App.maintainConnections() waits for a pending ANT+ stick close before reop
   t.end();
 });
 
+test('App.maintainAntOutput() closes and retries a stick whose startup never completes', async t => {
+  const clock = sinon.useFakeTimers({now: 1700000000000});
+  const app = createTestApp({antEnabled: true, heartRateEnabled: false});
+  const warnings = [];
+  let opens = 0;
+  let closes = 0;
+  let stops = 0;
+  app.logger = {
+    log: () => {},
+    warn: (...args) => warnings.push(args.join(' ')),
+    error: () => {},
+  };
+  app.antStick = {
+    opened: false,
+    is_present: () => true,
+    open() {
+      opens += 1;
+      this.opened = true;
+      return true;
+    },
+    on() {},
+    close() {
+      closes += 1;
+      this.opened = false;
+    },
+  };
+  app.antServer = {
+    isRunning: false,
+    start() { this.isRunning = true; },
+    stop() {
+      stops += 1;
+      this.isRunning = false;
+    },
+  };
+  try {
+    app.startAnt();
+    t.equal(opens, 1, 'initial open succeeds');
+    t.equal(app.antStartPending, true, 'startup is pending');
+    clock.tick(14999);
+    await app.maintainAntOutput();
+    t.equal(closes, 0, 'stick stays open before the 15s startup timeout');
+    clock.tick(1);
+    await app.maintainAntOutput();
+    t.equal(closes, 1, 'startup timeout closes the stick');
+    t.equal(stops, 1, 'server stop is called during timeout cleanup');
+    t.equal(app.antStartPending, false, 'pending startup is cleared');
+    t.equal(app.antStartPendingSince, 0, 'pending timestamp is cleared');
+    t.equal(warnings.filter(line => line.includes('did not finish starting')).length, 1, 'timeout warning logged');
+    t.equal(app.antNextRetryAt, 1700000000000 + 15000 + 10000, 'first retry is scheduled after the initial 10s backoff');
+
+    await app.maintainAntOutput();
+    t.equal(opens, 1, 'no retry before backoff expires');
+    clock.tick(9999);
+    await app.maintainAntOutput();
+    t.equal(opens, 1, 'still waiting one millisecond before retry');
+    clock.tick(1);
+    await app.maintainAntOutput();
+    t.equal(opens, 2, 'stick is reopened after backoff expires');
+    t.equal(app.antStartPending, true, 'second startup is pending');
+    app.onAntStickStartup();
+    t.equal(app.antServer.isRunning, true, 'startup resumes ANT+ output');
+    t.equal(app.antRetryDelayMs, 10000, 'successful startup resets retry delay');
+    t.equal(app.antNextRetryAt, 0, 'successful startup clears retry deadline');
+  } finally {
+    app.antEnabled = false;
+    clock.restore();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.maintainAntOutput() closes an open wrapper before attempting a reopen', async t => {
+  const clock = sinon.useFakeTimers({now: 1700000000000});
+  const app = createTestApp({antEnabled: true, heartRateEnabled: false});
+  let opens = 0;
+  let closes = 0;
+  let startAntCalls = 0;
+  app.logger = {log() {}, warn() {}, error() {}};
+  app.antStick = {
+    opened: true,
+    is_present: () => true,
+    open() {
+      opens += 1;
+      this.opened = true;
+      return true;
+    },
+    on() {},
+    close() {
+      closes += 1;
+      this.opened = false;
+    },
+  };
+  app.antStickClosed = false;
+  app.antServer = {
+    isRunning: false,
+    start() { this.isRunning = true; },
+    stop() { this.isRunning = false; },
+  };
+  const realStartAnt = app.startAnt.bind(app);
+  app.startAnt = () => {
+    startAntCalls += 1;
+    return realStartAnt();
+  };
+  try {
+    await app.maintainAntOutput();
+    t.equal(closes, 1, 'open wrapper is closed when the server is not running');
+    t.equal(startAntCalls, 0, 'startAnt is never called while the wrapper is open');
+    t.equal(opens, 0, 'no reopen happens in the same tick');
+    t.equal(app.antStick.opened, false, 'wrapper reports closed');
+
+    clock.tick(10000);
+    await app.maintainAntOutput();
+    t.equal(startAntCalls, 1, 'next maintenance tick reopens the closed wrapper');
+    t.equal(opens, 1, 'fresh open is attempted');
+    t.equal(app.antStartPending, true, 'startup is pending after reopen');
+  } finally {
+    app.antEnabled = false;
+    clock.restore();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.startAnt() retries failed opens with capped exponential backoff and throttled logs', async t => {
+  const clock = sinon.useFakeTimers({now: 1700000000000});
+  const app = createTestApp({antEnabled: true, heartRateEnabled: false});
+  const errors = [];
+  const warnings = [];
+  const openTimes = [];
+  let opens = 0;
+  let shouldOpen = false;
+  app.logger = {
+    log: () => {},
+    warn: (...args) => warnings.push(args.join(' ')),
+    error: (...args) => errors.push(args.join(' ')),
+  };
+  app.antStick = {
+    opened: false,
+    is_present: () => true,
+    open() {
+      opens += 1;
+      openTimes.push(Date.now());
+      this.opened = shouldOpen;
+      return shouldOpen;
+    },
+    on() {},
+    close() { this.opened = false; },
+  };
+  app.antServer = {
+    isRunning: false,
+    start() { this.isRunning = true; },
+    stop() { this.isRunning = false; },
+  };
+  try {
+    app.startAnt();
+    t.equal(opens, 1, 'first open fails');
+    t.equal(errors.filter(line => line.includes('failed to open ANT+ stick')).length, 1,
+      'first open failure is logged in full');
+    t.equal(app.antNextRetryAt, Date.now() + 10000, 'first retry scheduled after 10s');
+    t.equal(app.antRetryDelayMs, 20000, 'delay doubles after the first failure');
+
+    const expectedGaps = [10000, 20000, 40000, 80000, 160000, 300000, 300000];
+    for (const gap of expectedGaps) {
+      const before = opens;
+      clock.tick(gap - 1);
+      await app.maintainAntOutput();
+      t.equal(opens, before, `no retry before ${gap}ms`);
+      clock.tick(1);
+      await app.maintainAntOutput();
+      t.equal(opens, before + 1, `retry attempted after ${gap}ms`);
+    }
+    const actualGaps = openTimes.slice(1).map((time, index) => time - openTimes[index]);
+    t.deepEqual(actualGaps, expectedGaps, 'retry gaps grow 10s, 20s, 40s ... capped at 5 minutes');
+    t.equal(app.antRetryDelayMs, 300000, 'backoff remains capped at 5 minutes');
+    t.equal(errors.filter(line => line.includes('failed to open ANT+ stick')).length, 1,
+      'repeated open failures are not logged every attempt');
+    t.equal(warnings.filter(line => line.includes('ANT+ still unavailable')).length, 1,
+      'a single 10-minute summary is logged during the long retry loop');
+
+    shouldOpen = true;
+    clock.tick(300000);
+    await app.maintainAntOutput();
+    t.equal(opens, expectedGaps.length + 2, 'retry opens the stick once it starts succeeding');
+    app.onAntStickStartup();
+    t.equal(app.antRetryDelayMs, 10000, 'successful startup resets backoff delay');
+    t.equal(app.antNextRetryAt, 0, 'successful startup clears retry deadline');
+    t.equal(app.antFailureCount, 0, 'successful startup clears failure count');
+
+    app.stopAnt();
+    shouldOpen = false;
+    const failureTime = Date.now();
+    app.startAnt();
+    t.equal(app.antNextRetryAt, failureTime + 10000, 'failure after success starts again from 10s');
+  } finally {
+    app.antEnabled = false;
+    clock.restore();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.run() tries a fresh ANT+ start immediately even while backoff is active', async t => {
+  const app = createTestApp({antEnabled: true, heartRateEnabled: false});
+  let opens = 0;
+  let opensDuringRide = 0;
+  let pendingDuringRide = false;
+  app.logger = {log() {}, warn() {}, error() {}};
+  app.antStick = {
+    opened: false,
+    is_present: () => true,
+    open() {
+      opens += 1;
+      this.opened = true;
+      return true;
+    },
+    on() {},
+    close() { this.opened = false; },
+  };
+  app.antServer = {
+    isRunning: false,
+    start() { this.isRunning = true; },
+    stop() { this.isRunning = false; },
+  };
+  app.antNextRetryAt = Date.now() + 300000;
+  app.antRetryDelayMs = 300000;
+  app.antFailureCount = 3;
+  app.createBikeClient = async () => {
+    const bike = new EventEmitter();
+    bike.address = 'AA:BB:CC:DD:EE:FF';
+    bike.connect = async () => {};
+    bike.disconnect = async () => {};
+    return bike;
+  };
+  app.attachNobleDiagnostics = () => {};
+  app.ensureBluetoothPoweredOn = async () => {};
+  app.ensureServerStarted = async () => {};
+  app.startOptionalSensors = async () => {};
+  app.waitForRestartSignal = async () => {
+    opensDuringRide = opens;
+    pendingDuringRide = app.antStartPending;
+    app.keepRunning = false;
+  };
+  try {
+    await app.run();
+    t.equal(opens, 1, 'fresh bike connection immediately attempts startAnt');
+    t.equal(opensDuringRide, 1, 'open happens while the ride is connected, before teardown');
+    t.equal(pendingDuringRide, true, 'immediate attempt waits for the startup event');
+  } finally {
+    app.antEnabled = false;
+    app.bikeConnected = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
 test('App.logRadioMap() reports bike/advertise/hr/ant assignments in one line', (t) => {
   const app = createTestApp();
   const logs = [];
