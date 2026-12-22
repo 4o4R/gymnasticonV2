@@ -1,0 +1,1 @@
+Fixes Raspberry Pi OS Bookworm first-boot provisioning so Wi-Fi and gymnasticon.json are read from the macOS/Windows-visible bootfs partition. Includes modern Pi Zero 2 W and legacy Pi Zero images with SHA256 checksums.
