@@ -1,5 +1,9 @@
 # Changelog
 
+## [3.2.1] - 2026-12-21
+### Changed
+- Gymnasticon V2 is now licensed under the MIT + NO CLAUDE License (MITNC-1.0); see `LICENSE`. `package.json` declares `SEE LICENSE IN LICENSE`. Portions derived from the original ptx2/gymnasticon project remain MIT-licensed (`THIRD-PARTY-NOTICES.md`), which now ships in the npm package and the Raspberry Pi images.
+
 ## [3.2.0] - 2026-12-21
 ### Added
 - `ftms` bike profile for consoles that speak the standard Bluetooth Fitness Machine Service (Indoor Bike Data). It parses the standard fields and works with consoles that do not advertise the FTMS service; autodetect recognises iConsole+ consoles (for example the Abilica SP900) by name. For other FTMS bikes set `"bike": "ftms"`; `ftmsAddress` pins a MAC, `ftmsIdleTimeout` (default 600 s) releases an idle bike so its console can sleep, and `ftmsConsoleSleep` (default 240 s) is how long that console stays awake after release.

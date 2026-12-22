@@ -377,7 +377,8 @@ tar \
   deploy/gymnasticon.service \
   README.md \
   CHANGELOG.md \
-  LICENSE || { echo "Failed to create ${SRC_ARCHIVE} (tar exited with $?)" >&2; exit 1; }
+  LICENSE \
+  THIRD-PARTY-NOTICES.md || { echo "Failed to create ${SRC_ARCHIVE} (tar exited with $?)" >&2; exit 1; }
 find stage-gymnasticon -type f -name '*.sh' -exec sed -i 's/\r$//' {} +
 find stage-gymnasticon -type f -name '*.sh' -exec chmod +x {} +
 sed -i 's/\r$//' config # strip potential CRLF endings introduced by Windows checkouts so pi-gen parses the config
