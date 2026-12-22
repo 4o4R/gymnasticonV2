@@ -1090,3 +1090,102 @@ test('App.ensureServerStarted() coalesces concurrent starts into one attempt', a
   }
   t.end();
 });
+
+test('App enables heart-rate output independently from external sensor scanning', (t) => {
+  const singleAuto = createTestApp({heartRateEnabled: undefined, multiAdapter: false});
+  const disabled = createTestApp({heartRateEnabled: false, multiAdapter: false});
+  const bikeSource = createTestApp({heartRateEnabled: true, multiAdapter: true, heartRateSource: 'bike'});
+  const sensorSource = createTestApp({multiAdapter: false, heartRateSource: 'sensor'});
+  try {
+    t.equal(singleAuto.heartRateOutputEnabled, true, 'auto output is enabled even on one adapter');
+    t.equal(singleAuto.heartRateAutoPreference, false, 'single-adapter auto mode does not scan for BLE HR');
+    t.equal(singleAuto.hrClient, null, 'no external HR client without a second adapter');
+    t.equal(disabled.heartRateOutputEnabled, false, 'heartRateEnabled false disables output');
+    t.equal(disabled.hrClient, null, 'disabled HR has no client');
+    t.equal(bikeSource.heartRateOutputEnabled, true, 'bike source keeps HR output enabled');
+    t.equal(bikeSource.hrClient, null, 'bike source does not scan for BLE HR');
+    t.ok(sensorSource.hrClient, 'sensor source opts into BLE HR scanning on one adapter');
+  } finally {
+    destroyTestApp(singleAuto);
+    destroyTestApp(disabled);
+    destroyTestApp(bikeSource);
+    destroyTestApp(sensorSource);
+  }
+  t.end();
+});
+
+test('App merges console and BLE heart rate according to heartRateSource', (t) => {
+  let clock = 100;
+  const updates = [];
+  const latest = () => updates[updates.length - 1];
+  const app = createTestApp({monotonicNow: () => clock, heartRateSource: 'auto'});
+  app.server = {
+    ensureCscCapabilities() {},
+    updatePower() {},
+    updateCsc() {},
+    updateHeartRate(hr) { updates.push(hr); },
+  };
+  app.antServer = {
+    isRunning: false,
+    updateMeasurement() {},
+    updateHeartRate(hr) { updates.push(hr); },
+  };
+  try {
+    app.onBikeStats({power: 150, cadence: 80, speed: 5, heartRate: 140});
+    t.equal(latest(), 140, 'console heart rate is forwarded when no BLE sensor is present');
+
+    clock += 1;
+    app.onHeartRate(155);
+    t.equal(latest(), 155, 'BLE sensor heart rate is forwarded');
+
+    app.onBikeStats({power: 150, cadence: 80, speed: 5, heartRate: 141});
+    t.equal(latest(), 155, 'fresh BLE sensor reading wins in auto mode');
+
+    clock = 112; // 11 seconds after the BLE reading at t=101.
+    app.onBikeStats({power: 150, cadence: 80, speed: 5, heartRate: 142});
+    t.equal(latest(), 142, 'stale BLE reading falls back to console heart rate');
+
+    app.heartRateSource = 'bike';
+    app.onHeartRate(160);
+    app.onBikeStats({power: 150, cadence: 80, speed: 5, heartRate: 143});
+    t.equal(latest(), 143, 'bike source ignores BLE sensor heart rate');
+
+    app.heartRateSource = 'sensor';
+    t.equal(app.resolveHeartRate(), 160, 'sensor source uses a fresh BLE reading');
+    app.onHeartRate(0);
+    t.equal(app.resolveHeartRate(), 0, 'zero BLE reading clears the sensor reading');
+    app.onHeartRate(160);
+    clock = 200;
+    t.equal(app.resolveHeartRate(), 0, 'sensor source reports none when the BLE reading is stale');
+
+    app.heartRateSource = 'bike';
+    app.onBikeStats({power: 150, cadence: 80, speed: 5, heartRate: 0});
+    t.equal(latest(), 0, 'zero console heart rate clears the bike reading');
+  } finally {
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.publishTelemetry includes speed, distance and elapsed time for FE-C', (t) => {
+  let clock = 50;
+  let captured = null;
+  const app = createTestApp({monotonicNow: () => clock});
+  app.antServer = {
+    isRunning: true,
+    updateMeasurement(measurement) { captured = measurement; },
+    updateHeartRate() {},
+  };
+  try {
+    app.onBikeStats({power: 200, cadence: 90, speed: 6});
+    clock += 1;
+    app.onBikeStats({power: 200, cadence: 90, speed: 6});
+    t.ok(captured, 'measurement delivered to ANT+');
+    t.equal(captured.speed, 6, 'speed forwarded');
+    t.ok(captured.distanceMeters > 0, 'distance derived from wheel kinematics');
+    t.ok(captured.elapsedSeconds > 0, 'elapsed time forwarded');
+  } finally {
+    destroyTestApp(app);
+  }
+  t.end();
+});

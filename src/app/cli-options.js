@@ -139,6 +139,21 @@ export const options = {
     describe: 'explicitly enable or disable ANT+ broadcasting',
     type: 'boolean',
   },
+  'ant-hrm-enabled': {
+    describe: 'broadcast an additive ANT+ heart-rate monitor channel',
+    type: 'boolean',
+    default: defaults.antHrmEnabled,
+  },
+  'ant-fe-c-enabled': {
+    describe: 'broadcast an additive ANT+ FE-C indoor trainer channel (telemetry only)',
+    type: 'boolean',
+    default: defaults.antFeCEnabled,
+  },
+  'ant-split-speed-cadence-enabled': {
+    describe: 'broadcast additive dedicated ANT+ bike speed and cadence channels',
+    type: 'boolean',
+    default: defaults.antSplitSpeedCadenceEnabled,
+  },
   'power-scale': {
     describe: '<value> scale watts by this multiplier',
     type: 'number',
@@ -181,6 +196,12 @@ export const options = {
   'heart-rate-enabled': {
     describe: 'force-enable or disable heart-rate rebroadcast (auto when omitted)',
     type: 'boolean',
+  },
+  'heart-rate-source': {
+    describe: '<auto|bike|sensor> choose console broadcast heart rate, BLE sensor heart rate, or auto',
+    type: 'string',
+    choices: ['auto', 'bike', 'sensor'],
+    default: defaults.heartRateSource,
   },
   'sensor-connect-timeout': {
     describe: '<seconds> optional external speed/cadence sensor scan window',

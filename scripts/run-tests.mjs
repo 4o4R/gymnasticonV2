@@ -4,6 +4,7 @@ import './test-prelude.mjs';
 import '../src/test/app/simulation.js';
 import '../src/test/app/app.js';
 import '../src/test/app/config-report.js';
+import '../src/test/app/speed-options.js';
 import '../src/test/config/config-manager.js';
 import '../src/test/bikes/autodetect.js';
 import '../src/test/bikes/bot.js';

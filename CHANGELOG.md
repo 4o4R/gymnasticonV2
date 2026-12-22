@@ -1,5 +1,17 @@
 # Changelog
 
+## [3.3.0] - 2026-12-21
+### Added
+- Keiser M Series broadcasts now parse and forward the console heart rate (5 kHz strap), native distance (km or miles), gear, calories, and duration. Keiser speed now uses the console's native distance (held between 0.1 km / 0.1 mile increments) instead of only the cadence estimate.
+- Additive ANT+ profiles are broadcast alongside the existing Bicycle Power and combined Speed/Cadence channels and are enabled by default: Heart Rate Monitor (device type `0x78`, device id + 2), dedicated Bike Speed (`0x7B`, +3) and Bike Cadence (`0x7A`, +4), and FE-C indoor trainer (device type `0x11`, +5) with general FE and trainer data pages. Disable any of them with `antHrmEnabled`, `antFeCEnabled`, or `antSplitSpeedCadenceEnabled` in `gymnasticon.json`. FE-C is telemetry-only and never changes resistance.
+- ANT+ manufacturer/product common pages identify the power meter and FE-C trainer to watches and head units.
+- Heart-rate output is now independent from external BLE sensor scanning: the BLE Heart Rate Service and ANT+ HRM are available by default whenever heart rate comes from the bike console or a strap/watch. `heartRateSource` (`auto`, `bike`, or `sensor`) chooses precedence; `auto` prefers a fresh BLE strap/watch reading and falls back to console heart rate.
+- README documents `speedFallback` JSON and CLI options plus the new ANT+ profiles.
+
+### Fixed
+- Explicit `--speed-*` CLI flags now override a `speedFallback` object in `gymnasticon.json` instead of being silently replaced by it.
+- Keiser match diagnostics no longer log on every advertisement, and a console reporting the factory-default equipment ID `0` logs a one-time hint when multiple consoles may be nearby.
+
 ## [3.2.1] - 2026-12-21
 ### Changed
 - Gymnasticon V2 is now licensed under the MIT + NO CLAUDE License (MITNC-1.0); see `LICENSE`. `package.json` declares `SEE LICENSE IN LICENSE`. Portions derived from the original ptx2/gymnasticon project remain MIT-licensed (`THIRD-PARTY-NOTICES.md`), which now ships in the npm package and the Raspberry Pi images.

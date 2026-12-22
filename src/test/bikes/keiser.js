@@ -6,6 +6,7 @@ import {ScanCoordinator} from '../../util/scan-coordinator.js';
 import {
   KeiserBikeClient,
   createKeiserPeripheralFilter,
+  createKeiserSpeedEstimator,
   equipmentIdFromAdvertisement,
   normalizeEquipmentId,
 } from '../../bikes/keiser.js';
@@ -23,6 +24,29 @@ function frameWithDataType(realtime) {
   const buf = Buffer.from(KEISER_DATA_HEX, 'hex');
   buf.writeUInt8(realtime, 4);
   return buf;
+}
+
+/**
+ * Clone the documented frame with a different distance field.
+ * @param {number} tenths - distance in tenths of the selected unit.
+ * @param {object} [options]
+ * @param {boolean} [options.metric] - true for km, false for miles.
+ */
+function frameWithDistance(tenths, {metric = false} = {}) {
+  const buf = Buffer.from(KEISER_DATA_HEX, 'hex');
+  buf.writeUInt16LE((tenths & 0x7fff) | (metric ? 0x8000 : 0), 16);
+  return buf;
+}
+
+function adWithFrame(frame, address) {
+  return {
+    id: `id-${address}`,
+    address,
+    advertisement: {
+      localName: 'M3i',
+      manufacturerData: frame,
+    },
+  };
 }
 
 /**
@@ -56,6 +80,59 @@ test('parse() parses Keiser indoor bike data values', t => {
   t.equal(type, 'stats', 'message type');
   t.equal(power, 115, 'power (watts)');
   t.equal(cadence, 82, 'cadence (rpm)');
+});
+
+test('parse() extracts heart rate, calories, duration, distance, and gear', t => {
+  t.plan(9);
+  const {payload} = parse(Buffer.from(KEISER_DATA_HEX, 'hex'));
+  t.equal(payload.power, 115, 'power (watts)');
+  t.equal(payload.cadence, 82, 'cadence (rpm)');
+  t.equal(payload.heartRate, 135, 'heart rate (bpm)');
+  t.equal(payload.calories, 13, 'calories (kcal)');
+  t.equal(payload.durationSeconds, 279, 'duration (seconds)');
+  t.equal(payload.distanceMeters, 160.9344, 'distance (meters)');
+  t.equal(payload.distanceUnit, 'mi', 'distance unit');
+  t.equal(payload.gear, 10, 'gear');
+  t.equal(payload.equipmentId, DOCUMENTED_EQUIPMENT_ID, 'equipment ID');
+});
+
+test('parse() reports zero heart rate when the field is zero', t => {
+  t.plan(2);
+  const buf = Buffer.from(KEISER_DATA_HEX, 'hex');
+  buf.writeUInt16LE(0, 8);
+  const {payload} = parse(buf);
+  t.equal(payload.heartRate, 0, 'zero raw heart rate decodes as 0');
+  t.equal(payload.power, 115, 'other fields still decode');
+});
+
+test('parse() omits optional fields on short frames but keeps power and cadence', t => {
+  t.plan(8);
+  const buf = Buffer.from(KEISER_DATA_HEX, 'hex').slice(0, 12);
+  const {payload} = parse(buf);
+  t.equal(payload.power, 115, 'power still decodes');
+  t.equal(payload.cadence, 82, 'cadence still decodes');
+  t.equal(payload.heartRate, 135, 'heart rate bytes are present within 12 bytes');
+  t.equal(payload.calories, undefined, 'calories omitted');
+  t.equal(payload.durationSeconds, undefined, 'duration omitted');
+  t.equal(payload.distanceMeters, undefined, 'distance omitted');
+  t.equal(payload.distanceUnit, undefined, 'distance unit omitted');
+  t.equal(payload.gear, undefined, 'gear omitted');
+});
+
+test('parse() rejects frames shorter than 12 bytes', t => {
+  t.plan(1);
+  const buf = Buffer.from(KEISER_DATA_HEX, 'hex').slice(0, 11);
+  t.throws(() => parse(buf), /unable to parse message/, 'too short to hold power and cadence');
+});
+
+test('parse() converts metric and imperial distance', t => {
+  t.plan(4);
+  const metric = parse(frameWithDistance(10, {metric: true})).payload;
+  t.equal(metric.distanceUnit, 'km', 'unit flag set means km');
+  t.equal(metric.distanceMeters, 1000, '10 tenths of a km is 1000 m');
+  const imperial = parse(frameWithDistance(10, {metric: false})).payload;
+  t.equal(imperial.distanceUnit, 'mi', 'unit flag clear means miles');
+  t.equal(imperial.distanceMeters, 1609.344, '10 tenths of a mile is 1609.344 m');
 });
 
 test('bikeVersion() Tests Keiser bike version (6.40)', t => {
@@ -351,6 +428,174 @@ test('KeiserBikeClient falls back to the captured payload signature when no equi
   );
 });
 
+
+test('createKeiserSpeedEstimator() computes and holds speed across distance increments', t => {
+  t.plan(4);
+  let time = 0;
+  const estimator = createKeiserSpeedEstimator({now: () => time});
+  t.equal(
+    estimator.update({distanceMeters: 100, distanceUnit: 'km', cadence: 80}),
+    undefined,
+    'first sample only establishes the baseline'
+  );
+  time = 10;
+  t.equal(
+    estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80}),
+    10,
+    '+100 m over 10 s is 10 m/s'
+  );
+  time = 15;
+  t.equal(
+    estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80}),
+    10,
+    'held between distance increments'
+  );
+  time = 20;
+  t.equal(
+    estimator.update({distanceMeters: 300, distanceUnit: 'km', cadence: 80}),
+    10,
+    'next matching increment keeps the same speed'
+  );
+});
+
+test('createKeiserSpeedEstimator() resets on distance decrease and unit change', t => {
+  t.plan(6);
+  let time = 0;
+  const estimator = createKeiserSpeedEstimator({now: () => time});
+  estimator.update({distanceMeters: 100, distanceUnit: 'km', cadence: 80});
+  time = 10;
+  estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80});
+  time = 20;
+  t.equal(
+    estimator.update({distanceMeters: 50, distanceUnit: 'km', cadence: 80}),
+    undefined,
+    'distance decrease resets the baseline'
+  );
+  time = 30;
+  t.equal(
+    estimator.update({distanceMeters: 150, distanceUnit: 'km', cadence: 80}),
+    10,
+    'speed resumes after the new baseline'
+  );
+  time = 40;
+  t.equal(
+    estimator.update({distanceMeters: 250, distanceUnit: 'mi', cadence: 80}),
+    undefined,
+    'unit change resets the baseline'
+  );
+  time = 50;
+  t.equal(
+    estimator.update({distanceMeters: 350, distanceUnit: 'mi', cadence: 80}),
+    10,
+    'speed resumes in the new unit'
+  );
+  estimator.reset();
+  time = 60;
+  t.equal(
+    estimator.update({distanceMeters: 450, distanceUnit: 'mi', cadence: 80}),
+    undefined,
+    'reset() clears the baseline'
+  );
+  time = 70;
+  t.equal(
+    estimator.update({distanceMeters: 550, distanceUnit: 'mi', cadence: 80}),
+    10,
+    'fresh baseline works after reset()'
+  );
+});
+
+test('createKeiserSpeedEstimator() returns 0 and resets when cadence stops', t => {
+  t.plan(5);
+  let time = 0;
+  const estimator = createKeiserSpeedEstimator({now: () => time});
+  estimator.update({distanceMeters: 100, distanceUnit: 'km', cadence: 80});
+  time = 10;
+  estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80});
+  time = 11;
+  t.equal(
+    estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 0}),
+    0,
+    'zero cadence reports 0'
+  );
+  time = 12;
+  t.equal(
+    estimator.update({distanceMeters: 300, distanceUnit: 'km', cadence: 80}),
+    undefined,
+    'cadence stop clears the baseline'
+  );
+  time = 13;
+  t.equal(
+    estimator.update({distanceMeters: 300, distanceUnit: 'km', cadence: Number.NaN}),
+    0,
+    'non-finite cadence reports 0'
+  );
+  time = 14;
+  t.equal(
+    estimator.update({distanceMeters: 400, distanceUnit: 'km', cadence: 80}),
+    undefined,
+    'baseline re-established after non-finite cadence'
+  );
+  time = 24;
+  t.equal(
+    estimator.update({distanceMeters: 500, distanceUnit: 'km', cadence: 80}),
+    10,
+    'speed resumes once cadence returns'
+  );
+});
+
+test('createKeiserSpeedEstimator() ignores implausible speed and resets the baseline', t => {
+  t.plan(3);
+  let time = 0;
+  const estimator = createKeiserSpeedEstimator({now: () => time});
+  estimator.update({distanceMeters: 0, distanceUnit: 'km', cadence: 80});
+  time = 10;
+  t.equal(
+    estimator.update({distanceMeters: 1000, distanceUnit: 'km', cadence: 80}),
+    undefined,
+    '100 m/s is implausible'
+  );
+  time = 15;
+  t.equal(
+    estimator.update({distanceMeters: 1000, distanceUnit: 'km', cadence: 80}),
+    undefined,
+    'no stale speed is held after an implausible delta'
+  );
+  time = 20;
+  t.equal(
+    estimator.update({distanceMeters: 1100, distanceUnit: 'km', cadence: 80}),
+    10,
+    'valid delta after the reset baseline'
+  );
+});
+
+test('KeiserBikeClient emits parsed extras and derived speed', async t => {
+  const address = 'c0:ff:ee:00:00:01';
+  const noble = new EventEmitter();
+  noble.state = 'poweredOn';
+  let scanCount = 0;
+  noble.startScanningAsync = async () => {
+    if (++scanCount === 1) setImmediate(() => noble.emit('discover', adWithFrame(frameWithDistance(1, {metric: true}), address)));
+  };
+  noble.stopScanning = () => {};
+  let time = 1000;
+  const client = new KeiserBikeClient(noble, {address, now: () => time});
+  await client.connect();
+  const stats = [];
+  client.on('stats', (value) => stats.push(value));
+  time = 1000;
+  client.onReceive(adWithFrame(frameWithDistance(1, {metric: true}), address));
+  time = 1010;
+  client.onReceive(adWithFrame(frameWithDistance(2, {metric: true}), address));
+  t.equal(stats.length, 2, 'both advertisements emitted stats');
+  t.equal(stats[0].heartRate, 135, 'extra fields survive the dropout filter');
+  t.equal(stats[0].speed, undefined, 'first distance sample has no speed yet');
+  t.equal(stats[1].heartRate, 135, 'heart rate still present');
+  t.equal(stats[1].distanceUnit, 'km', 'distance unit preserved');
+  t.equal(stats[1].gear, 10, 'gear preserved');
+  t.equal(stats[1].speed, 10, 'speed derived from the distance increment');
+  await client.disconnect();
+  t.end();
+});
 
 test('Keiser holds the shared scan so accessory cleanup cannot stop reception', async t => {
   const address = 'c0:ff:ee:00:00:01';

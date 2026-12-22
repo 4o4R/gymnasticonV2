@@ -16,7 +16,7 @@ Useful signals in the log:
 - `radio map`: shows which adapter is used for bike scanning, BLE advertising, heart-rate scanning, and ANT+.
 - `bike disconnected`: confirms the bike connection dropped and Gymnasticon is restarting discovery.
 - `ANT+ mode`: shows whether ANT+ output is enabled and whether a stick is present.
-- `Heart-rate rebroadcast disabled`: usually means the system has only one Bluetooth adapter or heart-rate rebroadcast was disabled in config.
+- `Heart-rate rebroadcast disabled`: heart-rate output was disabled in config (`heartRateEnabled: false`). On a single-adapter system the log instead says the BLE heart-rate sensor scan is disabled; console broadcast heart rate (for example from a Keiser) and ANT+ heart-rate output still work.
 
 ## Installation Fails During Native Module Build
 
@@ -117,13 +117,14 @@ After pairing succeeds, keep in mind:
 
 Gymnasticon listens for standard BLE Heart Rate Service peripherals. Apple Watch supports that service, but it typically only broadcasts while a workout is running and Apple aims it at GymKit-compatible equipment, so Gymnasticon may not find it. The reliable option is an iPhone bridge app that re-advertises watch heart rate over BLE.
 
-Heart-rate rebroadcast is enabled automatically when Gymnasticon has a suitable second adapter. On single-adapter Pi Zero systems it is disabled by default for stability.
+Heart-rate output (BLE Heart Rate Service and ANT+ HRM) is enabled by default. The source can be the bike console (for example a Keiser broadcast), a BLE heart-rate strap/watch, or both; `heartRateSource` selects `auto` (fresh BLE strap/watch reading first, then console), `bike`, or `sensor`. External BLE heart-rate scanning is enabled automatically when Gymnasticon has a suitable second adapter; on single-adapter Pi Zero systems it is disabled by default for stability, while console heart-rate output still works. Setting `heartRateSource: "sensor"` explicitly opts into BLE scanning even on a single adapter.
 
 Configuration options:
 
 ```json
 {
   "heartRateEnabled": true,
+  "heartRateSource": "auto",
   "heartRateAdapter": "hci1"
 }
 ```

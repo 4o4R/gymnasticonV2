@@ -1,0 +1,12 @@
+Gymnasticon v3.3.0 adds richer Keiser M3i telemetry, additive ANT+ profiles for Garmin watches and sensor-controlled fans, and improved heart-rate handling.
+
+- **Keiser M3i telemetry.** Keiser broadcasts now parse and forward console heart rate (5 kHz strap), native distance (km or miles), gear, calories, and duration. Speed on Keiser bikes uses the console's native distance (held between its 0.1 km / 0.1 mile increments) instead of only the cadence estimate.
+- **Additive ANT+ profiles, enabled by default.** Alongside the existing Bicycle Power and combined Speed/Cadence channels, Gymnasticon broadcasts an ANT+ Heart Rate Monitor (`0x78`, device id + 2), dedicated Bike Speed (`0x7B`, +3) and Bike Cadence (`0x7A`, +4), and an FE-C indoor trainer (`0x11`, +5) with general FE and trainer data pages. Garmin watches (including Epix 2) can pair to the extra sensors, and sensor-controlled fans such as the Wahoo KICKR HEADWIND have speed and heart-rate broadcasts to follow. Disable any add-on with `antHrmEnabled`, `antFeCEnabled`, or `antSplitSpeedCadenceEnabled` in `gymnasticon.json`. FE-C is telemetry-only and never changes resistance.
+- **ANT+ identity pages.** Manufacturer and product common pages identify the power meter and FE-C trainer to watches and head units.
+- **Heart-rate source and gating.** Heart-rate output (BLE Heart Rate Service and ANT+ HRM) is now independent from external BLE sensor scanning and available by default from console broadcast heart rate or a strap/watch. `heartRateSource` selects `auto` (fresh BLE reading first, then console), `bike`, or `sensor`; stale BLE readings fall back to console heart rate in auto mode.
+- **Speed calibration configuration.** `speedFallback` is documented for JSON configuration, and explicit `--speed-*` CLI flags now override a JSON `speedFallback` object instead of being silently replaced by it.
+- **Keiser diagnostics.** Per-advertisement match logs are debug-only, and a console reporting the factory-default equipment ID `0` logs a one-time hint when multiple consoles might be nearby.
+- Node.js **14.21.3** remains required; legacy Pi Zero / Zero W support is preserved.
+- **Packaging note.** This release provides the source package (`4o4r-gymnasticon-3.3.0.tgz`). Raspberry Pi disk images were not rebuilt in this environment and remain at v3.2.1; rebuild them with `scripts/build-release-images.sh release-assets`.
+
+[Changes since v3.2.1](https://github.com/4o4R/gymnasticonV2/compare/v3.2.1...v3.3.0)

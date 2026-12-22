@@ -4,6 +4,7 @@ import {stopScanningSafely} from '../util/ble-scan.js';
 import {ScanCoordinator, createScanTag, waitForPeripheral} from '../util/scan-coordinator.js';
 import {macAddress} from '../util/mac-address.js';
 import {createDropoutFilter} from '../util/dropout-filter.js';
+import {monotonicSeconds} from '../util/time.js';
 
 export const KEISER_LOCALNAME = "M3";
 // Teaching note: Keiser has shipped two different "magic" prefixes over time.
@@ -12,6 +13,14 @@ const KEISER_VALUE_MAGIC_OLD = Buffer.from([0x02, 0x01]); // legacy Keiser data 
 const KEISER_VALUE_MAGIC_NEW = Buffer.from([0x03]); // newer Keiser data message header
 const KEISER_VALUE_IDX_POWER = 10; // 16-bit power (watts) data offset within packet
 const KEISER_VALUE_IDX_CADENCE = 6; // 16-bit cadence (1/10 rpm) data offset within packet
+const KEISER_VALUE_IDX_HEART_RATE = 8; // 16-bit heart rate (1/10 bpm) data offset within packet
+const KEISER_VALUE_IDX_CALORIES = 12; // 16-bit caloric burn (kcal) data offset within packet
+const KEISER_VALUE_IDX_DURATION = 14; // 8-bit duration minutes/seconds offset within packet
+const KEISER_VALUE_IDX_DISTANCE = 16; // 16-bit distance with unit flag offset within packet
+const KEISER_VALUE_IDX_GEAR = 18; // 8-bit gear data offset within packet
+const KEISER_DISTANCE_UNIT_FLAG = 0x8000; // bit 15 of the distance field: 1 = km, 0 = miles
+const KEISER_DISTANCE_TENTHS_MASK = 0x7fff; // low 15 bits are distance x10 in the selected unit
+const KEISER_MAX_PLAUSIBLE_SPEED = 40; // m/s; faster than a sprint, so treat as a bad delta
 const KEISER_VALUE_IDX_REALTIME = 4; // Indicates whether the data present is realtime (0, or 128 to 227)
 const KEISER_VALUE_IDX_EQUIPMENT_ID = 5; // 8-bit ordinal equipment identifier documented by Keiser (0..200)
 const KEISER_EQUIPMENT_ID_MAX = 200; // Vendor range: "always be between 0 and 200"
@@ -131,7 +140,7 @@ export function matchesKeiserName(peripheral) {
   const name = advertisement.localName ?? ''; // Local names only appear occasionally; treat missing names as blank strings.
 
   if (KEISER_NAME_PATTERN.test(name)) { // Classic path: the Keiser console advertises as "M3i#123" (or similar). Quick bail-out keeps happy-path fast.
-    console.log(`[keiser-match] ✓ Matched by name: "${name}"`);
+    debuglog(`Matched by name: "${name}"`);
     return true;
   }
 
@@ -141,15 +150,11 @@ export function matchesKeiserName(peripheral) {
   // can treat that signature as a secondary detection path.
   const payload = extractKeiserPayload(advertisement);
   if (payload) {
-    console.log(`[keiser-match] ✓ Matched by Keiser payload magic: "${name || '(no name)'}"`);
+    debuglog(`Matched by Keiser payload magic: "${name || '(no name)'}"`);
     return true; // The manufacturer payload looks like a Keiser beacon even though the local name is missing.
   }
 
-  // Log first few rejections to help debug missing bikes
-  if (Math.random() < 0.05) { // Log ~5% of devices to avoid spam
-    console.log(`[keiser-match] ✗ Device rejected: name="${name}", hasPayload=${!!payload}, addr=${peripheral?.address || 'unknown'}`);
-  }
-
+  debuglog(`Device rejected: name="${name}", hasPayload=${!!payload}, addr=${peripheral?.address || 'unknown'}`);
   return false; // Nothing matched; let autodetect keep scanning.
 }
 
@@ -192,6 +197,80 @@ export function createKeiserPeripheralFilter(targetAddress, targetEquipmentId) {
 
 
 /**
+ * Estimate bike speed from the coarse distance field carried in Keiser
+ * advertisements (0.1 km or 0.1 mi resolution).
+ *
+ * Teaching note: a single distance increment can cover 100 m or 161 m, so
+ * speed is only recomputed when the distance value changes and the last
+ * average is held in between. The first sample, a unit change, or a distance
+ * decrease (console reset/wrap) only establishes a new baseline: the caller
+ * gets `undefined` and can fall back to a cadence-based estimate.
+ *
+ * @param {object} [options]
+ * @param {function} [options.now] - clock returning seconds (defaults to monotonicSeconds)
+ * @returns {{update: function, reset: function}}
+ */
+export function createKeiserSpeedEstimator({now} = {}) {
+  const clock = typeof now === 'function' ? now : monotonicSeconds;
+  let lastDistance;
+  let lastUnit;
+  let lastTime;
+  let lastSpeed;
+
+  function resetBaseline() {
+    lastDistance = undefined;
+    lastUnit = undefined;
+    lastTime = undefined;
+    lastSpeed = undefined;
+  }
+
+  return {
+    update({distanceMeters, distanceUnit, cadence} = {}) {
+      if (!Number.isFinite(cadence) || cadence <= 0) {
+        resetBaseline();
+        return 0;
+      }
+      if (!Number.isFinite(distanceMeters)) {
+        resetBaseline();
+        return undefined;
+      }
+      const time = clock();
+      if (lastDistance === undefined ||
+          lastUnit !== distanceUnit ||
+          distanceMeters < lastDistance) {
+        lastDistance = distanceMeters;
+        lastUnit = distanceUnit;
+        lastTime = time;
+        lastSpeed = undefined;
+        return undefined;
+      }
+      if (distanceMeters === lastDistance) {
+        return lastSpeed;
+      }
+      const deltaDistance = distanceMeters - lastDistance;
+      const deltaTime = time - lastTime;
+      lastDistance = distanceMeters;
+      lastUnit = distanceUnit;
+      lastTime = time;
+      if (!Number.isFinite(deltaTime) || deltaTime <= 0) {
+        lastSpeed = undefined;
+        return undefined;
+      }
+      const speed = deltaDistance / deltaTime;
+      if (!Number.isFinite(speed) || speed > KEISER_MAX_PLAUSIBLE_SPEED) {
+        lastSpeed = undefined;
+        return undefined;
+      }
+      lastSpeed = speed;
+      return speed;
+    },
+    reset() {
+      resetBaseline();
+    },
+  };
+}
+
+/**
  * Handles communication with Keiser bikes
  * Developer documentation can be found at https://dev.keiser.com/mseries/direct/
  */
@@ -203,6 +282,9 @@ export class KeiserBikeClient extends EventEmitter {
     this.targetAddress = normalizeAddress(options.address);
     this.targetEquipmentId = normalizeEquipmentId(options.equipmentId ?? options.keiserEquipmentId);
     this.state = 'disconnected';
+    this.now = typeof options.now === 'function' ? options.now : monotonicSeconds;
+    this.logger = options.logger || console;
+    this.speedEstimator = createKeiserSpeedEstimator({now: this.now});
     // Beacon reception needs the radio scanning for the whole ride, so this
     // client holds a shared scan claim instead of restarting scans on its own.
     this.scanCoordinator = options.scanCoordinator || new ScanCoordinator(noble, {logger: options.logger || console});
@@ -317,6 +399,15 @@ export class KeiserBikeClient extends EventEmitter {
     if (this.peripheralEquipmentId !== null) {
       debuglog(`Keiser equipment ID: ${this.peripheralEquipmentId}`);
     }
+    if (this.peripheralEquipmentId === 0 &&
+        this.targetEquipmentId === null &&
+        !this.targetAddress) {
+      const warn = this.logger && typeof this.logger.warn === 'function'
+        ? this.logger.warn.bind(this.logger)
+        : console.warn.bind(console);
+      warn('[keiser] Console reports equipment ID 0 (factory default). ' +
+        'If multiple Keiser consoles are nearby, pin keiserAddress or keiserEquipmentId to avoid mixing rides.');
+    }
     // Teaching note: store the first 4 bytes (magic + version) so we can match
     // later packets even if the address rotates or the name disappears.
     const initialPayload = extractKeiserPayload(peripheral?.advertisement);
@@ -348,6 +439,7 @@ export class KeiserBikeClient extends EventEmitter {
     this.bikeTimeout.on('timeout', this.onBikeTimeout);
 
     this.fixDropout = createDropoutFilter();
+    this.speedEstimator.reset();
 
     // The coordinator's scan is still running; only attach the beacon listener
     // and the scanStop repair hook.
@@ -399,8 +491,19 @@ export class KeiserBikeClient extends EventEmitter {
         return;
       }
 
+      // The shared dropout filter only returns power and cadence, so merge its
+      // corrected values over the parsed payload to keep the extra fields.
       const fixed = this.fixDropout(statsPayload);
-      this.emit(type, fixed);
+      const stats = {...statsPayload, ...fixed};
+      const speed = this.speedEstimator.update({
+        distanceMeters: statsPayload.distanceMeters,
+        distanceUnit: statsPayload.distanceUnit,
+        cadence: stats.cadence,
+      });
+      if (typeof speed === 'number' && Number.isFinite(speed)) {
+        stats.speed = speed;
+      }
+      this.emit(type, stats);
       if (this.statsTimeout) this.statsTimeout.reset();
       if (this.bikeTimeout) this.bikeTimeout.reset();
     } catch (e) {
@@ -413,6 +516,7 @@ export class KeiserBikeClient extends EventEmitter {
    * Set power & cadence to 0 when the bike dissapears
    */
   async onStatsTimeout() {
+    this.speedEstimator.reset();
     const reset = {power: 0, cadence: 0};
     debuglog('Stats timeout exceeded');
     this.emit('stats', reset);
@@ -474,6 +578,7 @@ export class KeiserBikeClient extends EventEmitter {
     this.peripheralEquipmentId = null;
     this.fixDropout = null;
     this.ignoredPackets = 0;
+    this.speedEstimator.reset();
 
     this.state = 'disconnected';
     this.emit('disconnect', {address});
@@ -664,7 +769,34 @@ export function parse(data) {
     const equipmentId = data.length > KEISER_VALUE_IDX_EQUIPMENT_ID
       ? data.readUInt8(KEISER_VALUE_IDX_EQUIPMENT_ID)
       : undefined; // Older/short frames omit the identifier; leave it undefined rather than guessing.
-    return {type: 'stats', payload: {power, cadence, equipmentId}};
+    const payload = {power, cadence, equipmentId};
+
+    if (data.length >= KEISER_VALUE_IDX_HEART_RATE + 2) {
+      const rawHeartRate = data.readUInt16LE(KEISER_VALUE_IDX_HEART_RATE);
+      payload.heartRate = rawHeartRate === 0 ? 0 : Math.round(rawHeartRate / 10);
+    } else {
+      payload.heartRate = 0;
+    }
+    if (data.length >= KEISER_VALUE_IDX_CALORIES + 2) {
+      payload.calories = data.readUInt16LE(KEISER_VALUE_IDX_CALORIES);
+    }
+    if (data.length >= KEISER_VALUE_IDX_DURATION + 2) {
+      const minutes = data.readUInt8(KEISER_VALUE_IDX_DURATION);
+      const seconds = data.readUInt8(KEISER_VALUE_IDX_DURATION + 1);
+      payload.durationSeconds = minutes * 60 + seconds;
+    }
+    if (data.length >= KEISER_VALUE_IDX_DISTANCE + 2) {
+      const rawDistance = data.readUInt16LE(KEISER_VALUE_IDX_DISTANCE);
+      const metric = (rawDistance & KEISER_DISTANCE_UNIT_FLAG) !== 0;
+      const tenths = rawDistance & KEISER_DISTANCE_TENTHS_MASK;
+      payload.distanceMeters = (tenths / 10) * (metric ? 1000 : 1609.344);
+      payload.distanceUnit = metric ? 'km' : 'mi';
+    }
+    if (data.length >= KEISER_VALUE_IDX_GEAR + 1) {
+      payload.gear = data.readUInt8(KEISER_VALUE_IDX_GEAR);
+    }
+
+    return {type: 'stats', payload};
   }
   throw new Error('unable to parse message');
 }

@@ -55,6 +55,18 @@ const DEFAULT_SENSOR_MAX_RETRY_DELAY_MS = 300000;
 const MAX_INTEGRATION_SECONDS = 30; // Longest cadence/speed gap we integrate in one step (guard against unit mistakes and clock jumps).
 const ADAPTER_PROBE_MIN_INTERVAL_MS = 15000; // How often hotplug re-detects radios, so a late USB dongle is picked up without spawning hciconfig constantly.
 const SERVER_RETRY_MIN_INTERVAL_MS = 15000; // Floor between automatic attempts to restore a missing BLE output.
+const HEART_RATE_STALE_SECONDS = 10; // External BLE heart-rate readings older than this fall back to console heart rate in auto mode.
+
+function normalizeHeartRateSource(value) {
+  const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (normalized === 'bike' || normalized === 'console' || normalized === 'keiser') {
+    return 'bike';
+  }
+  if (normalized === 'sensor' || normalized === 'strap' || normalized === 'watch' || normalized === 'external' || normalized === 'ble') {
+    return 'sensor';
+  }
+  return 'auto';
+}
 
 export {getBikeTypes};
 export const defaults = sharedDefaults;
@@ -104,6 +116,11 @@ export class App {
     this.powerOffset = opts.powerOffset;
     this.power = 0; // Track the latest scaled power value in watts.
     this.currentCadence = 0; // Track the most recent cadence in RPM for ping updates and ANT+.
+    this.currentSpeed = 0; // Most recent speed in m/s, forwarded to FE-C and telemetry outputs.
+    this.heartRateSource = normalizeHeartRateSource(opts.heartRateSource); // auto | bike | sensor
+    this.heartRateOutputEnabled = opts.heartRateEnabled !== false; // heart-rate output is on unless explicitly disabled
+    this.externalHeartRate = null; // {value, at (seconds)} from a BLE strap/watch.
+    this.bikeHeartRate = null; // {value, at (seconds)} from console broadcast (for example Keiser).
     this.speedOptions = { ...defaults.speedFallback, ...(opts.speedFallback || {}) }; // Merge caller overrides with sensible defaults for speed estimation.
     this.monotonicNow = typeof opts.monotonicNow === 'function' ? opts.monotonicNow : monotonicSeconds; // Seconds clock for kinematics; injectable for tests.
     this.kinematics = { // Maintain cumulative wheel/crank state for CSC notifications.
@@ -122,7 +139,12 @@ export class App {
     if (this.antEnabled) { // Only create ANT+ resources when needed to avoid probing hardware unnecessarily.
       this.antStick = createAntStick(); // Create the ANT+ stick interface (falls back to stubs during development).
       this.antStickClosed = false; // Track whether we have manually closed the stick to avoid double-close errors.
-      this.antServer = new AntServer(this.antStick, { deviceId: opts.antDeviceId }); // ANT+ Bicycle Power + Speed/Cadence broadcaster using gd-ant-plus APIs.
+      this.antServer = new AntServer(this.antStick, {
+        deviceId: opts.antDeviceId,
+        hrmEnabled: this.heartRateOutputEnabled && opts.antHrmEnabled !== false,
+        fecEnabled: opts.antFeCEnabled !== false,
+        splitSpeedCadenceEnabled: opts.antSplitSpeedCadenceEnabled !== false,
+      }); // ANT+ Bicycle Power + Speed/Cadence + additive HRM/FE-C broadcaster using gd-ant-plus APIs.
     } else {
       this.antStick = null; // Mark hardware resources as absent when ANT+ broadcasting is disabled.
       this.antStickClosed = true; // Treat the stick as already closed so stopAnt does nothing.
@@ -183,9 +205,15 @@ export class App {
     const autoAllowed = Boolean(opts.multiAdapter); // Only dual-radio setups auto-enable HR by default.
     // Teaching note: if the user *explicitly* asked for HR, honor it even on
     // single-adapter setups (the README calls this out as a supported override).
-    this.heartRateAutoPreference = heartRatePreference === null ? autoAllowed : heartRatePreference;
-    if (this.heartRateAutoPreference) {
-      if (heartRatePreference === true && !autoAllowed) {
+    // Output gating is separate from input scanning: console broadcasts (for
+    // example Keiser heart rate) can be rebroadcast without a second adapter.
+    this.heartRateOutputEnabled = heartRatePreference !== false;
+    const externalAllowedBySource = this.heartRateSource !== 'bike';
+    const heartRateClientEnabled = this.heartRateOutputEnabled && externalAllowedBySource &&
+      (heartRatePreference === null ? (autoAllowed || this.heartRateSource === 'sensor') : heartRatePreference);
+    this.heartRateAutoPreference = heartRateClientEnabled;
+    if (heartRateClientEnabled) {
+      if (!autoAllowed && (heartRatePreference === true || this.heartRateSource === 'sensor')) {
         this.logger.log('Heart-rate rebroadcast forced on single adapter; expect BLE contention');
       }
       const hrNoble = this.heartRateNoble;
@@ -201,10 +229,12 @@ export class App {
       this.hrClient.on('heartRate', this.onHeartRateBound);
     } else {
       this.hrClient = null;
-      if (heartRatePreference === false) {
+      if (!this.heartRateOutputEnabled) {
         this.logger.log('Heart-rate rebroadcast disabled per configuration');
+      } else if (!externalAllowedBySource) {
+        this.logger.log('Heart-rate source pinned to bike broadcast; BLE sensor scan disabled');
       } else {
-        this.logger.log('Heart-rate rebroadcast disabled (auto mode requires two adapters or supported hardware)');
+        this.logger.log('Heart-rate sensor scan disabled (auto mode requires two adapters or supported hardware)');
       }
     }
 
@@ -294,7 +324,7 @@ export class App {
             throw new Error('BLE startup cancelled');
           }
           return new GymnasticonServer(bleno, this.opts.serverName, {
-            includeHeartRate: this.heartRateAutoPreference,
+            includeHeartRate: this.heartRateOutputEnabled,
           });
         };
         const server = await createServer(entries.length > 0);
@@ -506,7 +536,10 @@ export class App {
     this.metricsProcessor.reset?.();
     this.power = 0;
     this.currentCadence = 0;
+    this.currentSpeed = 0;
+    this.bikeHeartRate = null;
     this.kinematics.lastTimestamp = null;
+    this.publishHeartRate();
     this.publishTelemetry();
   }
 
@@ -1574,8 +1607,18 @@ export class App {
       this.server.updatePower({ power: this.power, cadence: this.currentCadence, crank: this.crank }); // Send Cycling Power measurements including crank events.
       this.server.updateCsc({ wheel: this.wheel, crank: this.crank }); // Send CSC measurements with cumulative wheel/crank counters.
     }
-    if (this.antServer?.isRunning) { // Forward to ANT+ bicycle power and speed/cadence profiles when broadcasting is active.
-      this.antServer.updateMeasurement({ power: this.power, cadence: this.currentCadence, crank: this.crank, wheel: this.wheel });
+    if (this.antServer?.isRunning) { // Forward to ANT+ profiles when broadcasting is active.
+      const circumference = this.speedOptions.circumferenceM || defaults.speedFallback.circumferenceM;
+      const distanceMeters = this.kinematics.wheelRevolutions * (Number.isFinite(circumference) ? circumference : 0);
+      this.antServer.updateMeasurement({
+        power: this.power,
+        cadence: this.currentCadence,
+        crank: this.crank,
+        wheel: this.wheel,
+        speed: this.currentSpeed || 0,
+        distanceMeters,
+        elapsedSeconds: this.kinematics.timeline,
+      });
     }
   }
 
@@ -1587,6 +1630,7 @@ export class App {
     const cadence = this.simulation.cadence ?? this.currentCadence; // Use simulated cadence when bot mode drives the app.
     const speed = estimateSpeedMps(cadence, this.speedOptions); // Estimate speed for simulation strokes so CSC stays alive.
     this.currentCadence = cadence; // Track cadence for ANT+/BLE ping intervals.
+    this.currentSpeed = speed; // Track speed for FE-C telemetry.
     // Teaching note: the simulation reports pedal times in MILLISECONDS while
     // integrateKinematics works in SECONDS. Convert at this boundary; passing
     // 30 (ms) straight through integrated 30 seconds of pedaling.
@@ -1602,10 +1646,38 @@ export class App {
   }
 
   onHeartRate(hr) {
-    if (!this.server) {
+    if (!Number.isFinite(hr) || hr <= 0) {
+      this.externalHeartRate = null;
+      this.publishHeartRate();
       return;
     }
-    this.server.updateHeartRate(hr);
+    this.externalHeartRate = { value: hr, at: this.monotonicNow() };
+    this.publishHeartRate();
+  }
+
+  resolveHeartRate() {
+    const now = this.monotonicNow();
+    const fresh = (entry) =>
+      entry && (now - entry.at) <= HEART_RATE_STALE_SECONDS ? entry.value : null;
+    const external = fresh(this.externalHeartRate);
+    const bike = fresh(this.bikeHeartRate);
+    if (this.heartRateSource === 'bike') {
+      return bike ?? 0;
+    }
+    if (this.heartRateSource === 'sensor') {
+      return external ?? 0;
+    }
+    return external ?? bike ?? 0;
+  }
+
+  publishHeartRate() {
+    const hr = this.heartRateOutputEnabled ? this.resolveHeartRate() : 0;
+    if (this.server?.updateHeartRate) {
+      this.server.updateHeartRate(hr);
+    }
+    if (this.antServer?.updateHeartRate) {
+      this.antServer.updateHeartRate(hr);
+    }
   }
 
   /**
@@ -1641,7 +1713,7 @@ export class App {
     }
   }
 
-  onBikeStats({ power, cadence, speed }) {
+  onBikeStats({ power, cadence, speed, heartRate }) {
     if (!this.keepRunning) return;
     const scaledPower = power > 0 ? Math.max(0, Math.round(power * this.powerScale + this.powerOffset)) : 0; // Apply calibration and clamp to non-negative watts.
     const safeCadence = Number.isFinite(cadence) ? Math.max(0, cadence) : 0; // Guard against undefined or negative cadence readings.
@@ -1676,7 +1748,13 @@ export class App {
       this.healthMonitor.recordMetric('bikeStats', processed);
     }
 
+    if (typeof heartRate === 'number') {
+      this.bikeHeartRate = heartRate > 0 ? { value: heartRate, at: this.monotonicNow() } : null;
+    }
+    this.publishHeartRate();
+
     const speedForKinematics = Number.isFinite(processed.speed) ? processed.speed : inferredSpeed;
+    this.currentSpeed = speedForKinematics;
     this.integrateKinematics(processed.cadence, speedForKinematics, this.monotonicNow()); // Update cumulative wheel/crank counters for CSC.
     this.publishTelemetry(); // Broadcast the updated metrics to BLE and ANT+ clients.
   }

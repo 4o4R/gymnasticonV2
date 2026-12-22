@@ -49,6 +49,9 @@ export const defaults = {
   antDeviceId: 21234,            // deterministic default for ANT+ device ID
   antAuto: true,                 // auto-enable ANT+ when a stick is detected
   antEnabled: false,             // explicit override for ANT+ broadcasting
+  antHrmEnabled: true,           // additive ANT+ heart-rate monitor broadcast
+  antFeCEnabled: true,           // additive ANT+ FE-C indoor trainer broadcast (telemetry only)
+  antSplitSpeedCadenceEnabled: true, // additive dedicated ANT+ bike speed/cadence broadcast
 
   // power adjustment (tune mis-calibrated bikes)
   powerScale: 1.0,               // multiplicative watt adjustment
@@ -65,6 +68,7 @@ export const defaults = {
   // heart-rate options (auto = let runtime decide based on hardware)
   heartRateEnabled: undefined,
   heartRateAdapter: undefined,
+  heartRateSource: 'auto',       // auto | bike (console broadcast) | sensor (BLE strap/watch)
 
   // external BLE sensor discovery
   // Core workout speed/cadence output remains on through bike telemetry and

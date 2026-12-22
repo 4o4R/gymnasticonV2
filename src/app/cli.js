@@ -34,6 +34,7 @@ import { initializeBluetooth } from '../util/noble-wrapper.js'; // Bluetooth ini
 import { normalizeAdapterId, normalizeAdapterName } from '../util/adapter-id.js'; // Normalize hci0 -> 0 for noble/bleno env vars
 import { isSingleAdapterMultiRoleCapable } from '../util/hardware-info.js'; // Decide when bike adapter can safely advertise too
 import { resolveAntOptions } from './ant-options.js'; // Normalize JSON and legacy/new ANT+ CLI switches in one tested place.
+import { resolveSpeedFallbackOptions } from './speed-options.js'; // Normalize speed estimation overrides without clobbering JSON fallback values.
 
 /**
  * Convert a kebab-case CLI option name into the camelCase property that yargs
@@ -321,12 +322,22 @@ const main = async () => {
         providedOptions.add('antEnabled');
     }
 
-    argv.speedFallback = { // Collect speed estimation overrides into a single object consumed by the App.
-        circumferenceM: argv.speedCircumference,
-        gearFactor: argv.speedGearFactor,
-        min: argv.speedMin,
-        max: argv.speedMax
-    };
+    const speedFallbackResolution = resolveSpeedFallbackOptions({
+        providedOptions,
+        values: {
+            speedCircumference: argv.speedCircumference,
+            speedGearFactor: argv.speedGearFactor,
+            speedMin: argv.speedMin,
+            speedMax: argv.speedMax,
+        },
+        configFallback: configOverrides.speedFallback,
+        markProvided: (key) => providedOptions.add(key),
+    });
+    if (speedFallbackResolution.explicit) {
+        argv.speedFallback = speedFallbackResolution.speedFallback;
+    } else {
+        delete argv.speedFallback; // Let gymnasticon.json speedFallback (or App defaults) win.
+    }
     delete argv.antPlus; // Drop the legacy alias so the App receives only the consolidated antEnabled switch.
     delete argv.speedCircumference; // Remove raw CLI fields now that they have been normalized.
     delete argv.speedGearFactor;
@@ -341,10 +352,10 @@ const main = async () => {
     }
     const hasMultiAdapter = discovery.multiAdapter || adapterPool.size >= 2; // Treat either detected dual-HCI or explicit dual overrides as “multi”.
     argv.multiAdapter = hasMultiAdapter; // Pass through to the App so runtime decisions stay consistent with the CLI.
-    if (argv.heartRateEnabled === undefined) { // Teaching note: only auto-pick when the user/config didn't decide.
-        // On single-radio setups we disable by default to avoid flapping scans/ads.
-        argv.heartRateEnabled = hasMultiAdapter;
-    } else if (!hasMultiAdapter && argv.heartRateEnabled) {
+    // Leave heartRateEnabled undefined in auto mode: the App keeps heart-rate
+    // output available (console broadcast / ANT+ stick) and only auto-enables
+    // external BLE heart-rate scanning when two adapters are available.
+    if (!hasMultiAdapter && argv.heartRateEnabled === true) {
         console.warn('[gym-cli] Heart-rate bridge forced on with a single adapter; expect BLE contention.');
     }
 

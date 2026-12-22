@@ -11,7 +11,7 @@ Gymnasticon turns supported indoor bikes into standards-based cycling sensors. I
 - Runs headlessly on Raspberry Pi hardware.
 - Supports Bluetooth LE bike profiles, Peloton serial data, and Keiser broadcast data.
 - Broadcasts standard Bluetooth Cycling Power and Cycling Speed/Cadence services.
-- Optionally broadcasts ANT+ Bicycle Power and ANT+ Bicycle Speed and Cadence with a compatible USB ANT+ stick.
+- Optionally broadcasts ANT+ Bicycle Power, Bicycle Speed and Cadence, Heart Rate Monitor, and FE-C indoor trainer profiles with a compatible USB ANT+ stick (set up automatically; no extra flags needed).
 - Includes Raspberry Pi images, a one-line installer, and manual Linux install instructions.
 - Supports dual Bluetooth adapters for more reliable scanning, advertising, and heart-rate rebroadcast.
 
@@ -157,9 +157,12 @@ Common options:
 | `serverAdapter` / `serverAdapters` | Bluetooth adapter or adapters used to advertise Gymnasticon. |
 | `bleMultiOutput` | Mirror BLE output across multiple adapters when available. |
 | `antAuto` / `antEnabled` | Automatically or explicitly enable ANT+ output (`--ant-auto` / `--ant-enabled`; `--ant-plus` remains supported). |
+| `antHrmEnabled` / `antFeCEnabled` / `antSplitSpeedCadenceEnabled` | Additive ANT+ profiles, all enabled by default: heart-rate monitor, FE-C indoor trainer (telemetry only), and dedicated bike speed/cadence sensors. Set any to `false` in `gymnasticon.json` if you do not want extra sensors advertised. |
 | `powerScale` / `powerOffset` | Calibrate reported wattage. |
+| `speedFallback` | Optional object (`circumferenceM`, `gearFactor`, `min`, `max`) for the cadence-based speed estimate used when a bike has no native speed. The same values can be passed as `--speed-circumference`, `--speed-gear-factor`, `--speed-min`, and `--speed-max`; explicit flags override the JSON object. |
 | `keiserAddress` / `keiserEquipmentId` | Isolate one Keiser console by MAC address or by the equipment ID printed on the console (0–200). The equipment ID keeps working when the adapter reports no usable address. |
-| `heartRateEnabled` / `heartRateAdapter` | Control heart-rate rebroadcast behavior. |
+| `heartRateEnabled` / `heartRateAdapter` | Control heart-rate output and optional external BLE heart-rate scanning. `heartRateEnabled: false` disables heart-rate rebroadcast entirely. |
+| `heartRateSource` | `auto` (default: fresh BLE strap/watch reading, then console broadcast), `bike` (console broadcast only), or `sensor` (BLE strap/watch only). |
 
 Most users can leave the defaults in place and rely on autodetection.
 
@@ -171,7 +174,7 @@ Most users can leave the defaults in place and rely on autodetection.
 | Peloton Bike | USB serial | Requires the active cable setup documented by the original Gymnasticon project. |
 | Schwinn IC4 / IC8 / Bowflex C6 | Bluetooth LE | IC8/C6 prefers native FTMS power when the console publishes it and falls back to cadence + resistance estimation. |
 | Schwinn 290 recumbent | Bluetooth LE FTMS | Auto-detected through the IC4-compatible FTMS profile. Unverified: no capture from a real 290 has been validated yet. |
-| Keiser M Series (M3i, M3i-TBT, M3iX) | Bluetooth broadcast | Select by MAC address or by a unique console equipment ID; use `keiserEquipmentId` for rotating MAC addresses. |
+| Keiser M Series (M3i, M3i-TBT, M3iX) | Bluetooth broadcast | Reads power, cadence, console heart rate (5 kHz strap), native distance, gear, calories, and duration. Select by MAC address or by a unique console equipment ID; use `keiserEquipmentId` for rotating MAC addresses. |
 | LifeFitness IC5 | Bluetooth LE | Uses the FTMS profile and reports native power when the console publishes it. IC5-specific power estimation is not implemented. |
 | Abilica SP900 (iConsole+) and other standard FTMS bikes | Bluetooth LE FTMS | `ftms` profile. iConsole+ consoles are auto-detected; for other FTMS bikes set `"bike": "ftms"` (add `ftmsAddress` if several FTMS devices are nearby). An idle bike is released after `ftmsIdleTimeout` seconds so its console can sleep. |
 
@@ -179,6 +182,7 @@ Known limitations:
 
 - IC5 and Schwinn 290 field layouts are only proven against the IC4-compatible FTMS frames this project already handles. Real captures from those consoles are still needed to confirm per-console layouts and whether they publish power at all.
 - An explicit `keiserEquipmentId` selects that equipment ID even if the console rotates its MAC. A MAC-only selection remains strict when an address is available; an unknown address can fall back to the captured equipment ID. Consoles sharing the factory-default equipment ID `0` are only distinguishable by MAC, so assign unique IDs when running several consoles.
+- Keiser distance is broadcast in 0.1 km or 0.1 mile steps, so speed derived from it is an average held between increments (with the heart rate, gear, calories, and duration fields available for diagnostics). Keiser's console heart-rate receiver uses the 5 kHz strap format; a BLE/ANT+ watch broadcast is received directly by Gymnasticon instead.
 - FTMS resistance uses the existing IC8/C6 two-byte, 0–100 console layout for estimation. Console-specific resistance ranges and field layouts still require real captures.
 
 ## Supported Outputs
@@ -187,11 +191,14 @@ Gymnasticon presents the bike as standard fitness sensors:
 
 - Bluetooth LE Cycling Power Service
 - Bluetooth LE Cycling Speed and Cadence Service
-- Optional ANT+ Bicycle Power profile
+- Bluetooth LE Heart Rate Service (enabled by default; fed by console broadcast heart rate, a BLE strap, or a watch's heart-rate broadcast)
+- Optional ANT+ Bicycle Power profile (device id = `antDeviceId`)
 - Optional ANT+ Bicycle Speed and Cadence profile (device id = `antDeviceId` + 1)
-- Optional heart-rate rebroadcast from a standard BLE Heart Rate Service peripheral
+- Additive ANT+ Heart Rate Monitor profile (device type `0x78`, device id = `antDeviceId` + 2)
+- Additive ANT+ Bike Speed (`0x7B`, device id + 3) and Bike Cadence (`0x7A`, device id + 4) profiles for receivers that expect single-purpose speed/cadence sensors
+- Additive ANT+ FE-C indoor trainer profile (device type `0x11`, device id + 5) publishing general FE data and specific trainer power/cadence data. This is telemetry-only: it never changes resistance, because spin-bike resistance is manual.
 
-Compatible apps and devices include Zwift, TrainerRoad, Rouvy, FulGaz, mPaceline, Garmin watches and bike computers, Wahoo ELEMNT devices, and other clients that support standard BLE or ANT+ cycling sensors.
+Compatible apps and devices include Zwift, TrainerRoad, Rouvy, FulGaz, mPaceline, Garmin watches and bike computers, Wahoo ELEMNT devices, and other clients that support standard BLE or ANT+ cycling sensors. The extra ANT+ profiles are designed to work with Garmin watches (including Epix 2) and sensor-controlled fans such as the Wahoo KICKR HEADWIND without any command-line setup.
 
 ## Apple Watch Heart Rate
 
@@ -219,7 +226,7 @@ Gymnasticon detects available Bluetooth adapters and assigns radio roles automat
 - A pause keeps the connection: after `bikeReceiveTimeout` seconds without telemetry the outputs report zero, and the app or watch stays connected for `serverReconnectGrace` seconds while Gymnasticon rediscovers the bike. The bike is only treated as lost after `bikeDisconnectTimeout` seconds without telemetry.
 - ANT+ uses a separate USB ANT+ stick and does not consume a Bluetooth adapter.
 
-On single-adapter Pi Zero / Zero W systems, power/cadence/speed output still works, but heart-rate rebroadcast is disabled by default to avoid unstable scan/advertise switching.
+On single-adapter Pi Zero / Zero W systems, power/cadence/speed output still works, and heart-rate output is enabled when the heart rate comes from the bike console (for example a Keiser broadcast) or ANT+ stick. External BLE heart-rate scanning is disabled by default on a single adapter to avoid unstable scan/advertise switching; set `heartRateEnabled: true` to force it on.
 
 ## Development
 
