@@ -1,13 +1,18 @@
 import {EventEmitter} from 'events';
+import {existsSync, unlinkSync} from 'fs';
+import {join} from 'path';
 
 import test from '../support/tape.js';
 import sinon from '../support/sinon.js';
-import {App, resolveServerAdapters} from '../../app/app.js';
+import {App, resolveBikeConnectTimeoutSeconds, resolveServerAdapters} from '../../app/app.js';
 import {options as cliOptions} from '../../app/cli-options.js';
 import {resolveAntOptions} from '../../app/ant-options.js';
 import {DEFAULT_NAME as DEFAULT_SERVER_NAME} from '../../servers/ble/index.js';
 import {chooseAdapterRoles} from '../../util/adapter-detect.js';
+import {estimateSpeedMps} from '../../util/speed-estimator.js';
 import {createBikeClient} from '../../bikes/index.js';
+
+const TEST_MULTI_ROLE_INFO = {capable: false, reason: 'test', model: null};
 
 function createTestApp(overrides = {}) {
   const noble = new EventEmitter();
@@ -25,6 +30,7 @@ function createTestApp(overrides = {}) {
     healthMonitor,
     bleMultiOutput: false,
     serverAdapters: ['hci0'],
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
     ...overrides,
   });
 }
@@ -65,12 +71,15 @@ test('App.onBikeDisconnect() tolerates an early disconnect before BLE startup', 
   t.end();
 });
 
-test('App.onHeartRate() ignores heart-rate updates before the BLE server exists', (t) => {
+test('App.onHeartRate() records heart-rate updates before the BLE server exists', (t) => {
   const app = createTestApp();
   try {
     t.doesNotThrow(() => {
       app.onHeartRate(123);
     }, 'heart-rate updates before BLE startup are ignored');
+    t.deepEqual(app.externalHeartRate && app.externalHeartRate.value, 123, 'the reading is still cached for later output');
+    app.onHeartRate(0);
+    t.equal(app.externalHeartRate, null, 'zero clears the cached sensor reading');
   } finally {
     destroyTestApp(app);
   }
@@ -210,24 +219,56 @@ test('App optional BLE speed/cadence sensors are opt-in and use conservative sca
   }
 });
 
-test('App.connectHeartRateSensor() does not double-attach the heart-rate listener', async (t) => {
-  const app = createTestApp();
-  const hrClient = new EventEmitter();
-  hrClient.connect = async () => {};
-  hrClient.disconnect = async () => {};
+test('App keeps exactly one heart-rate listener across client rebuilds', async (t) => {
+  const noble = new EventEmitter();
+  noble.state = 'poweredOn';
+  const created = [];
+  class FakeHeartRateClient extends EventEmitter {
+    constructor(hrNoble, options) {
+      super();
+      this.noble = hrNoble;
+      this.options = options;
+      this.disconnectCalls = 0;
+      this.connect = async () => {};
+      created.push(this);
+    }
+    async disconnect() {
+      this.disconnectCalls += 1;
+    }
+  }
+  const app = new App({
+    noble,
+    antEnabled: false,
+    healthMonitor: {on() {}, stop() {}, recordMetric() {}},
+    bleMultiOutput: false,
+    serverAdapters: ['hci0'],
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
+    multiAdapter: true,
+    heartRateEnabled: true,
+    serverName: 'GymSelfName',
+    HeartRateClient: FakeHeartRateClient,
+  });
   try {
-    app.hrClient = hrClient;
-    app.hrClient.on('heartRate', app.onHeartRateBound);
+    t.equal(created.length, 1, 'the initial client is constructed');
+    t.deepEqual(created[0].options.excludeLocalNames, ['GymSelfName'], 'the client is told to ignore our own advertisement');
+    const attached = () => app.hrClient.listeners('heartRate')
+      .filter(listener => listener === app.onHeartRateBound).length;
+    t.equal(attached(), 1, 'exactly one handler is attached initially');
 
     await app.connectHeartRateSensor();
+    await app.connectHeartRateSensor();
+    t.equal(attached(), 1, 'connect attempts do not attach duplicate listeners');
 
-    const listenerCount = app.hrClient.listeners('heartRate')
-      .filter(listener => listener === app.onHeartRateBound)
-      .length;
-    t.equal(listenerCount, 1, 'heart-rate handler remains attached once');
+    await app.rebuildHeartRateClient();
+    t.equal(created.length, 2, 'rebuild creates a fresh client');
+    t.equal(created[0].disconnectCalls, 1, 'the old client is disconnected');
+    t.equal(attached(), 1, 'the rebuilt client has exactly one handler');
+    t.deepEqual(created[1].options.excludeLocalNames, ['GymSelfName'], 'rebuilt clients keep the self-exclusion');
   } finally {
+    await app.stop().catch(() => {});
     destroyTestApp(app);
   }
+  t.end();
 });
 
 test('App.onBikeDisconnect() stops optional speed/cadence sensor discovery', async (t) => {
@@ -549,6 +590,7 @@ test('App constructor preserves detected USB server adapter instead of restoring
     bikeAdapter: 'hci0',
     serverAdapter: 'hci0',
     detectedAdapters: ['hci0', 'hci1'],
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
   });
 
   try {
@@ -931,7 +973,8 @@ test('App.onBikeDisconnect() cancels the synthetic pedal timer', (t) => {
 
 test('App.connectHeartRateSensor() keeps the client and retries without a bike cycle', async t => {
   const app = new App({noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
-    healthMonitor: {on() {}, stop() {}}});
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
+    healthMonitor: {on() {}, stop() {}}, detectAdapters: () => ({adapters: []})});
   app.logger = {log() {}, warn() {}, error() {}};
   let connectCalls = 0;
   let disconnectCalls = 0;
@@ -969,15 +1012,16 @@ test('App.connectHeartRateSensor() keeps the client and retries without a bike c
 test('App.refreshRadioRoles() adopts a USB adapter that appeared after boot', async t => {
   const app = new App({
     noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
-    bikeAdapter: 'hci0', serverAdapter: 'hci0', serverAdapters: ['hci0'],
+    bikeAdapter: 'hci0', serverAdapter: 'hci0',
+    detectedAdapters: ['hci0'], // Derived list at startup; no explicit serverAdapters list.
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
     healthMonitor: {on() {}, stop() {}},
     detectAdapters: () => ({adapters: ['hci0', 'hci1']}),
   });
   app.logger = {log() {}, warn() {}, error() {}};
   try {
-    app.serverAdapters = ['hci0'];
-    app.opts.serverAdapters = ['hci0'];
-    app.opts.serverAdapter = 'hci0';
+    t.deepEqual(app.serverAdapters, ['hci0'], 'starts on the only adapter present at boot');
+    t.equal(app.serverAdaptersExplicit, false, 'the startup list was derived');
     const changed = await app.refreshRadioRoles({reason: 'test', force: true});
     t.equal(changed, true, 'the new adapter changes the resolved roles');
     t.equal(app.serverAdapters[0], 'hci1', 'the USB radio becomes the primary advertising adapter');
@@ -992,18 +1036,65 @@ test('App.refreshRadioRoles() adopts a USB adapter that appeared after boot', as
 test('App.refreshRadioRoles() keeps an explicitly configured adapter', async t => {
   const app = new App({
     noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
-    bikeAdapter: 'hci0', serverAdapter: 'hci0', serverAdapters: ['hci0'],
-    serverAdapterExplicit: true, bleMultiOutput: false,
+    bikeAdapter: 'hci0', serverAdapter: 'hci0',
+    serverAdapterExplicit: true,
+    detectedAdapters: ['hci0'],
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
     healthMonitor: {on() {}, stop() {}},
     detectAdapters: () => ({adapters: ['hci0', 'hci1']}),
   });
   app.logger = {log() {}, warn() {}, error() {}};
   try {
-    app.serverAdapters = ['hci0'];
-    app.opts.serverAdapters = ['hci0'];
+    t.deepEqual(app.serverAdapters, ['hci0'], 'starts on the configured adapter');
     const changed = await app.refreshRadioRoles({reason: 'test', force: true});
     t.equal(changed, false, 'a user-selected adapter is never overridden by hotplug');
-    t.deepEqual(app.serverAdapters, ['hci0'], 'the configured adapter stays');
+    t.deepEqual(app.serverAdapters, ['hci0'], 'the configured adapter stays even after a USB dongle appears');
+  } finally {
+    await app.stop().catch(() => {});
+  }
+  t.end();
+});
+
+test('App.refreshRadioRoles() moves derived advertising off a removed adapter', async t => {
+  let detected = ['hci0', 'hci1'];
+  const app = new App({
+    noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
+    bikeAdapter: 'hci0', serverAdapter: 'hci0',
+    detectedAdapters: ['hci0', 'hci1'],
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
+    healthMonitor: {on() {}, stop() {}},
+    detectAdapters: () => ({adapters: detected}),
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  try {
+    t.deepEqual(app.serverAdapters, ['hci1'], 'starts advertising on the USB radio');
+    detected = ['hci0']; // The USB dongle is unplugged.
+    const changed = await app.refreshRadioRoles({reason: 'test', force: true});
+    t.equal(changed, true, 'removal of the derived advertising adapter is a role change');
+    t.deepEqual(app.serverAdapters, ['hci0'], 'advertising moves to the surviving radio');
+    t.equal(app.opts.serverAdapter, 'hci0', 'the primary adapter follows the surviving radio');
+  } finally {
+    await app.stop().catch(() => {});
+  }
+  t.end();
+});
+
+test('App.refreshRadioRoles() keeps a user-supplied serverAdapters list sticky', async t => {
+  const app = new App({
+    noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
+    bikeAdapter: 'hci0', serverAdapter: 'hci0', serverAdapters: ['hci0'],
+    detectedAdapters: ['hci0'],
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
+    healthMonitor: {on() {}, stop() {}},
+    detectAdapters: () => ({adapters: ['hci0', 'hci1']}),
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  try {
+    t.equal(app.serverAdaptersExplicit, true, 'an explicit list is marked sticky');
+    t.deepEqual(app.serverAdapters, ['hci0'], 'starts with the explicit list');
+    const changed = await app.refreshRadioRoles({reason: 'test', force: true});
+    t.equal(changed, false, 'hotplug does not replace an explicit list');
+    t.deepEqual(app.serverAdapters, ['hci0'], 'the explicit list is not recomputed');
   } finally {
     await app.stop().catch(() => {});
   }
@@ -1013,6 +1104,7 @@ test('App.refreshRadioRoles() keeps an explicitly configured adapter', async t =
 test('App.maintainConnections() restores advertising that failed to start during a ride', async t => {
   const app = new App({
     noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
     healthMonitor: {on() {}, stop() {}},
     detectAdapters: () => ({adapters: []}),
   });
@@ -1041,6 +1133,7 @@ test('App.refreshRadioRoles() rebinds the bike radio when the configured adapter
   const app = new App({
     noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
     bikeAdapter: 'hci0', serverAdapter: 'hci1', serverAdapters: ['hci1'],
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
     healthMonitor: {on() {}, stop() {}},
     detectAdapters: () => ({adapters: ['hci1'], bikeAdapter: 'hci1', serverAdapter: 'hci1'}),
   });
@@ -1062,6 +1155,7 @@ test('App.refreshRadioRoles() never switches the bike radio mid-ride', async t =
   const app = new App({
     noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
     bikeAdapter: 'hci0', serverAdapter: 'hci1', serverAdapters: ['hci1'],
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
     healthMonitor: {on() {}, stop() {}},
     detectAdapters: () => ({adapters: ['hci1'], bikeAdapter: 'hci1', serverAdapter: 'hci1'}),
   });
@@ -1240,6 +1334,448 @@ test('App.publishTelemetry includes speed, distance and elapsed time for FE-C', 
     t.ok(captured.distanceMeters > 0, 'distance derived from wheel kinematics');
     t.ok(captured.elapsedSeconds > 0, 'elapsed time forwarded');
   } finally {
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('estimateSpeedMps() never invents speed at zero cadence and validates its bounds', (t) => {
+  t.equal(estimateSpeedMps(0), 0, 'zero cadence is zero speed');
+  t.equal(estimateSpeedMps(0, {min: 5}), 0, 'a minimum clamp cannot create phantom speed while stopped');
+  t.equal(estimateSpeedMps(-20), 0, 'negative cadence is zero speed');
+  t.equal(estimateSpeedMps(Number.NaN), 0, 'NaN cadence is zero speed');
+  t.equal(estimateSpeedMps(undefined), 0, 'missing cadence is zero speed');
+  t.ok(Math.abs(estimateSpeedMps(90) - 9.45) < 1e-9, '90 rpm uses the default circumference and gear ratio');
+  t.equal(estimateSpeedMps(1000), 25, 'fast cadence clamps to the default maximum');
+  t.equal(estimateSpeedMps(10, {min: 6}), 6, 'the minimum clamp applies to moving readings');
+  t.ok(Math.abs(estimateSpeedMps(90, {min: 50, max: 10}) - 9.45) < 1e-9, 'an inverted clamp falls back to defaults');
+  t.ok(Math.abs(estimateSpeedMps(90, {min: Number.NaN, max: Number.NaN}) - 9.45) < 1e-9, 'NaN bounds fall back to defaults');
+  t.ok(Math.abs(estimateSpeedMps(90, {circumferenceM: 0, gearFactor: -1}) - 9.45) < 1e-9, 'invalid ratio/circumference fall back to defaults');
+  t.equal(estimateSpeedMps(90, {max: 5}), 5, 'an explicit finite maximum still applies');
+  t.end();
+});
+
+test('resolveBikeConnectTimeoutSeconds() turns unsafe values into a finite default', (t) => {
+  t.equal(resolveBikeConnectTimeoutSeconds(0), 30, '0 no longer disables the watchdog');
+  t.equal(resolveBikeConnectTimeoutSeconds(-5), 30, 'negative falls back to default');
+  t.equal(resolveBikeConnectTimeoutSeconds(Number.NaN), 30, 'NaN falls back to default');
+  t.equal(resolveBikeConnectTimeoutSeconds(Number.POSITIVE_INFINITY), 30, 'Infinity falls back to default');
+  t.equal(resolveBikeConnectTimeoutSeconds('nonsense'), 30, 'non-numeric text falls back to default');
+  t.equal(resolveBikeConnectTimeoutSeconds(null), 30, 'null falls back to default');
+  t.equal(resolveBikeConnectTimeoutSeconds(undefined), 30, 'undefined falls back to default');
+  t.equal(resolveBikeConnectTimeoutSeconds(0.03), 0.03, 'a small positive test budget is preserved');
+  t.equal(resolveBikeConnectTimeoutSeconds('12'), 12, 'a numeric string is accepted');
+  t.end();
+});
+
+test('App.raceConnectWatchdog() uses the safe default when bikeConnectTimeout is 0', async (t) => {
+  const clock = sinon.useFakeTimers();
+  const app = createTestApp({bikeConnectTimeout: 0});
+  try {
+    t.equal(app.connectTimeout.interval, 30, 'the app timer is rebuilt with the safe default');
+    let settled = null;
+    const pending = app.raceConnectWatchdog(new Promise(() => {})).then(
+      () => null,
+      error => {
+        settled = error;
+        return error;
+      }
+    );
+    clock.tick(29999);
+    await Promise.resolve();
+    t.equal(settled, null, 'still waiting just before the default bound');
+    clock.tick(2);
+    await Promise.resolve();
+    await Promise.resolve();
+    const error = await pending;
+    t.match(error?.message, /watchdog expired/, 'a hung connect fails at the default bound');
+  } finally {
+    clock.restore();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.run() arms a finite connect watchdog when bikeConnectTimeout is 0', async (t) => {
+  const app = createTestApp({
+    bikeConnectTimeout: 0,
+    minimumRetryDelayMs: 0,
+    connectionRetryDelay: 0,
+    detectAdapters: () => ({adapters: []}),
+  });
+  const captured = [];
+  const originalRace = app.raceConnectWatchdog.bind(app);
+  app.raceConnectWatchdog = async (promise, options = {}) => {
+    if (options.discovery) return originalRace(promise, options);
+    captured.push(options);
+    throw new Error('bike connect watchdog expired');
+  };
+  let bikeDisconnects = 0;
+  const bike = Object.assign(new EventEmitter(), {
+    address: 'AA:BB:CC:DD:EE:FF',
+    connect: () => new Promise(() => {}),
+    disconnect: async () => { bikeDisconnects += 1; },
+  });
+  app.createBikeClient = async () => bike;
+  app.ensureBluetoothPoweredOn = async () => {};
+  app.attachNobleDiagnostics = () => {};
+  app.startAdvertisingForRide = async () => true;
+  app.startOptionalSensors = async () => {};
+  app.logger = {log() {}, warn() {}, error() {}};
+  app.sleep = async () => { app.keepRunning = false; };
+  try {
+    await app.run();
+    t.equal(captured.length, 1, 'bike.connect is raced with a watchdog');
+    t.equal(captured[0].timeoutMs, 30000, '0 seconds resolves to the 30 s default');
+    t.equal(bikeDisconnects, 1, 'the hung connect is cleaned up');
+  } finally {
+    app.keepRunning = false;
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App pauses report zero then hold receivers for the reconnect grace', async (t) => {
+  const clock = sinon.useFakeTimers();
+  const app = createTestApp({serverReconnectGrace: 60, detectAdapters: () => ({adapters: []})});
+  let serverStops = 0;
+  app.logger = {log() {}, warn() {}, error() {}};
+  app.server = {
+    async stop() { serverStops += 1; },
+    ensureCscCapabilities() {},
+    updatePower() {},
+    updateCsc() {},
+    updateHeartRate() {},
+  };
+  app.serverStarted = true;
+  app.bikeConnected = true;
+  app.pingInterval.reset();
+  app.statsTimeout.reset();
+  app.bikeDisconnectTimeout.reset();
+  app.maintenanceInterval.reset();
+  try {
+    app.onBikeStats({power: 200, cadence: 80, speed: 5});
+    t.ok(app.power > 0, 'ride starts with real power');
+
+    clock.tick(10000);
+    t.equal(app.power, 0, 'outputs report zero after bikeReceiveTimeout');
+    t.equal(app.bikeConnected, true, 'bike is not yet treated as lost');
+    t.equal(serverStops, 0, 'receivers stay connected while the bike is only paused');
+
+    clock.tick(50000);
+    t.equal(app.bikeConnected, false, 'bike is treated lost at bikeDisconnectTimeout');
+    t.equal(app.receiverGraceActive, true, 'grace starts when the bike is released');
+    t.equal(serverStops, 0, 'advertising remains live during the grace period');
+
+    clock.tick(60000);
+    await Promise.resolve();
+    await Promise.resolve();
+    t.equal(serverStops, 1, 'advertising stops once the grace period expires');
+    t.equal(app.receiverGraceActive, false, 'grace is no longer active');
+    t.ok(app.maintenanceInterval._timeout, 'maintenance stays armed between rides');
+  } finally {
+    app.pingInterval.cancel();
+    app.statsTimeout.cancel();
+    app.bikeDisconnectTimeout.cancel();
+    app.receiverGrace.cancel();
+    app.maintenanceInterval.cancel();
+    clock.restore();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.maintainConnections() runs adapter hotplug and noble rebind between rides', async (t) => {
+  let probes = 0;
+  let reinits = 0;
+  const app = createTestApp({
+    heartRateEnabled: false,
+    detectAdapters: () => { probes += 1; return {adapters: ['hci0', 'hci1']}; },
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  try {
+    app.bikeConnected = false;
+    app.bike = null;
+    app.pendingNobleReinit = true;
+    app.lastAdapterProbeAt = Date.now() - 60000;
+    app.reinitializeNoble = async (reason) => {
+      reinits += 1;
+      t.equal(reason, 'adapter-hotplug', 'the rebind identifies the hotplug path');
+    };
+    await app.maintainConnections();
+    t.equal(probes, 1, 'adapter detection runs while idle between rides');
+    t.equal(reinits, 1, 'pending noble rebind runs between rides');
+    t.equal(app.pendingNobleReinit, false, 'the rebind request is consumed');
+  } finally {
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.refreshRadioRoles() throttles synchronous adapter probes during a ride', async (t) => {
+  let probes = 0;
+  const app = createTestApp({
+    bikeAdapter: 'hci0',
+    serverAdapter: 'hci0',
+    detectAdapters: () => { probes += 1; return {adapters: ['hci0']}; },
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  try {
+    app.bikeConnected = false;
+    app.lastAdapterProbeAt = Date.now() - 20000;
+    await app.refreshRadioRoles({reason: 'idle'});
+    t.equal(probes, 1, 'idle maintenance probes after 15 s');
+
+    app.bikeConnected = true;
+    app.lastAdapterProbeAt = Date.now() - 20000;
+    const changed = await app.refreshRadioRoles({reason: 'ride'});
+    t.equal(changed, false, 'no role change while throttled');
+    t.equal(probes, 1, 'a mid-ride probe inside 60 s is skipped');
+
+    app.lastAdapterProbeAt = Date.now() - 61000;
+    await app.refreshRadioRoles({reason: 'ride-late'});
+    t.equal(probes, 2, 'the longer mid-ride window still allows a probe');
+  } finally {
+    app.bikeConnected = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.onBikeStats() resets the keep-alive ping during a real ride', (t) => {
+  const clock = sinon.useFakeTimers();
+  const app = createTestApp();
+  let published = 0;
+  try {
+    app.publishTelemetry = () => { published += 1; };
+    app.bikeConnected = true;
+    app.pingInterval.reset();
+    app.statsTimeout.reset();
+    app.bikeDisconnectTimeout.reset();
+    for (let i = 0; i < 5; i++) {
+      app.onBikeStats({power: 150, cadence: 80, speed: 5});
+      clock.tick(900);
+    }
+    t.equal(published, 5, 'only the real stats frames are published while stats keep flowing');
+
+    clock.tick(1000);
+    t.equal(published, 6, 'one keep-alive ping goes out once telemetry stops');
+  } finally {
+    app.bikeConnected = false;
+    app.pingInterval.cancel();
+    app.statsTimeout.cancel();
+    app.bikeDisconnectTimeout.cancel();
+    clock.restore();
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.onBikeStats() applies powerScale and powerOffset without inventing power at zero', (t) => {
+  const app = createTestApp({powerScale: 1.5, powerOffset: 12});
+  try {
+    app.onBikeStats({power: 100, cadence: 80, speed: 5});
+    t.equal(app.power, 162, 'scale and offset apply to the first sample');
+    app.onBikeStats({power: 0, cadence: 80, speed: 5});
+    t.equal(app.power, 0, 'zero power is not raised by a positive offset');
+    app.onBikeStats({power: -50, cadence: 80, speed: 5});
+    t.equal(app.power, 0, 'negative power clamps to zero');
+    app.onBikeStats({power: 100, cadence: 80, speed: 5});
+    t.equal(app.power, 162, 'the calibration applies again after a stop');
+  } finally {
+    app.pingInterval.cancel();
+    app.statsTimeout.cancel();
+    app.bikeDisconnectTimeout.cancel();
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.run() keeps a healthy bike connected when advertising fails and maintenance restores it', async (t) => {
+  const logs = [];
+  let connectionAttempts = 0;
+  let bikeDisconnects = 0;
+  let serverStarts = 0;
+  const server = {
+    entries: [],
+    async start() {
+      serverStarts += 1;
+      if (serverStarts === 1) throw new Error('adapter busy');
+    },
+    async stop() {},
+    ensureCscCapabilities() {},
+    updatePower() {},
+    updateCsc() {},
+    updateHeartRate() {},
+  };
+  const app = createTestApp({
+    minimumRetryDelayMs: 0,
+    connectionRetryDelay: 0,
+    detectAdapters: () => ({adapters: []}),
+  });
+  app.server = server;
+  app.logger = {
+    log: (...args) => logs.push(args.join(' ')),
+    warn: (...args) => logs.push(args.join(' ')),
+    error: (...args) => logs.push(args.join(' ')),
+  };
+  app.attachNobleDiagnostics = () => {};
+  app.ensureBluetoothPoweredOn = async () => {};
+  app.startOptionalSensors = async () => {};
+  app.createBikeClient = async () => Object.assign(new EventEmitter(), {
+    address: 'AA:BB:CC:DD:EE:FF',
+    async connect() { connectionAttempts += 1; },
+    async disconnect() { bikeDisconnects += 1; },
+  });
+  app.waitForRestartSignal = async () => {
+    t.equal(app.bikeConnected, true, 'bike remains connected after the advertising failure');
+    t.equal(app.serverStarted, false, 'advertising is known to be down');
+    t.equal(connectionAttempts, 1, 'the bike was not reconnected');
+    t.equal(bikeDisconnects, 0, 'the bike connection was not torn down');
+    t.ok(logs.some(line => line.includes('BLE advertising failed at ride start')), 'the failure is logged');
+
+    app.nextServerRetryAt = 0;
+    await app.maintainConnections();
+    t.equal(serverStarts, 2, 'maintenance retries the advertising output');
+    t.equal(app.serverStarted, true, 'advertising is restored');
+    t.equal(connectionAttempts, 1, 'restoring output needs no bike cycle');
+    app.keepRunning = false;
+  };
+  try {
+    await app.run();
+    t.equal(serverStarts, 2, 'the server start was retried exactly once');
+  } finally {
+    app.keepRunning = false;
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.reinitializeNoble() rebuilds the HR client on a fresh dedicated noble', async (t) => {
+  const oldBikeNoble = Object.assign(new EventEmitter(), {state: 'poweredOn'});
+  const freshBikeNoble = Object.assign(new EventEmitter(), {state: 'poweredOn'});
+  const freshHrNoble = Object.assign(new EventEmitter(), {state: 'poweredOn'});
+  const initCalls = [];
+  const created = [];
+  class FakeHeartRateClient extends EventEmitter {
+    constructor(hrNoble, options) {
+      super();
+      this.noble = hrNoble;
+      this.options = options;
+      this.disconnect = async () => {};
+      created.push(this);
+    }
+  }
+  const app = new App({
+    noble: oldBikeNoble,
+    heartRateNoble: oldBikeNoble, // Startup fallback: HR lost its dedicated adapter.
+    bike: 'bot',
+    antEnabled: false,
+    heartRateEnabled: true,
+    heartRateAdapter: 'hci1',
+    bikeAdapter: 'hci0',
+    multiAdapter: true,
+    serverAdapters: ['hci0'],
+    bleMultiOutput: false,
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
+    serverName: 'GymSelfName',
+    HeartRateClient: FakeHeartRateClient,
+    healthMonitor: {on() {}, stop() {}, recordMetric() {}},
+    detectAdapters: () => ({adapters: []}),
+    initializeBluetooth: async (adapter) => {
+      initCalls.push(adapter);
+      if (adapter === 'hci1') return {noble: freshHrNoble};
+      return {noble: freshBikeNoble};
+    },
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  try {
+    t.equal(created.length, 1, 'initial client starts on the fallback noble');
+    await app.reinitializeNoble('test-hotplug');
+    t.deepEqual(initCalls, ['hci0', 'hci1'], 'bike noble and dedicated HR noble are opened');
+    t.equal(created.length, 2, 'the HR client is rebuilt');
+    t.equal(created[1].noble, freshHrNoble, 'the rebuilt client uses the fresh dedicated noble');
+    t.notEqual(created[1].noble, oldBikeNoble, 'the stopped old noble is never reused');
+    t.deepEqual(created[1].options.excludeLocalNames, ['GymSelfName'], 'self-exclusion is preserved');
+  } finally {
+    app.bike = null;
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.reinitializeNoble() falls back to the new bike noble when the HR adapter cannot open', async (t) => {
+  const oldBikeNoble = Object.assign(new EventEmitter(), {state: 'poweredOn'});
+  const freshBikeNoble = Object.assign(new EventEmitter(), {state: 'poweredOn'});
+  const logs = [];
+  const created = [];
+  class FakeHeartRateClient extends EventEmitter {
+    constructor(hrNoble, options) {
+      super();
+      this.noble = hrNoble;
+      this.options = options;
+      this.disconnect = async () => {};
+      created.push(this);
+    }
+  }
+  const app = new App({
+    noble: oldBikeNoble,
+    heartRateNoble: oldBikeNoble,
+    bike: 'bot',
+    antEnabled: false,
+    heartRateEnabled: true,
+    heartRateAdapter: 'hci1',
+    bikeAdapter: 'hci0',
+    multiAdapter: true,
+    serverAdapters: ['hci0'],
+    bleMultiOutput: false,
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
+    HeartRateClient: FakeHeartRateClient,
+    healthMonitor: {on() {}, stop() {}, recordMetric() {}},
+    detectAdapters: () => ({adapters: []}),
+    initializeBluetooth: async (adapter) => {
+      if (adapter === 'hci1') throw new Error('adapter missing');
+      return {noble: freshBikeNoble};
+    },
+  });
+  app.logger = {
+    log: (...args) => logs.push(args.join(' ')),
+    warn: (...args) => logs.push(args.join(' ')),
+    error: (...args) => logs.push(args.join(' ')),
+  };
+  try {
+    await app.reinitializeNoble('test-hotplug');
+    t.equal(created.length, 2, 'the HR client is rebuilt');
+    t.equal(created[1].noble, freshBikeNoble, 'fallback uses the live bike noble, never the stopped one');
+    t.ok(logs.some(line => line.includes('unable to open dedicated heart-rate adapter')), 'the fallback is logged');
+  } finally {
+    app.bike = null;
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.isAdapterUp() rejects non-hciN adapter names without invoking a shell', (t) => {
+  const markerName = `gym-injection-app-${process.pid}.txt`;
+  const marker = join(process.cwd(), markerName);
+  if (existsSync(marker)) unlinkSync(marker);
+  const app = createTestApp();
+  try {
+    t.equal(app.isAdapterUp(`hci0 & echo pwn>${markerName}`), false, 'malicious name is rejected');
+    t.notOk(existsSync(marker), 'no shell command was executed');
+  } finally {
+    app.maintenanceInterval.cancel();
+    if (existsSync(marker)) unlinkSync(marker);
     destroyTestApp(app);
   }
   t.end();

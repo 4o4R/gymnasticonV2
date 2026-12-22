@@ -1,5 +1,12 @@
 import {Characteristic} from '../../../bleno-deps.js'; // reuse the centralized bleno exports so stub resolution stays consistent
 
+export function normalizeHeartRate(heartRate) {
+  if (typeof heartRate !== 'number' || !Number.isFinite(heartRate) || heartRate <= 0) {
+    return 0; // Heart Rate Measurement 0 means not available/invalid.
+  }
+  return Math.min(255, Math.round(heartRate));
+}
+
 /**
  * Bluetooth LE Heart Rate Measurement characteristic.
  */
@@ -15,7 +22,7 @@ export class HeartRateMeasurementCharacteristic extends Characteristic {
     const flags = 0; // 8-bit HR
     const value = Buffer.alloc(2);
     value.writeUInt8(flags, 0);
-    value.writeUInt8(heartRate & 0xff, 1);
+    value.writeUInt8(normalizeHeartRate(heartRate), 1);
     if (this.updateValueCallback) {
       this.updateValueCallback(value);
     }

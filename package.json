@@ -1,6 +1,6 @@
 {
   "name": "@4o4r/gymnasticon",
-  "version": "3.4.0",
+  "version": "3.5.0",
   "description": "Bridges supported indoor bikes to BLE and ANT+ fitness apps and devices.",
   "engines": {
     "node": ">=14.21.3 <15"
@@ -16,8 +16,8 @@
     "start": "node src/app/cli.js",
     "preinstall": "node scripts/check-node-version.cjs",
     "build": "node scripts/rebuild-native.cjs",
-    "postinstall": "node scripts/rebuild-native.cjs",
-    "lint": "eslint src scripts --ext .js,.cjs",
+    "postinstall": "node scripts/rebuild-native.cjs && node scripts/patch-dependencies.cjs",
+    "lint": "eslint src scripts --ext .js,.cjs,.mjs",
     "test": "node scripts/run-tests.mjs",
     "dev": "node src/app/cli.js --bike bot --bot-power 150 --bot-cadence 80",
     "clean": "rm -rf node_modules package-lock.json"
@@ -47,8 +47,7 @@
     "yargs": "16.2.0",
     "gd-ant-plus": "0.0.29",
     "serialport": "9.0.1",
-    "usb": "1.6.2",
-    "tape": "5.0.0"
+    "usb": "1.6.2"
   },
   "devDependencies": {
     "eslint": "6.8.0",

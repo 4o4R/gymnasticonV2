@@ -33,3 +33,22 @@ test('Ic5BikeClient supports MAC address pinning', t => {
     'autodetect does not claim ambiguous Life Fitness devices');
   t.end();
 });
+
+test('Ic5BikeClient merges split FTMS records like the IC4 profile', t => {
+  const client = new Ic5BikeClient(null, {filter: () => true});
+  const stats = [];
+  client.on('stats', value => stats.push(value));
+  const fragment = Buffer.from('4500a000c800', 'hex'); // bit0=1: cadence 80, power 200
+  const completion = Buffer.from('00009407', 'hex'); // bit0=0: 19.40 km/h
+  client.onReceive(fragment);
+  t.equal(stats.length, 0, 'fragment held until the record completes');
+  client.onReceive(completion);
+  t.equal(stats.length, 1, 'merged record published');
+  t.equal(stats[0].power, 200, 'power decoded');
+  t.equal(stats[0].cadence, 80, 'cadence decoded');
+  t.ok(Math.abs(stats[0].speed - (1940 / 100) * (1000 / 3600)) < 1e-9, 'speed decoded');
+  client.onReceive(fragment);
+  client.onReceive(completion);
+  t.equal(stats.every(s => s.power === 200 && s.cadence === 80), true, 'no blank frames across split records');
+  t.end();
+});

@@ -96,6 +96,32 @@ curl -sSL https://raw.githubusercontent.com/4o4R/gymnasticonV2/main/deploy/insta
 
 ## WSL
 
-Use WSL2 for Raspberry Pi image builds. Keep the repository inside the WSL filesystem, not under `/mnt/c`, because `pi-gen` writes many small files and the Windows filesystem bridge is slow.
+Use WSL2 with a real Linux distribution (for example Ubuntu) for Raspberry Pi
+image builds. The `docker-desktop` WSL distribution is a minimal busybox image
+with no `/bin/bash`, so build scripts cannot run in it; install Ubuntu and
+enable Docker Desktop integration for it:
+
+```powershell
+wsl --install -d Ubuntu
+# If the online distribution list cannot be fetched:
+# download an Ubuntu WSL image and run:
+# wsl --install --from-file .\ubuntu-noble-wsl-amd64.wsl --name Ubuntu --location D:\WSL\Ubuntu --version 2 --no-launch
+wsl --set-default Ubuntu
+```
+
+Then enable **Settings → Resources → WSL Integration → Ubuntu** in Docker
+Desktop and confirm inside WSL:
+
+```bash
+docker ps
+```
+
+Keep the repository inside the WSL filesystem, not under `/mnt/c`, because
+`pi-gen` writes many small files and the Windows filesystem bridge is slow.
+`/mnt/d` works with Docker Desktop bind mounts, but a checkout in the WSL home
+directory is faster. If WSL itself has no outbound internet access, check the
+Windows Defender Firewall/Hyper-V firewall outbound rules; Docker Desktop has
+its own allowed rules but a new WSL distribution may be blocked by a default
+outbound block policy.
 
 - [Build a Raspberry Pi image](build-sd-image.md)

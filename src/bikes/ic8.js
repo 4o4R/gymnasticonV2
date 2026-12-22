@@ -64,6 +64,8 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     this.nativePower = undefined; // Latest instantaneous power reported natively over FTMS (undefined when the console omits it).
     this.nativeCadence = undefined; // Latest instantaneous cadence reported natively over FTMS.
     this.ftmsSpeed = undefined; // Latest instantaneous speed reported natively over FTMS.
+    this.nativePowerAt = null;
+    this.nativeCadenceAt = null;
     this.nativeReceivedAt = null;
     this.onPeripheralDisconnectBound = this.onPeripheralDisconnect.bind(this); // Keep a stable ref so we can remove the listener cleanly.
   }
@@ -75,7 +77,9 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
   static matchesAdvertisement(peripheral) { // Heuristic used during autodetect to identify IC8/C6 bikes.
     const name = (peripheral?.advertisement?.localName || '').toLowerCase();
     if (name) {
-      return name.includes('ic8') || name.includes('c6') || name.includes('schwinn') || name.includes('bowflex');
+      // Token match so serial-like names (Polar "8C6E...", KICKR "C61A",
+      // "Schwinn 170") are not claimed as IC8/C6 consoles.
+      return /\bic8\b/.test(name) || /\bc6\b/.test(name);
     }
     // Nameless consoles (and generic CSC/FTMS sensors) are only classified as
     // IC8 when BOTH the CSC and FTMS services are advertised together.
@@ -87,6 +91,19 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     const attempt = new EventEmitter();
     attempt.cancelled = false;
     this.connectionAttempt = attempt;
+    const cancelled = new Promise((_resolve, reject) => {
+      attempt.once('cancel', () => reject(new Error('IC8 connection cancelled')));
+    });
+    cancelled.catch(() => {});
+    try {
+      await Promise.race([this.establish(attempt), cancelled]);
+    } catch (error) {
+      await this.cleanupFailedConnect();
+      throw error;
+    }
+  }
+
+  async establish(attempt) {
     const scanOptions = { allowDuplicates: false, active: true, cancellation: attempt };
     this.log.info?.('Scanning for Schwinn IC8 / Bowflex C6');
     const preDiscovered = this.preDiscoveredPeripheral;
@@ -95,16 +112,13 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     const peripheral = preDiscovered && this.matchesPeripheral(preDiscovered)
       ? preDiscovered
       : await scan(this.noble, serviceUuids, this.matchesPeripheral, scanOptions);
-    if (this.connectionAttempt !== attempt) throw new Error('IC8 connection cancelled');
+    this.throwIfCancelled(attempt);
     if (!peripheral) {
       throw new Error('Unable to find Schwinn IC8 / Bowflex C6 bike');
     }
     this.device = peripheral;
     await connectWithTimeout(peripheral);
-    if (this.connectionAttempt !== attempt) {
-      if (this.device !== peripheral) await disconnectPeripheral(peripheral);
-      throw new Error('IC8 connection cancelled');
-    }
+    this.throwIfCancelled(attempt);
     this.log.info?.('Connected to IC8 peripheral', peripheral.address);
     // Teaching note: without a peripheral disconnect listener the app would
     // keep broadcasting the last power/cadence after the bike drops.
@@ -114,10 +128,10 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
       [CSC_SERVICE_UUID, FTMS_SERVICE_UUID],
       []
     );
-    if (this.connectionAttempt !== attempt) throw new Error('IC8 connection cancelled');
-    this.characteristics = characteristics;
+    this.throwIfCancelled(attempt);
+    this.characteristics = characteristics || [];
 
-    const findCharacteristic = uuid => characteristics.find(ch => normalizeUuid(ch.uuid) === uuid);
+    const findCharacteristic = uuid => this.characteristics.find(ch => normalizeUuid(ch.uuid) === uuid);
     const cscMeasurement = findCharacteristic(CSC_MEASUREMENT_UUID);
     const indoorBikeData = findCharacteristic(INDOOR_BIKE_DATA_UUID);
     // Teaching note: a console that publishes power over FTMS must not depend on
@@ -164,8 +178,31 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
       }
     }
 
-    if (this.connectionAttempt !== attempt) throw new Error('IC8 connection cancelled');
+    this.throwIfCancelled(attempt);
     this.emit('ready', { bike: Ic8BikeClient.label });
+  }
+
+  throwIfCancelled(attempt) {
+    if (attempt.cancelled || this.connectionAttempt !== attempt) {
+      throw new Error('IC8 connection cancelled');
+    }
+  }
+
+  async cleanupFailedConnect() {
+    const device = this.device;
+    this.connectionAttempt = null;
+    if (device) {
+      device.removeListener('disconnect', this.onPeripheralDisconnectBound);
+    }
+    this.device = null;
+    this.resetRuntimeState();
+    if (device) {
+      try {
+        await disconnectPeripheral(device);
+      } catch (error) {
+        debug('error releasing IC8 peripheral after failed connect', error);
+      }
+    }
   }
 
   resetRuntimeState() { // Drop all per-connection state so a same-instance reconnect starts clean.
@@ -186,6 +223,8 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     this.nativePower = undefined;
     this.nativeCadence = undefined;
     this.ftmsSpeed = undefined;
+    this.nativePowerAt = null;
+    this.nativeCadenceAt = null;
     this.nativeReceivedAt = null;
     this.state = { rpm: 0, resistance: 0, watts: 0, speed: undefined };
   }
@@ -193,7 +232,7 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
   async disconnect() { // Disconnect cleanly when the app shuts down.
     const attempt = this.connectionAttempt;
     this.connectionAttempt = null;
-    if (attempt) {
+    if (attempt && !attempt.cancelled) {
       attempt.cancelled = true;
       attempt.emit('cancel');
     }
@@ -212,7 +251,12 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
   }
 
   onPeripheralDisconnect() { // Emit a disconnect event so the app stops advertising stale data.
+    const attempt = this.connectionAttempt;
     this.connectionAttempt = null;
+    if (attempt && !attempt.cancelled) {
+      attempt.cancelled = true;
+      attempt.emit('cancel');
+    }
     this.log.warn?.('IC8 peripheral disconnected');
     const address = this.device?.address;
     if (this.device) {
@@ -243,9 +287,19 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
       return;
     }
     if (!parsed) return;
-    this.nativeReceivedAt = this.now();
-    this.nativeCadence = Number.isFinite(parsed.cadence) ? parsed.cadence : undefined;
-    this.nativePower = Number.isFinite(parsed.power) ? parsed.power : undefined;
+    const now = this.now();
+    this.nativeReceivedAt = now;
+    // Split/alternating notifications may omit power or cadence on one frame.
+    // Keep the last native value per field until its own 10 s expiry in
+    // publish() instead of blanking the ride every other notification.
+    if (Number.isFinite(parsed.cadence)) {
+      this.nativeCadence = parsed.cadence;
+      this.nativeCadenceAt = now;
+    }
+    if (Number.isFinite(parsed.power)) {
+      this.nativePower = parsed.power;
+      this.nativePowerAt = now;
+    }
     // A frame without speed clears FTMS speed so the wheel fallback (or the
     // app's cadence estimate) can take over instead of broadcasting stale speed.
     this.ftmsSpeed = Number.isFinite(parsed.speed) ? parsed.speed : undefined;
@@ -342,9 +396,15 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
 
   publish() { // Emit power/cadence whenever either input changes.
     const now = this.now();
-    if (this.nativeReceivedAt !== null && now - this.nativeReceivedAt >= 10000) {
+    if (this.nativePowerAt !== null && now - this.nativePowerAt >= 10000) {
       this.nativePower = undefined;
+      this.nativePowerAt = null;
+    }
+    if (this.nativeCadenceAt !== null && now - this.nativeCadenceAt >= 10000) {
       this.nativeCadence = undefined;
+      this.nativeCadenceAt = null;
+    }
+    if (this.nativeReceivedAt !== null && now - this.nativeReceivedAt >= 10000) {
       this.ftmsSpeed = undefined;
       this.nativeReceivedAt = null;
     }

@@ -88,4 +88,10 @@ export const defaults = {
 
   // connection retry behavior
   connectionRetryDelay: 5000,   // milliseconds to wait before retrying a failed startup attempt
+  connectionTimeout: 10000,     // milliseconds to wait for a BLE connection attempt
+  connectionRetries: 3,         // maximum BLE connection retry attempts
+
+  // runtime metrics/health tuning
+  powerSmoothing: 0.8,          // exponential smoothing factor for reported power (0-1)
+  healthCheckInterval: 5000,    // milliseconds between health monitor checks
 };

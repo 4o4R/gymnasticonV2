@@ -3,9 +3,12 @@ import './test-prelude.mjs';
 
 import '../src/test/app/simulation.js';
 import '../src/test/app/app.js';
+import '../src/test/app/cli-options.js';
 import '../src/test/app/config-report.js';
 import '../src/test/app/speed-options.js';
+import '../src/test/config/cli-config-pipeline.js';
 import '../src/test/config/config-manager.js';
+import '../src/test/config/config-schema-validation.js';
 import '../src/test/bikes/autodetect.js';
 import '../src/test/bikes/bot.js';
 import '../src/test/bikes/flywheel.js';
@@ -18,10 +21,14 @@ import '../src/test/bikes/keiser.js';
 import '../src/test/bikes/peloton.js';
 import '../src/test/cadence/cadence-sensor-client.js';
 import '../src/test/hr/heart-rate-client.js';
+import '../src/test/servers/ant-checksum.js';
+import '../src/test/servers/ant-lifecycle.js';
 import '../src/test/servers/ant-server.js';
 import '../src/test/servers/ble-startup.js';
+import '../src/test/servers/csc-feature.js';
 import '../src/test/servers/csc-service.js';
 import '../src/test/servers/cycling-power.js';
+import '../src/test/servers/hr-measurement.js';
 import '../src/test/speed/speed-sensor-client.js';
 import '../src/test/util/adapter-detect.js';
 import '../src/test/util/ble-scan.js';
@@ -33,6 +40,7 @@ import '../src/test/util/health-monitor.js';
 import '../src/test/util/mac-address.js';
 import '../src/test/util/noble-adapter-binding.js';
 import '../src/test/util/optional-deps.js';
+import '../src/test/util/power-smoother.js';
 import '../src/test/util/runtime-regressions.js';
 import '../src/test/util/scan-coordinator.js';
 import '../src/test/util/stale-links.js';
@@ -40,4 +48,8 @@ import '../src/test/util/timer.js';
 
 import tape from '../src/test/support/tape.js';
 
-await new Promise(resolve => tape.onFinish(resolve));
+async function waitForTests() {
+  await new Promise(resolve => tape.onFinish(resolve));
+}
+
+waitForTests();

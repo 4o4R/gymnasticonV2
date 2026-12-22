@@ -1,0 +1,14 @@
+[Unit]
+Description=Gymnasticon bootfs SSH opt-in
+DefaultDependencies=no
+After=local-fs.target
+Before=lockrootfs.service ssh.service sshd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/gymnasticon-ssh-setup.sh
+StandardOutput=journal+console
+StandardError=journal+console
+
+[Install]
+WantedBy=multi-user.target

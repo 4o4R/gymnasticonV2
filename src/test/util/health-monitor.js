@@ -28,6 +28,36 @@ test('HealthMonitor does not report fresh metrics stale when the wall clock step
   t.end();
 });
 
+test('HealthMonitor emits stale only on the transition into staleness', async t => {
+  const monitor = new HealthMonitor(5);
+  monitor.stopMonitoring();
+  const stale = [];
+  monitor.on('stale', name => stale.push(name));
+  try {
+    monitor.recordMetric('power', 120);
+    monitor.checkHealth();
+    t.deepEqual(stale, [], 'a fresh metric is not reported stale');
+
+    await new Promise(resolve => setTimeout(resolve, 30));
+    monitor.checkHealth();
+    t.deepEqual(stale, ['power'], 'the stale event is emitted after the threshold');
+
+    monitor.checkHealth();
+    t.deepEqual(stale, ['power'], 'a repeated check does not emit again without a transition');
+
+    monitor.recordMetric('power', 130);
+    monitor.checkHealth();
+    t.deepEqual(stale, ['power'], 'fresh data clears staleness silently');
+
+    await new Promise(resolve => setTimeout(resolve, 30));
+    monitor.checkHealth();
+    t.deepEqual(stale, ['power', 'power'], 'a second outage emits stale again');
+  } finally {
+    monitor.stop();
+  }
+  t.end();
+});
+
 test('BleServer.needsRecovery ignores wall clock steps while an advertising restart is pending', t => {
   const server = Object.create(BleServer.prototype);
   server.radioLost = false;

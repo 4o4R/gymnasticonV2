@@ -8,6 +8,17 @@ import {Ic8BikeClient} from '../../bikes/ic8.js';
 test('Ic8BikeClient.matchesAdvertisement() recognizes C6/IC8 bikes by name', (t) => {
   t.ok(Ic8BikeClient.matchesAdvertisement({advertisement: {localName: 'Bowflex C6'}}), 'matches by Bowflex C6 name');
   t.ok(Ic8BikeClient.matchesAdvertisement({advertisement: {localName: 'IC8'}}), 'matches by IC8 name');
+  t.ok(Ic8BikeClient.matchesAdvertisement({advertisement: {localName: 'Schwinn IC8'}}), 'matches Schwinn IC8');
+  t.ok(Ic8BikeClient.matchesAdvertisement({advertisement: {localName: 'IC8 123456'}}), 'matches IC8 with a serial token');
+  t.ok(Ic8BikeClient.matchesAdvertisement({advertisement: {localName: 'Bowflex C6 Bike'}}), 'matches C6 Bike');
+  t.end();
+});
+
+test('Ic8BikeClient.matchesAdvertisement() rejects substring lookalikes', (t) => {
+  t.notOk(Ic8BikeClient.matchesAdvertisement({advertisement: {localName: 'Polar H10 8C6E1234'}}), 'Polar H10 8C6E is not a C6');
+  t.notOk(Ic8BikeClient.matchesAdvertisement({advertisement: {localName: 'KICKR CORE C61A'}}), 'KICKR CORE C61A is not a C6');
+  t.notOk(Ic8BikeClient.matchesAdvertisement({advertisement: {localName: 'Schwinn 170'}}), 'Schwinn 170 is not an IC8/C6');
+  t.notOk(Ic8BikeClient.matchesAdvertisement({advertisement: {localName: 'Bowflex Treadmill'}}), 'bare Bowflex brand is ambiguous');
   t.end();
 });
 

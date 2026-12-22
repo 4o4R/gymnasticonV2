@@ -112,23 +112,46 @@ test('Ic4BikeClient.connect() establishes a connection without passing noble opt
   t.end();
 });
 
-test('IC4 publishes each self-contained FTMS notification immediately', t => {
+test('IC4 merges split FTMS records so power and cadence never blank between frames', t => {
   const client = new Ic4BikeClient(undefined);
   const stats = [];
   client.on('stats', value => stats.push(value));
-  // flags 0x0045 = speed absent (bit0), cadence (bit2), instantaneous power (bit6).
-  client.onReceive(Buffer.from('4500a000c800', 'hex'));
-  t.equal(stats.length, 1, 'speed-absent frame reaches the app immediately');
+  // Real IC4/IC8 capture shape: bit0=1 fragment with cadence+power and no
+  // speed, then the bit0=0 completion carrying instantaneous speed.
+  const fragment = Buffer.from('4500a000c800', 'hex'); // cadence 80, power 200
+  const completion = Buffer.from('00009407', 'hex'); // 19.40 km/h
+  client.onReceive(fragment);
+  t.equal(stats.length, 0, 'incomplete More Data fragment is held, not published half-empty');
+  client.onReceive(completion);
+  t.equal(stats.length, 1, 'completing frame publishes one merged record');
   t.equal(stats[0].power, 200, 'power decoded');
   t.equal(stats[0].cadence, 80, 'cadence decoded');
-  t.equal(stats[0].speed, undefined, 'absent speed is not invented');
+  t.ok(Math.abs(stats[0].speed - (1940 / 100) * (1000 / 3600)) < 1e-9, 'speed decoded');
 
-  // flags 0x0000 = instantaneous speed only.
+  client.onReceive(fragment);
+  client.onReceive(completion);
+  t.equal(stats.length, 2, 'second split record published');
+  t.equal(stats.every(s => s.power === 200 && s.cadence === 80), true, 'power/cadence never blank across split frames');
+  t.end();
+});
+
+test('IC4 does not leak fields across separate complete bit0=0 records', t => {
+  const client = new Ic4BikeClient(undefined);
+  const stats = [];
+  client.on('stats', value => stats.push(value));
+  // flags 0x0044 = speed + cadence + power, bit0 clear: a complete record.
+  client.onReceive(Buffer.from('44000000a0009600', 'hex')); // speed 0, cadence 80, power 150
+  t.equal(stats.length, 1, 'complete record publishes immediately');
+  t.equal(stats[0].power, 150, 'power decoded');
+  t.equal(stats[0].cadence, 80, 'cadence decoded');
+  t.equal(stats[0].speed, undefined, 'zero speed omitted');
+
+  // flags 0x0000 = a separate complete speed-only record.
   client.onReceive(Buffer.from('0000100e', 'hex'));
-  t.equal(stats.length, 2, 'speed-only frame emits its own record');
+  t.equal(stats.length, 2, 'complete speed-only record publishes its own record');
   t.ok(Math.abs(stats[1].speed - 10) < 1e-9, 'speed decoded');
-  t.equal(stats[1].power, undefined, 'power does not leak from the previous frame');
-  t.equal(stats[1].cadence, undefined, 'cadence does not leak from the previous frame');
+  t.equal(stats[1].power, undefined, 'power does not leak from the previous complete record');
+  t.equal(stats[1].cadence, undefined, 'cadence does not leak from the previous complete record');
   t.end();
 });
 
@@ -147,7 +170,7 @@ test('IC4 falls back to subscribeAsync when the manual CCCD write is unavailable
   t.end();
 });
 
-test('IC4 connect rejects when notifications cannot be enabled', async t => {
+test('IC4 connect rejects when notifications cannot be enabled and releases the link', async t => {
   const harness = createIc4Harness({descriptorMissing: true, subscribeFails: true});
   const client = new Ic4BikeClient(harness.noble, matchesIc4OrSchwinn290);
   try {
@@ -156,6 +179,59 @@ test('IC4 connect rejects when notifications cannot be enabled', async t => {
   } catch (error) {
     t.match(error.message, /Unable to enable IC4 notifications/, 'reports the clear reason');
   }
+  t.ok(harness.peripheral.disconnectCalls >= 1, 'physical link released after failed setup');
+  t.equal(harness.peripheral.state, 'disconnected', 'peripheral disconnected');
+  t.equal(client.peripheral, null, 'client reference cleared');
+  t.equal(client.state, 'disconnected', 'client state cleared');
+  t.end();
+});
+
+test('IC4 falls back to subscribeAsync when descriptor discovery fails', async t => {
+  const harness = createIc4Harness({descriptorDiscoveryFails: true});
+  const client = new Ic4BikeClient(harness.noble, matchesIc4OrSchwinn290);
+  await client.connect();
+  t.equal(harness.indoorBikeData.subscribed, true, 'failed descriptor discovery falls back to subscribeAsync');
+  t.equal(client.state, 'connected', 'client connected through the fallback');
+  await client.disconnect();
+  t.end();
+});
+
+test('IC4 connect failure from a missing characteristic or GATT error releases the link', async t => {
+  const missing = createIc4Harness({noCharacteristic: true});
+  const missingClient = new Ic4BikeClient(missing.noble, matchesIc4OrSchwinn290);
+  await missingClient.connect().then(() => t.fail('connect should fail'), error => {
+    t.match(error.message, /Indoor Bike Data characteristic not found/, 'missing characteristic reported');
+  });
+  t.ok(missing.peripheral.disconnectCalls >= 1, 'link released after missing characteristic');
+  t.equal(missing.peripheral.state, 'disconnected', 'peripheral disconnected');
+  t.equal(missingClient.state, 'disconnected', 'client state cleared');
+
+  const discoveryFails = createIc4Harness({discoverFails: true});
+  const discoveryClient = new Ic4BikeClient(discoveryFails.noble, matchesIc4OrSchwinn290);
+  await discoveryClient.connect().then(() => t.fail('connect should fail'), error => {
+    t.match(error.message, /GATT discovery failed/, 'discovery error surfaces');
+  });
+  t.ok(discoveryFails.peripheral.disconnectCalls >= 1, 'link released after GATT discovery failure');
+  t.equal(discoveryFails.peripheral.state, 'disconnected', 'peripheral disconnected');
+  t.equal(discoveryClient.peripheral, null, 'client reference cleared');
+  t.end();
+});
+
+test('IC4 disconnect() cancels a connect stuck in GATT discovery and releases the link', async t => {
+  const harness = createIc4Harness({discoverHangs: true});
+  const client = new Ic4BikeClient(harness.noble, matchesIc4OrSchwinn290);
+  const pending = client.connect();
+  await new Promise(r => setTimeout(r, 10));
+  await client.disconnect();
+  const outcome = await Promise.race([
+    pending.then(() => 'resolved', error => error.message),
+    new Promise(r => setTimeout(() => r('hung'), 200)),
+  ]);
+  t.match(outcome, /cancelled/, 'connect rejects when cancelled');
+  t.ok(harness.peripheral.disconnectCalls >= 1, 'physical link released');
+  t.equal(harness.peripheral.state, 'disconnected', 'peripheral disconnected');
+  t.equal(client.state, 'disconnected', 'client state cleared');
+  t.equal(client.peripheral, null, 'client reference cleared');
   t.end();
 });
 
@@ -207,7 +283,15 @@ function createFakePeripheral({completes = true} = {}) {
 /**
  * Minimal noble + FTMS bike stand-in for Ic4BikeClient.connect().
  */
-function createIc4Harness({descriptorMissing = false, descriptorWriteFails = false, subscribeFails = false} = {}) {
+function createIc4Harness({
+  descriptorMissing = false,
+  descriptorDiscoveryFails = false,
+  descriptorWriteFails = false,
+  subscribeFails = false,
+  noCharacteristic = false,
+  discoverFails = false,
+  discoverHangs = false,
+} = {}) {
   const noble = new EventEmitter();
   noble.state = 'poweredOn';
   noble.scannedUuids = undefined;
@@ -227,6 +311,7 @@ function createIc4Harness({descriptorMissing = false, descriptorWriteFails = fal
     indoorBikeData.subscribed = true;
   };
   indoorBikeData.discoverDescriptorsAsync = async () => {
+    if (descriptorDiscoveryFails) throw new Error('descriptor discovery failed');
     if (descriptorMissing) return;
     indoorBikeData.descriptors.push({
       uuid: '2902',
@@ -235,7 +320,11 @@ function createIc4Harness({descriptorMissing = false, descriptorWriteFails = fal
       },
     });
   };
-  peripheral.discoverSomeServicesAndCharacteristicsAsync = async () => ({characteristics: [indoorBikeData]});
+  peripheral.discoverSomeServicesAndCharacteristicsAsync = () => {
+    if (discoverHangs) return new Promise(() => {});
+    if (discoverFails) return Promise.reject(new Error('GATT discovery failed'));
+    return Promise.resolve({characteristics: noCharacteristic ? [] : [indoorBikeData]});
+  };
 
   setTimeout(() => noble.emit('discover', peripheral), 0);
   return {noble, peripheral, indoorBikeData};

@@ -32,6 +32,10 @@ import {loadDependency, toDefaultExport} from '../util/optional-deps.js';
 const debugModule = loadDependency('debug', '../../stubs/debug.cjs', import.meta);
 const debuglog = toDefaultExport(debugModule)('gym:bikes:flywheel');
 
+function normalizeUuid(uuid) {
+  return String(uuid || '').toLowerCase().replace(/-/g, '');
+}
+
 /**
  * Handles communication with Flywheel indoor training bike using the bike's
  * proprietary protocol atop a standard Bluetooth LE GATT Nordic UART Service.
@@ -130,7 +134,16 @@ export class FlywheelBikeClient extends EventEmitter {
     const {characteristics} = await this.peripheral.discoverSomeServicesAndCharacteristicsAsync(
       [UART_SERVICE_UUID], [UART_TX_UUID, UART_RX_UUID]);
     if (this.connectionAttempt !== attempt) throw new Error('Flywheel connection cancelled');
-    const [tx, rx] = characteristics;
+    // Do not rely on the order noble returns handles: UART TX is the notify
+    // (bike -> client) characteristic and UART RX is the write (client -> bike) one.
+    const discovered = Array.isArray(characteristics) ? characteristics : [];
+    const txUuid = normalizeUuid(UART_TX_UUID);
+    const rxUuid = normalizeUuid(UART_RX_UUID);
+    const tx = discovered.find(characteristic => normalizeUuid(characteristic?.uuid) === txUuid);
+    const rx = discovered.find(characteristic => normalizeUuid(characteristic?.uuid) === rxUuid);
+    if (!tx || !rx) {
+      throw new Error('Flywheel UART characteristics not found');
+    }
     this.tx = tx;
     this.rx = rx;
 

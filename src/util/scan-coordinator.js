@@ -103,6 +103,8 @@ export class ScanCoordinator {
     this.startPromise = null;
     this.scanRequest = null;
     this.startTimeoutMs = options.startTimeoutMs;
+    this.scanStopListenerAttached = false;
+    this.onNobleScanStop = this.onNobleScanStop.bind(this);
   }
 
   /**
@@ -145,9 +147,67 @@ export class ScanCoordinator {
         // holding the radio alive for everybody else.
         this.holders.delete(key);
       }
+      if (this.holders.size === 0) this.detachScanStopListener();
       throw error;
     }
     return this.scanning;
+  }
+
+  /**
+   * Listen for the radio stopping behind the coordinator's back (for example a
+   * race with bleno or another client calling noble.stopScanning()). An
+   * unexpected stop while holders remain is repaired by restarting the scan.
+   * @private
+   */
+  attachScanStopListener() {
+    if (this.scanStopListenerAttached || typeof this.noble?.on !== 'function') {
+      return;
+    }
+    this.noble.on('scanStop', this.onNobleScanStop);
+    this.scanStopListenerAttached = true;
+  }
+
+  /**
+   * @private
+   */
+  detachScanStopListener() {
+    if (!this.scanStopListenerAttached || typeof this.noble?.removeListener !== 'function') {
+      return;
+    }
+    this.noble.removeListener('scanStop', this.onNobleScanStop);
+    this.scanStopListenerAttached = false;
+  }
+
+  /**
+   * Repair an unrequested native scan stop while holders still need results.
+   * @private
+   */
+  onNobleScanStop() {
+    // stopScanning() clears this.scanning before it asks noble to stop, so our
+    // own intentional stop never reaches the restart branch.
+    if (!this.scanning) {
+      return;
+    }
+    const request = this.scanRequest;
+    this.scanRequest = null;
+    this.startPromise = null;
+    this.scanning = false;
+    if (request) {
+      try {
+        request.cancel(false);
+      } catch (_error) {
+        // The old request is only being detached from the scan tracking.
+      }
+    }
+    if (this.holders.size === 0) {
+      this.detachScanStopListener();
+      return;
+    }
+    this.startScanning().catch((error) => {
+      if (this.logger && typeof this.logger.warn === 'function') {
+        this.logger.warn(`[scan-coordinator] failed to repair stopped scan: ${error?.message || error}`);
+      }
+    });
   }
 
   /**
@@ -209,6 +269,7 @@ export class ScanCoordinator {
     if (!noble || typeof noble.startScanningAsync !== 'function') {
       throw new Error('noble instance cannot start scanning');
     }
+    this.attachScanStopListener();
     const request = startScanningBounded(noble, [], true, {timeoutMs: this.startTimeoutMs, adoptExisting: true});
     this.scanRequest = request;
     try {
@@ -248,6 +309,8 @@ export class ScanCoordinator {
       if (this.logger && typeof this.logger.warn === 'function') {
         this.logger.warn(`[scan-coordinator] failed to stop scan: ${error?.message || error}`);
       }
+    } finally {
+      if (this.holders.size === 0) this.detachScanStopListener();
     }
     return true;
   }

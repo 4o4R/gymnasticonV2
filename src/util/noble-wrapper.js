@@ -1,9 +1,10 @@
 import {EventEmitter} from 'events';
 import {createRequire} from 'module';
-import {execSync} from 'child_process';
+import {execFileSync} from 'child_process';
 import path from 'path';
 import {loadDependency, toDefaultExport} from './optional-deps.js';
 import {normalizeAdapterId, normalizeAdapterName} from './adapter-id.js';
+import {isHciAdapterName} from './adapter-detect.js';
 import {captureBluetoothInitialization} from './bluetooth-shutdown.js';
 import {patchHciFilterSize, patchCentralAttRequests, patchCentralConnInterval} from './hci-patches.js';
 
@@ -32,19 +33,41 @@ export function disconnectPeripheral(peripheral, timeoutMs = 1000) {
   }
 
   const pending = Boolean(bindings && id && peripheral.state !== 'connected' && bindings._pendingConnectionUuid === id);
-  const operation = new Promise(resolve => {
+  let operation;
+  const releaseCache = () => {
+    // The cache only coordinates in-flight requests. A timeout/failure must
+    // not become a permanent "false" result that disables every later retry.
+    if (connectionCancellations.get(peripheral) === operation) {
+      connectionCancellations.delete(peripheral);
+    }
+  };
+  let finished = false;
+  operation = new Promise(resolve => {
     let settled = false;
     let timer;
     const finish = (released, keepLateListener = false) => {
+      releaseCache();
       if (!keepLateListener) peripheral.removeListener?.('connect', onConnect);
-      if (released) connectionCancellations.delete(peripheral);
       if (settled) return;
       settled = true;
+      finished = true;
       clearTimeout(timer);
       peripheral.removeListener?.('disconnect', onDisconnect);
       resolve(released);
     };
     const onDisconnect = () => finish(true);
+    const releaseLateLink = () => {
+      if (peripheral.state === 'disconnected' || peripheral.state === 'error') return;
+      try {
+        if (typeof peripheral.disconnect === 'function') {
+          peripheral.disconnect();
+        } else if (typeof peripheral.disconnectAsync === 'function') {
+          Promise.resolve(peripheral.disconnectAsync()).catch(() => {});
+        }
+      } catch (_error) {
+        // The late link is already gone or the stack is closing.
+      }
+    };
     const disconnectLink = () => {
       if (peripheral.state === 'disconnected' || peripheral.state === 'error') return finish(true);
       try {
@@ -64,8 +87,15 @@ export function disconnectPeripheral(peripheral, timeoutMs = 1000) {
       // LE Create Connection Cancel races a successful connection. Keep this
       // listener even after the cleanup budget expires to release that late link.
       peripheral.removeListener?.('connect', onConnect);
-      if (error) finish(true);
-      else disconnectLink();
+      if (error) {
+        finish(true);
+      } else if (settled) {
+        // Our request already timed out; release the late link without
+        // disturbing a newer disconnect operation on the same peripheral.
+        releaseLateLink();
+      } else {
+        disconnectLink();
+      }
     };
     timer = setTimeout(() => finish(false, pending), timeoutMs);
     if (pending && typeof bindings._hci?._socket?.write === 'function') {
@@ -81,10 +111,10 @@ export function disconnectPeripheral(peripheral, timeoutMs = 1000) {
       disconnectLink();
     }
   });
-  connectionCancellations.set(peripheral, operation);
-  operation.then(released => {
-    if (released) connectionCancellations.delete(peripheral);
-  });
+  if (!finished) {
+    connectionCancellations.set(peripheral, operation);
+    operation.then(() => releaseCache());
+  }
   return operation;
 }
 
@@ -235,11 +265,12 @@ function resolveAdapterName(noble) {
 }
 
 function isAdapterUp(adapterName) {
-  if (!adapterName) {
-    return false;
+  const normalized = normalizeAdapterName(adapterName);
+  if (!isHciAdapterName(normalized)) {
+    return false; // Never pass an unvalidated adapter name to a system command.
   }
   try {
-    const output = execSync(`hciconfig ${adapterName}`, { stdio: ['ignore', 'pipe', 'ignore'] }).toString();
+    const output = execFileSync('hciconfig', [normalized], { stdio: ['ignore', 'pipe', 'ignore'] }).toString();
     return /UP RUNNING/.test(output);
   } catch (_error) {
     return false;

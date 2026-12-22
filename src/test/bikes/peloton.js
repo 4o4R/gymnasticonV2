@@ -1,13 +1,13 @@
 import {EventEmitter} from 'events';
 
 import test from '../support/tape.js';
-import {decodePeloton, PelotonBikeClient} from '../../bikes/peloton.js';
+import {decodePeloton, PelotonBikeClient, validatePelotonFrame} from '../../bikes/peloton.js';
 
 const CADENCE_FRAME = Buffer.from('f14103323930d0', 'hex');
 const POWER_FRAME = Buffer.from('f14405363333323038', 'hex');
 
 function createSerialHarness({openPending = false} = {}) {
-  const harness = {port: null, parser: null, delimiterOptions: null};
+  const harness = {port: null, ports: [], parser: null, delimiterOptions: null};
 
   class FakePort extends EventEmitter {
     constructor(path, opts) {
@@ -19,6 +19,7 @@ function createSerialHarness({openPending = false} = {}) {
       this.closeCalls = 0;
       this.finishOpen = null;
       harness.port = this;
+      harness.ports.push(this);
     }
     open(callback) {
       if (openPending) {
@@ -76,6 +77,26 @@ test('decodePeloton() parses Peloton stats messages', t => {
   const cadence = decodePeloton(bufRPM, bufRPM[2], false);
   t.equal(power, 233.6, 'power (watts)');
   t.equal(cadence, 92, 'cadence (rpm)');
+});
+
+test('validatePelotonFrame() checks F1 header, length, checksum, terminator, and digits', t => {
+  t.plan(10);
+  t.ok(validatePelotonFrame(CADENCE_FRAME), 'known-good cadence response (F1, 3 digits, checksum D0) is valid');
+  t.ok(validatePelotonFrame(POWER_FRAME), 'known-good power response (F1, 5 digits, checksum 38) is valid');
+  t.ok(validatePelotonFrame(Buffer.from('f14103323930d0f6', 'hex')), 'raw capture with F6 terminator is accepted');
+  const badHeader = Buffer.from(CADENCE_FRAME);
+  badHeader[0] = 0xf5;
+  t.notOk(validatePelotonFrame(badHeader), 'F5 request header is rejected');
+  const badChecksum = Buffer.from(CADENCE_FRAME);
+  badChecksum[badChecksum.length - 1] ^= 0x01;
+  t.notOk(validatePelotonFrame(badChecksum), 'checksum mismatch is rejected');
+  t.notOk(validatePelotonFrame(Buffer.from('f14103323930', 'hex')), 'missing checksum byte is rejected');
+  t.notOk(validatePelotonFrame(Buffer.from('f14106323930d0', 'hex')), 'length byte not matching frame length is rejected');
+  t.notOk(validatePelotonFrame(Buffer.from('f141033a3930', 'hex')), 'non-digit payload is rejected');
+  const badTerminator = Buffer.from('f14103323930d0f7', 'hex');
+  t.notOk(validatePelotonFrame(badTerminator), 'raw frame with wrong terminator is rejected');
+  const extraByte = Buffer.concat([CADENCE_FRAME, Buffer.from([0x00])]);
+  t.notOk(validatePelotonFrame(extraByte), 'trailing garbage is rejected');
 });
 
 test('decodePeloton() returns undefined on truncated frames instead of NaN', t => {
@@ -148,11 +169,78 @@ test('PelotonBikeClient ignores malformed frames without corrupting metrics', as
   t.doesNotThrow(() => harness.parser.emit('data', Buffer.from('f1', 'hex')), 'short frame ignored');
   harness.parser.emit('data', Buffer.from('f141033239', 'hex')); // truncated declared digits
   harness.parser.emit('data', Buffer.from('f141033a3930', 'hex')); // invalid digit
+  const wrongHeader = Buffer.from(CADENCE_FRAME);
+  wrongHeader[0] = 0x00;
+  harness.parser.emit('data', wrongHeader); // valid checksum, wrong F1 header
+  const badChecksum = Buffer.from(CADENCE_FRAME);
+  badChecksum[badChecksum.length - 1] ^= 0xff;
+  harness.parser.emit('data', badChecksum); // valid header/digits, bad checksum
+  const badPowerChecksum = Buffer.from(POWER_FRAME);
+  badPowerChecksum[2] = 0x04; // declared digit count no longer matches frame
+  harness.parser.emit('data', badPowerChecksum);
   t.equal(stats.length, before, 'invalid frames do not emit stats');
   t.equal(client.cadence, 92, 'cadence remains intact');
   t.equal(client.power, 233.6, 'power remains intact');
 
   await client.disconnect();
+  t.end();
+});
+
+test('PelotonBikeClient ignores bad-checksum frames instead of refreshing the metric timeout', async t => {
+  const {harness, createClient} = createSerialHarness();
+  const client = createClient({statsTimeout: 0.04});
+  const stats = [];
+  client.on('stats', value => stats.push(value));
+  await client.connect();
+
+  harness.parser.emit('data', CADENCE_FRAME);
+  const before = stats.length;
+  const badCadence = Buffer.from(CADENCE_FRAME);
+  badCadence[badCadence.length - 1] ^= 0x01;
+  harness.parser.emit('data', badCadence);
+  harness.parser.emit('data', POWER_FRAME);
+  t.equal(stats.length, before + 1, 'only the valid power frame emits stats');
+  t.equal(client.cadence, 92, 'cadence did not accept the corrupt frame');
+  await new Promise(resolve => setTimeout(resolve, 60));
+  t.equal(client.cadence, 0, 'cadence still expires at its own timeout');
+  await client.disconnect();
+  t.end();
+});
+
+test('PelotonBikeClient late cancelled open does not flip a newer connection to disconnected', async t => {
+  const {harness, createClient} = createSerialHarness({openPending: true});
+  const client = createClient();
+
+  const connectingA = client.connect();
+  await Promise.resolve();
+  const portA = harness.ports[0];
+  t.ok(portA, 'first connect created a port');
+  const disconnectingA = client.disconnect();
+  await disconnectingA;
+  t.equal(client.state, 'disconnected', 'cancel before open completes ends disconnected');
+
+  const connectingB = client.connect();
+  await Promise.resolve();
+  const portB = harness.ports[1];
+  t.ok(portB && portB !== portA, 'second connect created a new port');
+  portB.finishOpen();
+  await connectingB;
+  t.equal(client.state, 'connected', 'second connection is established');
+
+  portA.finishOpen();
+  const outcomeA = await connectingA.then(() => null, error => error);
+  t.match(outcomeA?.message, /cancelled/, 'late open rejects the cancelled connect');
+  t.equal(portA.closeCalls, 1, 'late-opened cancelled port is closed');
+  t.equal(portB.isOpen, true, 'newer port stays open');
+  t.equal(client.state, 'connected', 'late cancelled open does not flip the newer connection');
+  t.ok(client.intervalHandles.poll, 'newer polling remains active');
+  t.doesNotThrow(() => {
+    harness.parser.emit('data', CADENCE_FRAME);
+  }, 'newer parser still receives frames');
+  t.equal(client.cadence, 92, 'newer connection still decodes telemetry');
+
+  await client.disconnect();
+  t.equal(client.state, 'disconnected', 'clean teardown works');
   t.end();
 });
 

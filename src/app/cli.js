@@ -28,31 +28,26 @@ import { hideBin } from 'yargs/helpers';  // Removes Node.js binary path from ar
 // Local Application Imports
 // ------------------------
 import fs from 'fs/promises'; // Read config early so adapter env vars match persisted settings.
+import { realpathSync } from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 import { options as cliOptions } from './cli-options.js'; // Command line option definitions
-import { detectAdapters, supportsExtendedScan } from '../util/adapter-detect.js'; // Auto-detect Bluetooth and ANT+ adapters when the user does not specify them
+import { detectAdapters } from '../util/adapter-detect.js'; // Auto-detect Bluetooth and ANT+ adapters when the user does not specify them
 import { initializeBluetooth } from '../util/noble-wrapper.js'; // Bluetooth initialization (runs after we set adapter env vars)
 import { normalizeAdapterId, normalizeAdapterName } from '../util/adapter-id.js'; // Normalize hci0 -> 0 for noble/bleno env vars
 import { isSingleAdapterMultiRoleCapable } from '../util/hardware-info.js'; // Decide when bike adapter can safely advertise too
 import { resolveAntOptions } from './ant-options.js'; // Normalize JSON and legacy/new ANT+ CLI switches in one tested place.
 import { resolveSpeedFallbackOptions } from './speed-options.js'; // Normalize speed estimation overrides without clobbering JSON fallback values.
+import { readConfigFile } from '../config/index.js'; // Shared BOM/trailing-comma tolerant loader + schema validation.
+
+export const DEFAULT_CONFIG_PATH = '/etc/gymnasticon.json';
 
 /**
  * Convert a kebab-case CLI option name into the camelCase property that yargs
  * exposes on the parsed argv object. Example: `heart-rate-enabled` becomes
  * `heartRateEnabled`.
  */
-const toCamelCase = (flagName) => flagName.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
-
-/**
- * Normalize config keys so "bike-adapter" becomes "bikeAdapter", matching yargs.
- */
-const normalizeConfigKeys = (config = {}) => {
-    const normalized = {};
-    for (const [key, value] of Object.entries(config)) {
-        normalized[toCamelCase(key)] = value;
-    }
-    return normalized;
-};
+export const toCamelCase = (flagName) => flagName.replace(/-([a-z])/g, (_match, letter) => letter.toUpperCase());
 
 const normalizeAdapterList = (value) => {
     if (!value) {
@@ -144,19 +139,65 @@ const buildServerAdapters = ({
 
 /**
  * Best-effort config loader used before BLE init so adapter env vars are correct.
+ * Malformed or unreadable files warn and yield an empty config so the service
+ * still starts (systemd would otherwise restart it forever).
  */
-const loadConfigFile = async (configPath) => {
-    try {
-        const raw = await fs.readFile(configPath, 'utf8');
-        return normalizeConfigKeys(JSON.parse(raw));
-    } catch (error) {
-        // Teaching note: missing config is fine; we just fall back to CLI defaults.
-        if (error?.code === 'ENOENT') {
-            return {};
+export async function loadConfigForCli(configPath, {logger = console} = {}) {
+    const result = await readConfigFile(configPath);
+    for (const warning of result.warnings) {
+        if (logger && typeof logger.warn === 'function') {
+            logger.warn(`[gym-config] ${warning}`);
         }
-        throw error;
     }
-};
+    if (result.source === 'file') {
+        return result.config;
+    }
+    return {};
+}
+
+/**
+ * Resolve the effective config path. `--config-path` is the newer explicit
+ * route and wins if both are given; legacy `--config` works when it is the only
+ * explicit path flag. The yargs default for --config-path must not shadow
+ * --config.
+ */
+export function resolveConfigPath({argv = {}, providedOptions = []} = {}) {
+    const provided = providedOptions instanceof Set ? providedOptions : new Set(providedOptions || []);
+    const cliConfigPath = typeof argv.configPath === 'string' && argv.configPath.trim() ? argv.configPath : '';
+    const cliConfig = typeof argv.config === 'string' && argv.config.trim() ? argv.config : '';
+
+    if (provided.has('configPath') && cliConfigPath) {
+        return cliConfigPath;
+    }
+    if (provided.has('config') && cliConfig) {
+        return cliConfig;
+    }
+    if (cliConfig) {
+        return cliConfig;
+    }
+    if (cliConfigPath) {
+        return cliConfigPath;
+    }
+    return DEFAULT_CONFIG_PATH;
+}
+
+/**
+ * Parse a raw argv array with yargs and record which flags were explicitly
+ * typed. Kept separate from main() so the whole config/CLI pipeline is testable
+ * without touching Bluetooth or the process lifecycle.
+ */
+export function parseCliArgs(rawArgs, version) {
+    const providedOptions = collectProvidedOptions(rawArgs, cliOptions);
+    let parser = yargs(rawArgs)
+        .options(cliOptions)
+        .parserConfiguration({ 'camel-case-expansion': true })
+        .help()
+        .alias('h', 'help')
+        .strict();
+    parser = typeof version === 'string' && version ? parser.version(version) : parser.version(false);
+    const argv = parser.parse();
+    return {argv, providedOptions};
+}
 
 /**
  * Scan the raw argv tokens (before yargs parsing) and record which long-form
@@ -164,9 +205,16 @@ const loadConfigFile = async (configPath) => {
  * yargs do not stomp on values loaded from gymnasticon.json. Think of this as
  * a tiny pre-parser that only cares about presence, not the actual values.
  */
-function collectProvidedOptions(rawArgs, optionDefinitions) {
+export function collectProvidedOptions(rawArgs, optionDefinitions = cliOptions) {
     const provided = new Set();
-    const validFlags = new Set(Object.keys(optionDefinitions));
+    const flagAliases = new Map();
+    const knownCamels = new Set();
+    for (const key of Object.keys(optionDefinitions)) {
+        const camel = toCamelCase(key);
+        knownCamels.add(camel);
+        flagAliases.set(key, camel);
+        flagAliases.set(camel, camel);
+    }
 
     for (let i = 0; i < rawArgs.length; i++) {
         const token = rawArgs[i];
@@ -184,12 +232,162 @@ function collectProvidedOptions(rawArgs, optionDefinitions) {
         if (flag.startsWith('no-')) {
             flag = flag.slice(3); // yargs models `--no-foo` as the `foo` option
         }
-        if (validFlags.has(flag)) {
-            provided.add(toCamelCase(flag));
+        if (flagAliases.has(flag)) {
+            provided.add(flagAliases.get(flag));
+            continue;
+        }
+        const camel = toCamelCase(flag);
+        if (knownCamels.has(camel)) {
+            provided.add(camel);
         }
     }
 
     return provided;
+}
+
+const CONFIG_MERGE_EXCLUDED = new Set([
+    'config',
+    'configPath',
+    'antAuto',
+    'antEnabled',
+    'antPlus',
+    'speedFallback',
+    'speedCircumference',
+    'speedGearFactor',
+    'speedMin',
+    'speedMax',
+]);
+
+/**
+ * Build the normalized runtime options from parsed CLI args plus validated
+ * config JSON. Explicit CLI flags win over JSON, JSON wins over yargs defaults.
+ * The providedOptions Set is updated with keys whose effective value became
+ * explicit (for example --ant-plus normalized to antEnabled and --speed-* to
+ * speedFallback), so GymnasticonApp's own config merge keeps the same priority.
+ */
+export function buildRuntimeOptions({
+    argv = {},
+    providedOptions = [],
+    configOverrides = {},
+    discovery = {},
+    multiRoleInfo = {},
+    logger = console,
+} = {}) {
+    const provided = providedOptions instanceof Set ? providedOptions : new Set(providedOptions || []);
+    const config = configOverrides && typeof configOverrides === 'object' ? configOverrides : {};
+    const merged = {...argv};
+
+    for (const [key, value] of Object.entries(config)) {
+        if (key.startsWith('_') || CONFIG_MERGE_EXCLUDED.has(key) || value === undefined) {
+            continue;
+        }
+        if (!provided.has(key)) {
+            merged[key] = value;
+        }
+    }
+
+    const detectedAdapters = Array.isArray(discovery.adapters) ? discovery.adapters : [];
+    if (!merged.bikeAdapter) {
+        merged.bikeAdapter = discovery.bikeAdapter;
+    }
+    if (!merged.serverAdapter) {
+        merged.serverAdapter = discovery.serverAdapter;
+    }
+    if (merged.bikeAdapter) {
+        merged.bikeAdapter = normalizeAdapterName(merged.bikeAdapter) || merged.bikeAdapter;
+    }
+    if (merged.serverAdapter) {
+        merged.serverAdapter = normalizeAdapterName(merged.serverAdapter) || merged.serverAdapter;
+    }
+    if (merged.heartRateAdapter) {
+        merged.heartRateAdapter = normalizeAdapterName(merged.heartRateAdapter) || merged.heartRateAdapter;
+    }
+
+    const explicitServerAdapters = normalizeAdapterList(merged.serverAdapters);
+    const serverAdapterExplicit = provided.has('serverAdapter') || Boolean(config.serverAdapter);
+    const serverAdapters = buildServerAdapters({
+        explicit: explicitServerAdapters,
+        serverAdapter: merged.serverAdapter,
+        bikeAdapter: merged.bikeAdapter,
+        detectedAdapters,
+        bleMultiOutput: merged.bleMultiOutput,
+        allowBikeMirror: Boolean(multiRoleInfo && multiRoleInfo.capable),
+        serverAdapterExplicit,
+    });
+    if (serverAdapters.length) {
+        merged.serverAdapters = serverAdapters;
+        merged.serverAdapter = serverAdapters[0];
+    }
+    merged.serverAdapterExplicit = serverAdapterExplicit;
+
+    const cliAntAuto = provided.has('antAuto') ? argv.antAuto : undefined;
+    let effectiveAntAuto;
+    if (typeof cliAntAuto === 'boolean') {
+        effectiveAntAuto = cliAntAuto;
+    } else if (typeof config.antAuto === 'boolean') {
+        effectiveAntAuto = config.antAuto;
+    } else if (typeof argv.antAuto === 'boolean') {
+        effectiveAntAuto = argv.antAuto;
+    } else {
+        effectiveAntAuto = true;
+    }
+
+    const cliAntEnabled = provided.has('antEnabled') ? argv.antEnabled : undefined;
+    const cliAntPlus = provided.has('antPlus') ? argv.antPlus : undefined;
+    let configAntEnabled;
+    if (typeof config.antEnabled === 'boolean') {
+        configAntEnabled = config.antEnabled;
+    } else if (typeof config.antPlus === 'boolean') {
+        configAntEnabled = config.antPlus;
+    }
+    const antOptions = resolveAntOptions({
+        antEnabled: cliAntEnabled !== undefined ? cliAntEnabled : configAntEnabled,
+        antPlus: cliAntPlus,
+        antAuto: effectiveAntAuto,
+        providedOptions: provided,
+    });
+    merged.antAuto = antOptions.antAuto;
+    merged.antEnabled = antOptions.antEnabled;
+    if (antOptions.antEnabledExplicit) {
+        provided.add('antEnabled');
+    }
+
+    const speedFallbackResolution = resolveSpeedFallbackOptions({
+        providedOptions: provided,
+        values: {
+            speedCircumference: argv.speedCircumference,
+            speedGearFactor: argv.speedGearFactor,
+            speedMin: argv.speedMin,
+            speedMax: argv.speedMax,
+        },
+        configFallback: config.speedFallback,
+        markProvided: (key) => provided.add(key),
+    });
+    if (speedFallbackResolution.explicit) {
+        merged.speedFallback = speedFallbackResolution.speedFallback;
+    } else if (config.speedFallback && typeof config.speedFallback === 'object') {
+        merged.speedFallback = config.speedFallback;
+    } else {
+        delete merged.speedFallback;
+    }
+    delete merged.antPlus;
+    delete merged.speedCircumference;
+    delete merged.speedGearFactor;
+    delete merged.speedMin;
+    delete merged.speedMax;
+
+    const adapterPool = new Set(detectedAdapters);
+    if (merged.bikeAdapter) adapterPool.add(merged.bikeAdapter);
+    if (merged.serverAdapter) adapterPool.add(merged.serverAdapter);
+    if (Array.isArray(merged.serverAdapters)) {
+        merged.serverAdapters.forEach(adapter => adapterPool.add(adapter));
+    }
+    const hasMultiAdapter = Boolean(discovery.multiAdapter) || adapterPool.size >= 2;
+    merged.multiAdapter = hasMultiAdapter;
+    if (!hasMultiAdapter && merged.heartRateEnabled === true && logger && typeof logger.warn === 'function') {
+        logger.warn('[gym-cli] Heart-rate bridge forced on with a single adapter; expect BLE contention.');
+    }
+    return merged;
 }
 
 /**
@@ -202,13 +400,23 @@ function collectProvidedOptions(rawArgs, optionDefinitions) {
  * @param {Object} rest - All other arguments that will be passed to the app
  * @returns {Object} Clean options object for the application
  */
-const buildAppOptions = (args) => {
+export function buildAppOptions(args) {
     const options = {...args};
     delete options._;
     delete options.$0;
     delete options.config;
+    delete options.speedCircumference;
+    delete options.speedGearFactor;
+    delete options.speedMin;
+    delete options.speedMax;
+    delete options.antPlus;
+    for (const key of Object.keys(options)) {
+        if (key.includes('-')) {
+            delete options[key]; // yargs camel-case-expansion emits both spellings; App takes camelCase only.
+        }
+    }
     return options;
-};
+}
 
 /**
  * Main Application Entry Point
@@ -221,153 +429,50 @@ const buildAppOptions = (args) => {
  * 4. Application startup
  * 5. Graceful shutdown
  */
-const main = async () => {
+const isMainModule = () => {
+    if (!process.argv[1]) {
+        return false;
+    }
+    try {
+        const invoked = realpathSync(process.argv[1]);
+        const own = realpathSync(fileURLToPath(import.meta.url));
+        return process.platform === 'win32' ? invoked.toLowerCase() === own.toLowerCase() : invoked === own;
+    } catch (_error) {
+        const invoked = path.resolve(process.argv[1]);
+        const own = path.resolve(fileURLToPath(import.meta.url));
+        return process.platform === 'win32' ? invoked.toLowerCase() === own.toLowerCase() : invoked === own;
+    }
+};
+
+export const main = async () => {
     console.log('[gym-cli] Gymnasticon CLI starting...');
     const rawArgs = hideBin(process.argv); // Capture the raw argv first so we can see what the user actually typed.
-    const providedOptions = collectProvidedOptions(rawArgs, cliOptions); // Record the explicit flags for later precedence decisions.
     const packageVersion = JSON.parse(await fs.readFile(new URL('../../package.json', import.meta.url), 'utf8')).version;
+    const {argv, providedOptions} = parseCliArgs(rawArgs, packageVersion);
 
-    // Parse command line arguments using yargs
-    // hideBin removes the first two arguments (node executable and script path)
-    const argv = yargs(rawArgs)
-        .version(packageVersion)
-        // Add all our custom command line options
-        .options(cliOptions)
-        // Allow --my-option to be passed as --myOption
-        .parserConfiguration({ 'camel-case-expansion': true })
-        // Add --help option
-        .help()
-        // Add -h as alias for --help
-        .alias('h', 'help')
-        // Fail on unknown arguments
-        .strict()
-        // Parse the arguments
-        .parse();
-
-    const configPath = argv.configPath || argv.config || '/etc/gymnasticon.json'; // Support both legacy --config and explicit --config-path.
+    const configPath = resolveConfigPath({argv, providedOptions});
     console.log('[gym-cli] Using config path:', configPath);
-    const configOverrides = await loadConfigFile(configPath); // Teaching note: read config now so BLE env vars match the file.
-
-    // Teaching note: only apply config defaults when the user did NOT explicitly pass the flag.
-    if (!providedOptions.has('bikeAdapter') && configOverrides.bikeAdapter) {
-        argv.bikeAdapter = configOverrides.bikeAdapter;
-    }
-    if (!providedOptions.has('serverAdapter') && configOverrides.serverAdapter) {
-        argv.serverAdapter = configOverrides.serverAdapter;
-    }
-    if (!providedOptions.has('serverAdapters') && configOverrides.serverAdapters) {
-        argv.serverAdapters = configOverrides.serverAdapters;
-    }
-    if (!providedOptions.has('heartRateAdapter') && configOverrides.heartRateAdapter) {
-        argv.heartRateAdapter = configOverrides.heartRateAdapter;
-    }
-    if (!providedOptions.has('heartRateEnabled') && configOverrides.heartRateEnabled !== undefined) {
-        argv.heartRateEnabled = configOverrides.heartRateEnabled;
-    }
-    if (!providedOptions.has('bleMultiOutput') && configOverrides.bleMultiOutput !== undefined) {
-        argv.bleMultiOutput = configOverrides.bleMultiOutput;
-    }
-    if (!providedOptions.has('sensorConnectTimeout') && configOverrides.sensorConnectTimeout !== undefined) {
-        argv.sensorConnectTimeout = configOverrides.sensorConnectTimeout;
-    }
-    if (!providedOptions.has('antEnabled') && configOverrides.antEnabled !== undefined) {
-        argv.antEnabled = configOverrides.antEnabled;
-    }
-    const serverAdapterExplicit = providedOptions.has('serverAdapter') || Boolean(configOverrides.serverAdapter);
+    const configOverrides = await loadConfigForCli(configPath); // Read config early so BLE env vars match the validated file.
 
     const discovery = detectAdapters(); // Gather available adapters and ANT+ presence for sensible defaults.
-    if (!argv.bikeAdapter) { // If the user did not specify a bike adapter, fall back to the detected value.
-        argv.bikeAdapter = discovery.bikeAdapter;
-    }
-    if (!argv.serverAdapter) { // Likewise for the BLE advertising adapter.
-        argv.serverAdapter = discovery.serverAdapter;
-    }
-    if (argv.bikeAdapter) {
-        argv.bikeAdapter = normalizeAdapterName(argv.bikeAdapter) || argv.bikeAdapter;
-    }
-    if (argv.serverAdapter) {
-        argv.serverAdapter = normalizeAdapterName(argv.serverAdapter) || argv.serverAdapter;
-    }
-    if (argv.heartRateAdapter) {
-        argv.heartRateAdapter = normalizeAdapterName(argv.heartRateAdapter) || argv.heartRateAdapter;
-    }
     const multiRoleInfo = isSingleAdapterMultiRoleCapable();
-    const explicitServerAdapters = normalizeAdapterList(argv.serverAdapters);
-    const serverAdapters = buildServerAdapters({
-        explicit: explicitServerAdapters,
-        serverAdapter: argv.serverAdapter,
-        bikeAdapter: argv.bikeAdapter,
-        detectedAdapters: discovery.adapters || [],
-        bleMultiOutput: argv.bleMultiOutput,
-        allowBikeMirror: multiRoleInfo.capable,
-        serverAdapterExplicit,
-    });
-    if (serverAdapters.length) {
-        argv.serverAdapters = serverAdapters;
-        argv.serverAdapter = serverAdapters[0];
-    }
-    argv.serverAdapterExplicit = serverAdapterExplicit;
-
-    const antOptions = resolveAntOptions({
-        antEnabled: argv.antEnabled,
-        antPlus: argv.antPlus,
-        antAuto: argv.antAuto,
+    const runtimeOptions = buildRuntimeOptions({
+        argv,
         providedOptions,
+        configOverrides,
+        discovery,
+        multiRoleInfo,
     });
-    argv.antAuto = antOptions.antAuto;
-    argv.antEnabled = antOptions.antEnabled;
-    if (antOptions.antEnabledExplicit) {
-        // GymnasticonApp merges JSON later; mark the normalized key explicit so
-        // a legacy --ant-plus flag still overrides antEnabled from that file.
-        providedOptions.add('antEnabled');
-    }
-
-    const speedFallbackResolution = resolveSpeedFallbackOptions({
-        providedOptions,
-        values: {
-            speedCircumference: argv.speedCircumference,
-            speedGearFactor: argv.speedGearFactor,
-            speedMin: argv.speedMin,
-            speedMax: argv.speedMax,
-        },
-        configFallback: configOverrides.speedFallback,
-        markProvided: (key) => providedOptions.add(key),
-    });
-    if (speedFallbackResolution.explicit) {
-        argv.speedFallback = speedFallbackResolution.speedFallback;
-    } else {
-        delete argv.speedFallback; // Let gymnasticon.json speedFallback (or App defaults) win.
-    }
-    delete argv.antPlus; // Drop the legacy alias so the App receives only the consolidated antEnabled switch.
-    delete argv.speedCircumference; // Remove raw CLI fields now that they have been normalized.
-    delete argv.speedGearFactor;
-    delete argv.speedMin;
-    delete argv.speedMax;
-
-    const adapterPool = new Set(discovery.adapters ?? []); // All HCIs we detected via sysfs.
-    if (argv.bikeAdapter) adapterPool.add(argv.bikeAdapter); // Include overrides supplied by config/CLI to keep the count honest.
-    if (argv.serverAdapter) adapterPool.add(argv.serverAdapter);
-    if (Array.isArray(argv.serverAdapters)) {
-        argv.serverAdapters.forEach(adapter => adapterPool.add(adapter));
-    }
-    const hasMultiAdapter = discovery.multiAdapter || adapterPool.size >= 2; // Treat either detected dual-HCI or explicit dual overrides as “multi”.
-    argv.multiAdapter = hasMultiAdapter; // Pass through to the App so runtime decisions stay consistent with the CLI.
-    // Leave heartRateEnabled undefined in auto mode: the App keeps heart-rate
-    // output available (console broadcast / ANT+ stick) and only auto-enables
-    // external BLE heart-rate scanning when two adapters are available.
-    if (!hasMultiAdapter && argv.heartRateEnabled === true) {
-        console.warn('[gym-cli] Heart-rate bridge forced on with a single adapter; expect BLE contention.');
-    }
 
     // Configure Bluetooth Adapters and Settings
     // ----------------------------------------
     // If a specific Bluetooth adapter is specified for the bike connection
-    if (argv.bikeAdapter) {
+    if (runtimeOptions.bikeAdapter) {
         // Teaching note: noble expects a numeric HCI index (0, 1, ...), so we
         // normalize "hci0" style names before exporting the environment var.
-        const nobleAdapterId = normalizeAdapterId(argv.bikeAdapter);
+        const nobleAdapterId = normalizeAdapterId(runtimeOptions.bikeAdapter);
         if (nobleAdapterId === undefined) {
-            console.warn('[gym-cli] Unable to normalize bike adapter ID:', argv.bikeAdapter);
+            console.warn('[gym-cli] Unable to normalize bike adapter ID:', runtimeOptions.bikeAdapter);
         } else {
             // Set the Noble (BLE client) adapter ID
             // Noble is used to connect to the exercise bike
@@ -377,12 +482,12 @@ const main = async () => {
     }
 
     // If a specific Bluetooth adapter is specified for the server (connects to apps)
-    if (argv.serverAdapter) {
+    if (runtimeOptions.serverAdapter) {
         // Teaching note: bleno also expects a numeric HCI index in the env var,
         // so normalize "hci1" -> "1" to avoid "unknown" adapter state.
-        const blenoAdapterId = normalizeAdapterId(argv.serverAdapter);
+        const blenoAdapterId = normalizeAdapterId(runtimeOptions.serverAdapter);
         if (blenoAdapterId === undefined) {
-            console.warn('[gym-cli] Unable to normalize server adapter ID:', argv.serverAdapter);
+            console.warn('[gym-cli] Unable to normalize server adapter ID:', runtimeOptions.serverAdapter);
         } else {
             // Set the Bleno (BLE peripheral) adapter ID
             // Bleno is used to advertise to and connect with fitness apps
@@ -399,12 +504,12 @@ const main = async () => {
     // Teaching note: multi-role is only needed when one adapter handles both
     // scanning (bike) and advertising (server). With two adapters, leaving it
     // off avoids unnecessary HCI quirks on older stacks.
-    const serverAdapterList = Array.isArray(argv.serverAdapters)
-        ? argv.serverAdapters
-        : [argv.serverAdapter].filter(Boolean);
+    const serverAdapterList = Array.isArray(runtimeOptions.serverAdapters)
+        ? runtimeOptions.serverAdapters
+        : [runtimeOptions.serverAdapter].filter(Boolean);
     const usesSingleAdapter = Boolean(
-        argv.bikeAdapter &&
-        serverAdapterList.includes(argv.bikeAdapter)
+        runtimeOptions.bikeAdapter &&
+        serverAdapterList.includes(runtimeOptions.bikeAdapter)
     );
     if (usesSingleAdapter) {
         process.env.NOBLE_MULTI_ROLE = '1';
@@ -412,24 +517,10 @@ const main = async () => {
         delete process.env.NOBLE_MULTI_ROLE;
     }
 
-    // Teaching note: extended scanning requires Bluetooth 5.0+ controllers.
-    // On 4.1/4.2 radios (common on Pi Zero 2 W), forcing it can suppress
-    // discover events entirely, so we disable it when unsupported.
-    const extendedScan = supportsExtendedScan(argv.bikeAdapter);
-    if (extendedScan.supported) {
-        process.env.NOBLE_EXTENDED_SCAN = '1';
-    } else {
-        delete process.env.NOBLE_EXTENDED_SCAN;
-    }
-    if (argv.bikeAdapter) {
-        const versionLabel = extendedScan.version ? ` (HCI ${extendedScan.version})` : '';
-        console.log(`[gym-cli] extended scan ${extendedScan.supported ? 'enabled' : 'disabled'} for ${argv.bikeAdapter}${versionLabel}`);
-    }
-
     // Initialize Bluetooth Stack
     // -------------------------
     // This sets up the BLE (Bluetooth Low Energy) subsystem
-    const { noble } = await initializeBluetooth(argv.bikeAdapter);
+    const { noble } = await initializeBluetooth(runtimeOptions.bikeAdapter);
     console.log('[gym-cli] Bluetooth initialized; noble state:', noble?.state);
 
     // Delay importing the heavy Gymnasticon runtime until after the environment
@@ -437,19 +528,19 @@ const main = async () => {
     const { GymnasticonApp } = await import('./gymnasticon-app.js');
 
     let heartRateNoble;
-    if (argv.heartRateAdapter && argv.heartRateAdapter !== argv.bikeAdapter) {
+    if (runtimeOptions.heartRateAdapter && runtimeOptions.heartRateAdapter !== runtimeOptions.bikeAdapter) {
         try {
-            const hrBluetooth = await initializeBluetooth(argv.heartRateAdapter, {forceNewInstance: true});
+            const hrBluetooth = await initializeBluetooth(runtimeOptions.heartRateAdapter, {forceNewInstance: true});
             heartRateNoble = hrBluetooth.noble;
         } catch (err) {
-            console.warn('[Gymnasticon] Unable to initialize heart-rate adapter', argv.heartRateAdapter, err);
+            console.warn('[Gymnasticon] Unable to initialize heart-rate adapter', runtimeOptions.heartRateAdapter, err);
         }
     }
 
     // Create and Start Application
     // ---------------------------
     const appOptions = {
-        ...buildAppOptions(argv),
+        ...buildAppOptions(runtimeOptions),
         noble,
         heartRateNoble,
         configPath,
@@ -483,7 +574,9 @@ const main = async () => {
 // Run the Application
 // -----------------
 // Call our main function and handle any unhandled errors
-main().catch((err) => {
-    console.error(err);
-    process.exitCode = 1;
-});
+if (isMainModule()) {
+    main().catch((err) => {
+        console.error(err);
+        process.exitCode = 1;
+    });
+}

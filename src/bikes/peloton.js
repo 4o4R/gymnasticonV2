@@ -16,6 +16,11 @@ const MEASUREMENTS_HEX_ENUM = {
   RESISTANCE: Buffer.from("f6f54a3f", 'hex')
 }
 const PACKET_DELIMITER = Buffer.from('f6', 'hex');
+const PELOTON_RESPONSE_HEADER = 0xf1;
+const PELOTON_TERMINATOR = 0xf6;
+const PELOTON_ASCII_ZERO = 0x30;
+const PELOTON_ASCII_NINE = 0x39;
+const PELOTON_MAX_DIGITS = 10;
 const POLL_RATE = 100;
 const STATS_TIMEOUT = 1.0;
 const CSC_FLAG_CRANK_PRESENT = 1 << 1; // Cycling Speed & Cadence bitfield for “crank data included”.
@@ -87,11 +92,11 @@ export class PelotonBikeClient extends EventEmitter {
   }
 
   async connect() {
-    if (this.state === 'connected' || this.state === 'connecting') {
+    if (this.state === 'connected' || this.state === 'connecting' || this.state === 'disconnecting') {
       throw new Error('Already connected');
     }
 
-    const attempt = {cancelled: false};
+    const attempt = {cancelled: false, generation: (this.connectionGeneration = (this.connectionGeneration || 0) + 1)};
     this.connectionAttempt = attempt;
     this.state = 'connecting';
     const port = new this.SerialPort(this.path, {baudRate: 19200, autoOpen: false});
@@ -101,7 +106,7 @@ export class PelotonBikeClient extends EventEmitter {
     try {
       await open();
     } catch (error) {
-      if (this._port === port) {
+      if (this._port === port && this.connectionAttempt === attempt) {
         this._port = null;
         this.state = 'disconnected';
         this.connectionAttempt = null;
@@ -110,9 +115,13 @@ export class PelotonBikeClient extends EventEmitter {
       throw error;
     }
     if (attempt.cancelled || this.connectionAttempt !== attempt) {
+      // A newer connection may already be running; only clean up this late port.
       await this.closePort(port);
       if (this._port === port) this._port = null;
-      this.state = 'disconnected';
+      if (this.connectionAttempt === attempt) {
+        this.connectionAttempt = null;
+        this.state = 'disconnected';
+      }
       throw new Error('Peloton connection cancelled');
     }
     tracelog("Serial Opened");
@@ -181,6 +190,10 @@ export class PelotonBikeClient extends EventEmitter {
         port.removeListener('error', this.onSerialError);
       }
     }
+    if (this.state !== 'disconnecting') {
+      // A newer connection took over while this close was pending.
+      return;
+    }
     this.state = 'disconnected';
     if (wasConnected) {
       this.emit('disconnect', {address});
@@ -245,16 +258,12 @@ export class PelotonBikeClient extends EventEmitter {
   }
   onSerialMessage(data) {
     tracelog("RECV: ", data);
-    if (!Buffer.isBuffer(data) || data.length < 3) {
-      debuglog('Ignoring short Peloton frame', data?.length ?? 0);
+    if (!validatePelotonFrame(data)) {
+      debuglog('Ignoring malformed Peloton frame', data?.length ?? 0);
       return;
     }
     const type = data[1];
     const byteCount = data[2];
-    if (!Number.isInteger(byteCount) || byteCount <= 0 || data.length < 3 + byteCount) {
-      debuglog('Ignoring truncated Peloton frame', type, byteCount, data.length);
-      return;
-    }
     switch(type) {
       case 65: { // Cadence
         const cadence = decodePeloton(data, byteCount, false);
@@ -369,7 +378,64 @@ export class PelotonBikeClient extends EventEmitter {
 
 }
 
+function inspectPelotonFrame(data) {
+  if (!data || typeof data.length !== 'number' || data.length < 5) {
+    return null;
+  }
+  if (data[0] !== PELOTON_RESPONSE_HEADER) {
+    return null;
+  }
+  const byteCount = data[2];
+  if (!Number.isInteger(byteCount) || byteCount < 1 || byteCount > PELOTON_MAX_DIGITS) {
+    return null;
+  }
+  // The serial Delimiter parser strips the trailing 0xF6, but accept a raw
+  // captured frame that still carries it so callers can validate both forms.
+  let frameLength;
+  if (data.length === byteCount + 4) {
+    frameLength = data.length;
+  } else if (data.length === byteCount + 5 && data[data.length - 1] === PELOTON_TERMINATOR) {
+    frameLength = data.length - 1;
+  } else {
+    return null;
+  }
+  let checksum = 0;
+  for (let i = 0; i < frameLength - 1; i++) {
+    const byte = data[i];
+    if (!Number.isInteger(byte) || byte < 0 || byte > 0xff) {
+      return null;
+    }
+    checksum = (checksum + byte) & 0xff;
+  }
+  if (checksum !== data[frameLength - 1]) {
+    return null;
+  }
+  for (let i = 3; i < 3 + byteCount; i++) {
+    const digit = data[i];
+    if (!Number.isInteger(digit) || digit < PELOTON_ASCII_ZERO || digit > PELOTON_ASCII_NINE) {
+      return null;
+    }
+  }
+  return {byteCount, frameLength};
+}
+
+/**
+ * Validate Peloton response framing: F1 header, declared length, checksum
+ * (low byte of the sum of all preceding bytes), and ASCII digits.
+ * @param {Buffer} data - frame from the delimiter parser (without trailing F6)
+ *   or a raw frame including the F6 terminator.
+ * @returns {boolean} true when the frame is well formed.
+ */
+export function validatePelotonFrame(data) {
+  return inspectPelotonFrame(data) !== null;
+}
+
 export function decodePeloton(bufferArray, byteLength, isPower) {
+  const frame = inspectPelotonFrame(bufferArray);
+  if (!frame || frame.byteCount !== byteLength) {
+    debuglog("invalid frame while decoding");
+    return;
+  }
   let decimalPlace = 1;
   let precision = 0.0;
   let accumulator = 0;
@@ -381,7 +447,7 @@ export function decodePeloton(bufferArray, byteLength, isPower) {
       debuglog("invalid value detected (truncated frame): ", rawByte);
       return;
     }
-    const offsetVal = rawByte - 48;
+    const offsetVal = rawByte - PELOTON_ASCII_ZERO;
     if (offsetVal < 0 || offsetVal > 9) {
       debuglog("invalid value detected: ", offsetVal);
       return;

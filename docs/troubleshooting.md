@@ -38,7 +38,7 @@ curl -sSL https://raw.githubusercontent.com/4o4R/gymnasticonV2/main/deploy/insta
 For manual Linux installs, set the build environment before running `npm install`:
 
 ```bash
-sudo apt-get install -y bluetooth bluez libbluetooth-dev libudev-dev libusb-1.0-0-dev build-essential python3 pkg-config git curl ca-certificates
+sudo apt-get install -y bluetooth bluez libbluetooth-dev libudev-dev libusb-1.0-0-dev build-essential python3 pkg-config git curl ca-certificates usbutils
 
 NODE_GYP_BIN="$(npm root -g)/node-gyp/bin/node-gyp.js"
 export npm_config_node_gyp="$NODE_GYP_BIN"
@@ -109,15 +109,15 @@ Gymnasticon includes `deploy/firmware/brcm/BCM20702A1-0a5c-21e8.hcd`. The Raspbe
 
 After pairing succeeds, keep in mind:
 
-- A short pause is normal: Gymnasticon reports zero while telemetry is stale and keeps the app or watch connected for `serverReconnectGrace` seconds (60 by default) while it rediscovers the bike. Pedal again to resume real values. If the console sleeps longer than `bikeDisconnectTimeout` (60 seconds by default), the output stops and returns once the bike is rediscovered.
+- A short pause is normal: Gymnasticon reports zero after `bikeReceiveTimeout` (10 seconds by default) and waits `bikeDisconnectTimeout` (60 seconds by default) before treating the bike as lost. Once lost, the app or watch stays connected for `serverReconnectGrace` seconds (60 by default) while the bike is rediscovered, so a pause can keep the receiver connected for up to 120 seconds with defaults. Pedal again to resume real values; if the console stays asleep past the grace period, the output stops and returns once the bike is rediscovered.
 - Only one device can connect per advertising adapter; see the Bluetooth and ANT+ Behavior section in the README.
-- A USB Bluetooth adapter plugged in after boot is picked up automatically within about 15 seconds and becomes the advertising radio; no reboot is needed. Watch the log for `Bluetooth adapters changed`.
+- A USB Bluetooth adapter plugged in after boot is picked up automatically within about 15 seconds while idle (or up to 60 seconds while a ride is active) and becomes the advertising radio; no reboot is needed. Watch the log for `Bluetooth adapters changed`.
 
 ## Heart Rate Is Not Rebroadcast
 
-Gymnasticon listens for standard BLE Heart Rate Service peripherals. Apple Watch supports that service, but it typically only broadcasts while a workout is running and Apple aims it at GymKit-compatible equipment, so Gymnasticon may not find it. The reliable option is an iPhone bridge app that re-advertises watch heart rate over BLE.
+Gymnasticon listens for standard BLE Heart Rate Service peripherals (`0x180D`), excluding its own `serverName` advertisement so it cannot connect to itself. Apple Watch supports that service, but it typically only broadcasts while a workout is running and Apple aims it at GymKit-compatible equipment, so Gymnasticon may not find it. The reliable option is an iPhone bridge app that re-advertises watch heart rate over BLE.
 
-Heart-rate output (BLE Heart Rate Service and ANT+ HRM) is enabled by default. The source can be the bike console (for example a Keiser broadcast), a BLE heart-rate strap/watch, or both; `heartRateSource` selects `auto` (fresh BLE strap/watch reading first, then console), `bike`, or `sensor`. External BLE heart-rate scanning is enabled automatically when Gymnasticon has a suitable second adapter; on single-adapter Pi Zero systems it is disabled by default for stability, while console heart-rate output still works. Setting `heartRateSource: "sensor"` explicitly opts into BLE scanning even on a single adapter.
+Heart-rate output (BLE Heart Rate Service and ANT+ HRM) is enabled by default. The source can be the bike console (for example a Keiser broadcast), a BLE heart-rate strap/watch, or both; `heartRateSource` selects `auto` (fresh BLE strap/watch reading first, then console), `bike`, or `sensor`. External BLE heart-rate scanning is enabled automatically when Gymnasticon has a suitable second adapter; on single-adapter Pi Zero systems it is disabled by default for stability, while console heart-rate output still works. Setting `heartRateSource: "sensor"`, `heartRateEnabled: true`, or `heartRateDevice` explicitly opts into BLE scanning even on a single adapter. The USB ANT+ stick only broadcasts; Gymnasticon has no ANT+ heart-rate receive path.
 
 Configuration options:
 

@@ -42,7 +42,12 @@ function sensorPeripheral(client) {
   peripheral.advertisement = {serviceUuids: [client.serviceUuid]};
   peripheral.connectAsync = async () => { peripheral.state = 'connected'; };
   peripheral.disconnectAsync = async () => { peripheral.state = 'disconnected'; };
-  peripheral.discoverServicesAndCharacteristicsAsync = async () => ({characteristics: [characteristic]});
+  // noble 1.9.2 exposes discoverSomeServicesAndCharacteristicsAsync, not a
+  // discoverServicesAndCharacteristicsAsync method.
+  peripheral.discoverSomeServicesAndCharacteristicsAsync = async () => ({
+    services: [{uuid: client.serviceUuid}],
+    characteristics: [characteristic],
+  });
   return peripheral;
 }
 
@@ -300,6 +305,48 @@ test('waitForPeripheral() resolves with the first matching peripheral', async (t
   const timedOut = await waitForPeripheral(noble, () => false, {timeoutMs: 5});
   t.equal(timedOut, null, 'an unmatched wait resolves null on timeout');
   t.equal(noble.listenerCount('discover'), 0, 'the listener is detached on timeout');
+  t.end();
+});
+
+test('ScanCoordinator repairs an unexpected scanStop while holders remain', async (t) => {
+  const noble = new FakeNoble();
+  const coordinator = new ScanCoordinator(noble, {logger: {warn() {}}});
+  await coordinator.acquire('keiser');
+
+  t.equal(noble.scanStarts, 1, 'one native scan started');
+  // Simulate a client/bleno stopping noble's scan behind our back.
+  noble.scanning = false;
+  noble.emit('scanStop');
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  t.equal(noble.scanStarts, 2, 'the coordinator restarted the native scan');
+  t.equal(coordinator.isScanning, true, 'the coordinator reports the repaired scan as active');
+  t.equal(coordinator.holderCount, 1, 'the holder remains registered');
+
+  t.equal(await coordinator.release('keiser'), true, 'the last release intentionally stops the scan');
+  await new Promise(resolve => setImmediate(resolve));
+  t.equal(noble.scanStarts, 2, 'the intentional stop is not mistaken for a failure');
+  t.equal(coordinator.isScanning, false, 'the coordinator reports the stopped scan');
+  t.equal(noble.listenerCount('scanStop'), 0, 'the scanStop listener is detached when idle');
+  t.end();
+});
+
+test('ScanCoordinator does not restart a scan it stopped on purpose when noble emits scanStop', async (t) => {
+  const noble = new FakeNoble();
+  noble.stopScanning = function stopScanningEmittingScanStop() {
+    this.scanning = false;
+    this.scanStops += 1;
+    this.emit('scanStop');
+  };
+  const coordinator = new ScanCoordinator(noble, {logger: {warn() {}}});
+  await coordinator.acquire('keiser');
+  t.equal(await coordinator.release('keiser'), true, 'release stops the scan');
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  t.equal(noble.scanStarts, 1, 'no repair scan was started after an intentional stop');
+  t.equal(coordinator.isScanning, false, 'the coordinator stays stopped');
+  t.equal(coordinator.holderCount, 0, 'no holder remains');
   t.end();
 });
 

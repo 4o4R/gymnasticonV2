@@ -105,12 +105,19 @@ class ServiceCapabilities(unittest.TestCase):
         return {"PATH": str(directory)}
 
     def run_flow(self):
-        result = subprocess.run([
+        settings = dict(line.split("=", 1) for line in
+                        (REPO / "deploy/gymnasticon.service").read_text().splitlines()
+                        if "=" in line and not line.startswith("#"))
+        caps = [cap.lower().removeprefix("cap_") for cap in settings["AmbientCapabilities"].split()]
+        cap_spec = ",".join("+" + cap for cap in caps)
+        command = [
             "setpriv", "--reuid=1000", "--regid=1000", "--clear-groups",
-            "--inh-caps=+net_admin,+net_raw", "--ambient-caps=+net_admin,+net_raw",
-            "--no-new-privs", str(self.runtime), "-I", "-c", PROBE,
-            str(self.child), PROBE,
-        ], text=True, capture_output=True, timeout=10)
+            "--inh-caps=" + cap_spec, "--ambient-caps=" + cap_spec,
+        ]
+        if settings.get("NoNewPrivileges") == "true":
+            command.append("--no-new-privs")
+        command += [str(self.runtime), "-I", "-c", PROBE, str(self.child), PROBE]
+        result = subprocess.run(command, text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         records = [json.loads(line) for line in result.stdout.splitlines()]
         self.assertEqual(len(records), 2, "both the runtime and its child must execute")

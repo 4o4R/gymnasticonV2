@@ -1,15 +1,15 @@
 // Detect available Bluetooth adapters and ANT+ sticks so the CLI can auto-configure itself on Pi hardware.
 
-import {execSync} from 'child_process';
+import {execFileSync} from 'child_process';
 import fs from 'fs';
 import path from 'path';
 
 const BLUETOOTH_SYSFS = '/sys/class/bluetooth';
-const HCI_VERSION_REGEX = /HCI Version:\s*(?:0x([0-9a-f]+)|(\d+))/i;
 
 // /sys/class/bluetooth also lists each open link as hciN:handle; those are not adapters.
+// Only hciN names are ever accepted by helpers that hand the name to system tools.
 export function isHciAdapterName(name) {
-  return /^hci\d+$/.test(name);
+  return /^hci\d+$/.test(String(name ?? ''));
 }
 
 function discoverAdapters() {
@@ -54,8 +54,11 @@ function discoverAdapters() {
 
 function bringUpAdapters(adapters) {
   adapters.forEach(({ name }) => {
+    if (!isHciAdapterName(name)) {
+      return;
+    }
     try {
-      execSync(`hciconfig ${name} up`, { stdio: 'ignore' });
+      execFileSync('hciconfig', [name, 'up'], { stdio: 'ignore' });
     } catch (_) {
       // ignore failures so detection keeps running
     }
@@ -76,7 +79,7 @@ export function detectAdapters() {
   Object.assign(summary, chooseAdapterRoles(adapters));
 
   try {
-    const usbList = execSync('lsusb', { stdio: ['ignore', 'pipe', 'ignore'] })
+    const usbList = execFileSync('lsusb', [], { stdio: ['ignore', 'pipe', 'ignore'] })
       .toString()
       .toLowerCase();
     summary.antPresent = /\b0fcf:10(06|08|09)\b/.test(usbList);
@@ -117,39 +120,3 @@ export function chooseAdapterRoles(adapters = []) {
   return summary;
 }
 
-export function getHciVersion(adapterName) {
-  // Teaching note: `hciconfig -a` prints the controller's HCI version, which
-  // is a quick proxy for BLE feature support (extended scan needs 5.0+).
-  if (!adapterName) {
-    return null;
-  }
-  try {
-    const output = execSync(`hciconfig -a ${adapterName}`, { stdio: ['ignore', 'pipe', 'ignore'] })
-      .toString();
-    const match = output.match(HCI_VERSION_REGEX);
-    if (!match) {
-      return null;
-    }
-    // hciconfig prints the HCI version code in either hex ("0x0b (11)") or
-    // decimal ("9 (0x09)") form depending on the BlueZ build; parse both.
-    const version = match[1] !== undefined ? parseInt(match[1], 16) : Number(match[2]);
-    return Number.isFinite(version) ? version : null;
-  } catch (_error) {
-    return null; // If hciconfig is missing or fails, treat version as unknown.
-  }
-}
-
-export function supportsExtendedScan(adapterName) {
-  // Teaching note: Extended scanning is a Bluetooth 5.0+ feature, so only
-  // enable it when the controller advertises HCI version >= 9 (BLE 5.0).
-  const version = getHciVersion(adapterName);
-  if (version === null) {
-    return { supported: false, version: null, reason: 'unknown-version' };
-  }
-  const supported = version >= 9;
-  return {
-    supported,
-    version,
-    reason: supported ? 'hci-5-plus' : 'hci-legacy'
-  };
-}

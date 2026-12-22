@@ -59,17 +59,55 @@ APTCONF
     echo "Legacy mirror patch complete. Continuing with package installs..." # keep the user informed so they know the script is still running
 }
 
-# Ensure we are not executing from inside /opt/gymnasticon before deleting it (prevents ENOENT from getcwd)
+# Clone a fresh checkout or update an existing one in place. Never delete an
+# existing checkout before the replacement installs successfully.
+synchronize_app_checkout() {
+    local app_dir="$1"
+    if [ -d "$app_dir/.git" ]; then
+        echo "Updating the existing checkout in $app_dir..."
+        sudo git -C "$app_dir" pull --ff-only || echo "Could not update the existing checkout; continuing with the installed revision."
+    elif [ -n "$(sudo ls -A "$app_dir" 2>/dev/null)" ]; then
+        echo "$app_dir exists but is not a git checkout; move it aside before re-running this installer." >&2
+        return 1
+    else
+        sudo mkdir -p "$app_dir"
+        sudo git clone https://github.com/4o4R/gymnasticonV2.git "$app_dir"
+    fi
+}
+
+# Ensure we are not executing from inside /opt/gymnasticon while updating it.
 cd / || exit 1
 
-# Cleanup previous installation
-if systemctl list-unit-files | grep -q '^gymnasticon.service'; then
-    sudo systemctl stop gymnasticon || true
-    sudo systemctl disable gymnasticon || true
-    sudo rm -f /etc/systemd/system/gymnasticon.service
+APP_DIR="/opt/gymnasticon"
+INSTALL_COMPLETE=0
+EXISTING_SERVICE_ACTIVE=0
+
+# Validate the existing app directory before touching the service. A re-run
+# must reuse a git checkout and must never delete the only working copy before
+# the replacement has installed successfully.
+if [ -e "$APP_DIR" ] && [ ! -d "$APP_DIR/.git" ] && [ -n "$(sudo ls -A "$APP_DIR" 2>/dev/null)" ]; then
+    echo "$APP_DIR exists but is not a git checkout; move it aside before re-running this installer." >&2
+    exit 1
 fi
+
+if systemctl list-unit-files 2>/dev/null | grep -q '^gymnasticon.service'; then
+    if systemctl is-active --quiet gymnasticon; then
+        EXISTING_SERVICE_ACTIVE=1
+        sudo systemctl stop gymnasticon || true
+    fi
+fi
+
+restore_existing_service() {
+    status=$?
+    if [ "$status" -ne 0 ] && [ "$INSTALL_COMPLETE" != "1" ] && [ "$EXISTING_SERVICE_ACTIVE" = "1" ]; then
+        echo "Installer failed; leaving the existing service unit in place and attempting to restart it..." >&2
+        sudo systemctl start gymnasticon || true
+    fi
+    exit "$status"
+}
+trap restore_existing_service EXIT
+
 sudo npm uninstall -g gymnasticon >/dev/null 2>&1 || true
-sudo rm -rf /opt/gymnasticon
 
 # Install prerequisites
 detect_os_release # populate OS_RELEASE_* variables so the script knows whether it is on Buster, Bullseye, or Bookworm
@@ -87,6 +125,7 @@ APT_PACKAGES=(
   git
   curl
   ca-certificates
+  usbutils
 ) # base dependencies required on every supported distro
 if sudo apt-cache show python-is-python3 >/dev/null 2>&1; then
   APT_PACKAGES+=(python-is-python3) # Bullseye/Bookworm provide this virtual package to map python -> python3
@@ -200,40 +239,24 @@ if command -v resize2fs >/dev/null && [ -n "$ROOT_DEVICE" ]; then
     sudo systemctl mask resize2fs_once.service resize2fs_once.timer >/dev/null 2>&1 || true
 fi
 
-# Enable autologin on the primary console so the Pi boots straight into a shell.
-AUTOLOGIN_DIR="/etc/systemd/system/getty@tty1.service.d"
-AUTOLOGIN_USER="${AUTOLOGIN_USER:-pi}"
-sudo mkdir -p "$AUTOLOGIN_DIR"
-sudo tee "$AUTOLOGIN_DIR/override.conf" >/dev/null <<EOF
-[Service]
-ExecStart=
-ExecStart=-/sbin/agetty --autologin $AUTOLOGIN_USER --noclear %I \$TERM
-EOF
+# Remove legacy passwordless console autologin from older Gymnasticon installs.
+# Do not restart getty here: a restart can kill an installer run from the
+# local console before it finishes.
+sudo rm -f /etc/systemd/system/getty@tty1.service.d/override.conf
 sudo systemctl daemon-reload >/dev/null 2>&1 || true
-sudo systemctl restart getty@tty1.service >/dev/null 2>&1 || true
 
 # Allow the Node runtime to open raw BLE sockets without sudo (required for bleno/noble)
 sudo setcap cap_net_raw+eip "$(command -v node)" || true
 
 # Clone Gymnasticon repository, or reuse the existing checkout so re-running
 # the installer keeps the current revision and local configuration.
-APP_DIR="/opt/gymnasticon"
-sudo mkdir -p "$APP_DIR" # ensure the parent prefix exists before cloning
-if [ -d "$APP_DIR/.git" ]; then
-    echo "Updating the existing checkout in $APP_DIR..."
-    sudo git -C "$APP_DIR" pull --ff-only || echo "Could not update the existing checkout; continuing with the installed revision."
-elif [ -n "$(sudo ls -A "$APP_DIR" 2>/dev/null)" ]; then
-    echo "$APP_DIR exists but is not a git checkout; move it aside before re-running this installer." >&2
-    exit 1
-else
-    sudo git clone https://github.com/4o4R/gymnasticonV2.git "$APP_DIR"
-fi
+synchronize_app_checkout "$APP_DIR"
 cd "$APP_DIR"
 sudo env \
     CXXFLAGS="-std=gnu++14" \
     npm_config_node_gyp="${NODE_GYP_BIN}" \
     npm_config_python="/usr/bin/python3" \
-    npm install --omit=dev --unsafe-perm --cache /tmp/npm-cache # install production dependencies directly inside the repo (allow scripts under sudo and avoid cache permission issues)
+    npm install --production --unsafe-perm --cache /tmp/npm-cache # npm 6 (bundled with Node 14) ignores --omit=dev; --production is honored by npm 6 and newer
 sudo install -d -m 755 /opt/gymnasticon/bin # create a bin directory for helper scripts
 sudo install -m 755 "$APP_DIR/deploy/pi-sdcard/stage-gymnasticon/00-install-gymnasticon/files/gymnasticon-wrapper.sh" /opt/gymnasticon/bin/gymnasticon # reuse the wrapper so users can run `gymnasticon` manually
 if [ -f /etc/gymnasticon.json ]; then
@@ -255,5 +278,6 @@ sudo install -m 644 "$APP_DIR/deploy/gymnasticon.service" /etc/systemd/system/gy
 sudo systemctl daemon-reload
 sudo systemctl enable gymnasticon
 sudo systemctl start gymnasticon
+INSTALL_COMPLETE=1
 
 echo "Gymnasticon installation complete"

@@ -21,7 +21,9 @@ const SPD_CAD_BROADCAST_INTERVAL = SPD_CAD_PERIOD / 32768; // seconds
 
 // ANT+ dedicated Bike Speed / Bike Cadence profiles
 const SPEED_DEVICE_TYPE = 0x7b;
+const SPEED_PERIOD = 8118; // 8118/32768 ~4.04hz (ANT+ Bike Speed)
 const CADENCE_DEVICE_TYPE = 0x7a;
+const CADENCE_PERIOD = 8102; // 8102/32768 ~4.04hz (ANT+ Bike Cadence)
 
 // ANT+ Heart Rate Monitor profile
 const HRM_DEVICE_TYPE = 0x78;
@@ -35,6 +37,10 @@ const FEC_BROADCAST_INTERVAL = FEC_PERIOD / 32768; // seconds
 
 const EVENT_TIME_SCALE = 1024; // ANT+ event times are in 1/1024 s units
 
+// Common page 0x50/0x51 identity defaults. manufacturerId 0xFFFF is an
+// unassigned/development ANT+ manufacturer ID, and modelNumber/serialNumber 1
+// are placeholders: override them via the AntServer identity options with real
+// assigned values before relying on these pages for device identification.
 const defaults = {
   deviceId: 21234,
   channel: 1,
@@ -83,6 +89,19 @@ function clampRound(value, min, max, fallback = 0) {
 
 function mask16(value) {
   return toInteger(value) & 0xffff;
+}
+
+function describeStickError(error) {
+  if (error && typeof error === 'object') {
+    if (typeof error.message === 'string' && error.message) {
+      return error.message;
+    }
+    // gd-ant-plus emits {error: 'SYNC missing', context: buffer} on framing faults.
+    if (typeof error.error === 'string' && error.error) {
+      return error.error;
+    }
+  }
+  return String(error);
 }
 
 function le16(value) {
@@ -150,6 +169,11 @@ export function buildPowerPage({eventCount = 0, cadence = 0, accumulatedPower = 
 
 /**
  * Build a Bicycle Power or FE-C common identity page (0x50 or 0x51).
+ *
+ * Defaults are placeholders: ANT+ manufacturer 0xFFFF is unassigned, and model
+ * 1 / serial 1 are not real product identifiers. Override them with assigned
+ * identity values when head-unit identification matters.
+ *
  * @param {object} [options]
  * @param {number} [options.page] - 0x50 manufacturer info or 0x51 product info
  * @param {number} [options.hwVersion]
@@ -174,18 +198,35 @@ export function buildPowerCommonPage(options = {}) {
 }
 
 /**
- * Build an ANT+ Heart Rate Monitor data page 0 (8 bytes).
+ * Build an ANT+ Heart Rate Monitor data page (8 bytes).
+ *
+ * Page 0 (default data page) reserves bytes 1-3 and sends 0xFF there. Page 1
+ * carries the 24-bit cumulative operating time in bytes 1-3 (2 s units). The
+ * last four bytes are common to every HRM data page: beat event time, beat
+ * count and computed heart rate.
+ *
  * @param {object} [options]
- * @param {number} [options.operatingTime] - 24-bit operating time in 2 s units
- * @param {number} [options.beatEventTime] - 16-bit event time (1/1024 s)
- * @param {number} [options.beatCount] - 8-bit heart beat count
- * @param {number} [options.heartRate] - computed heart rate in bpm (0 = none)
+ * @param {number} [options.page=0] - data page number (0 default, 1 operating time)
+ * @param {boolean} [options.toggle=false] - page change toggle bit (bit 7 of byte 0)
+ * @param {number} [options.operatingTime=0] - 24-bit operating time in 2 s units (page 1 only)
+ * @param {number} [options.beatEventTime=0] - 16-bit event time (1/1024 s)
+ * @param {number} [options.beatCount=0] - 8-bit heart beat count
+ * @param {number} [options.heartRate=0] - computed heart rate in bpm (0 = none)
  * @returns {number[]} 8 data-page bytes
  */
-export function buildHrmPage({operatingTime = 0, beatEventTime = 0, beatCount = 0, heartRate = 0} = {}) {
+export function buildHrmPage({
+  page = 0,
+  toggle = false,
+  operatingTime = 0,
+  beatEventTime = 0,
+  beatCount = 0,
+  heartRate = 0,
+} = {}) {
+  const pageNumber = byte(page, 0) & 0x7f;
+  const pagePrefix = pageNumber === 0x01 ? le24(operatingTime) : [0xff, 0xff, 0xff];
   return [
-    0x00,
-    ...le24(operatingTime),
+    pageNumber | (toggle ? 0x80 : 0x00),
+    ...pagePrefix,
     ...le16(beatEventTime),
     byte(beatCount),
     clampRound(heartRate, 0, 0xff, 0),
@@ -235,7 +276,9 @@ export function buildFeGeneralPage({
   const distance = Math.max(0, toFiniteOrZero(distanceMeters));
   const hr = clampRound(heartRate, 0, 0xff, 0);
   const validHeartRate = hr >= 1;
-  const equipmentByte = (byte(equipmentType, 0x19) & 0x1f) | 0x20; // virtual speed flag
+  // Page 0x10 byte 1: equipment type occupies bits 0-4; bits 5-7 are reserved
+  // and must be zero. The virtual speed flag is capability bit 3 (0x08) below.
+  const equipmentByte = byte(equipmentType, 0x19) & 0x1f;
   const speed = clampRound(toFiniteOrZero(speedMps) * 1000, 0, 0xffff, 0);
   const capState = 0x04 | 0x08 | 0x30 | (validHeartRate ? 0x01 : 0x00);
   return [
@@ -251,6 +294,11 @@ export function buildFeGeneralPage({
 
 /**
  * Build an ANT+ FE-C page 0x19 (Specific Trainer Data, 8 bytes).
+ *
+ * Per FE-C 8.6.7.3 accumulated power is a running sum of instantaneous power
+ * incremented once per event count (watt-samples), so callers must advance
+ * both fields together to keep average power consistent.
+ *
  * @param {object} [options]
  * @param {number} [options.eventCount] - 8-bit trainer event count
  * @param {number} [options.cadence] - cadence in rpm (0xFF when invalid)
@@ -304,9 +352,29 @@ export function toSpeedCadenceFields(crank, wheel) {
   };
 }
 
-function deriveDeviceId(baseId, offset) {
-  // Device number 0 is the ANT wildcard, so skip it after wrapping.
-  return ((baseId + offset) & 0xffff) || 1;
+/**
+ * Allocate unique ANT+ device IDs for every profile, wrapping through 1..65535
+ * and skipping the wildcard device number 0.
+ *
+ * Teaching note: the previous +N & 0xFFFF scheme mapped 0 to 1 independently
+ * for each profile, so IDs near 65533-65535 collided (two profiles could both
+ * claim 1). Treating the 16-bit ID space as a ring of 65535 valid values keeps
+ * every profile distinct even when the sequence wraps.
+ *
+ * @param {number|string} baseId - configured power device id
+ * @returns {{power: number, speedCadence: number, hr: number, speed: number, cadence: number, fec: number}}
+ */
+export function allocateDeviceIds(baseId) {
+  const base = resolveDeviceId(baseId);
+  const next = (offset) => ((base - 1 + offset) % 0xffff) + 1;
+  return {
+    power: base,
+    speedCadence: next(1),
+    hr: next(2),
+    speed: next(3),
+    cadence: next(4),
+    fec: next(5),
+  };
 }
 
 /**
@@ -326,7 +394,7 @@ export class AntServer {
    * @param {number} options.channel - ANT+ channel for the power profile
    * @param {number} options.speedCadenceChannel - ANT+ channel for the combined speed and cadence profile
    * @param {number} options.deviceId - ANT+ device id of the power meter
-   *   (other profiles use consecutive deviceId offsets)
+   *   (other profiles get unique consecutive ids wrapping through 1..65535, skipping 0)
    * @param {boolean} [options.hrmEnabled=true] - enable the Heart Rate Monitor profile
    * @param {boolean} [options.splitSpeedCadenceEnabled=true] - enable dedicated Bike Speed/Cadence profiles
    * @param {boolean} [options.fecEnabled=true] - enable the FE-C profile
@@ -335,11 +403,11 @@ export class AntServer {
    * @param {number} [options.cadenceChannel=5] - ANT+ channel for the Bike Cadence profile
    * @param {number} [options.fecChannel=6] - ANT+ channel for the FE-C profile
    * @param {number} [options.hwVersion=1] - common page hardware version
-   * @param {number} [options.manufacturerId=0xffff] - common page manufacturer id
-   * @param {number} [options.modelNumber=1] - common page model number
+   * @param {number} [options.manufacturerId=0xffff] - common page manufacturer id (placeholder default)
+   * @param {number} [options.modelNumber=1] - common page model number (placeholder default)
    * @param {number} [options.swRevSup=0xff] - common page supplementary software revision
    * @param {number} [options.swRevMain=1] - common page main software revision
-   * @param {number} [options.serialNumber=1] - common page serial number
+   * @param {number} [options.serialNumber=1] - common page serial number (placeholder default)
    */
   constructor(antStick, options = {}) {
     const opts = {...defaults};
@@ -348,14 +416,14 @@ export class AntServer {
         opts[key] = value;
       }
     }
-    opts.deviceId = resolveDeviceId(opts.deviceId);
+    const ids = allocateDeviceIds(opts.deviceId);
     this.stick = antStick;
-    this.deviceId = opts.deviceId;
-    this.speedCadenceDeviceId = deriveDeviceId(opts.deviceId, 1);
-    this.hrDeviceId = deriveDeviceId(opts.deviceId, 2);
-    this.speedDeviceId = deriveDeviceId(opts.deviceId, 3);
-    this.cadenceDeviceId = deriveDeviceId(opts.deviceId, 4);
-    this.fecDeviceId = deriveDeviceId(opts.deviceId, 5);
+    this.deviceId = ids.power;
+    this.speedCadenceDeviceId = ids.speedCadence;
+    this.hrDeviceId = ids.hr;
+    this.speedDeviceId = ids.speed;
+    this.cadenceDeviceId = ids.cadence;
+    this.fecDeviceId = ids.fec;
 
     this.channel = opts.channel;
     this.speedCadenceChannel = opts.speedCadenceChannel;
@@ -395,9 +463,13 @@ export class AntServer {
     this.hrmBeatCount = 0;
     this.hrmBeatAccumulator = 0;
     this.hrmElapsedSeconds = 0;
+    this.hrmPageCount = 0;
+    this.hrmPage = 0;
+    this.hrmPageToggle = 0;
 
     this.fecTickCount = 0;
     this.fecEventCount = 0;
+    this.fecAccumulatedPower = 0;
 
     this.power = 0;
     this.cadence = 0;
@@ -416,6 +488,13 @@ export class AntServer {
     }
 
     this._isRunning = false;
+    this._wantRunning = false;
+    this._faulted = false;
+    this._suspended = false;
+    this._listenersAttached = false;
+    this._onStickError = this.handleStickError.bind(this);
+    this._onStickStartup = this.handleStickStartup.bind(this);
+    this.attachStickListeners();
   }
 
   get heartRateDeviceId() {
@@ -423,61 +502,155 @@ export class AntServer {
   }
 
   /**
-   * Start the ANT+ server (setup channels and start broadcasting).
+   * Register stick lifecycle handlers and protect against close() throwing on
+   * an unplugged stick. gd-ant-plus emits 'error' for framing faults such as
+   * "SYNC missing"; without a listener Node turns that into an uncaught
+   * exception. The 'startup' event also fires again after a stick self-reset,
+   * which clears all channel configuration, so we must reprogram the channels.
+   * @private
    */
-  start() {
-    if (this._isRunning) {
+  attachStickListeners() {
+    const stick = this.stick;
+    if (this._listenersAttached || !stick || typeof stick.on !== 'function') {
       return;
     }
-    const {stick, channel, deviceId, speedCadenceChannel, speedCadenceDeviceId} = this;
-    const messages = [
-      ...openChannelMessages(channel, deviceId, PWR_DEVICE_TYPE, PWR_PERIOD),
-      ...openChannelMessages(speedCadenceChannel, speedCadenceDeviceId, SPD_CAD_DEVICE_TYPE, SPD_CAD_PERIOD),
-    ];
-    if (this.hrmEnabled) {
-      messages.push(...openChannelMessages(this.hrChannel, this.hrDeviceId, HRM_DEVICE_TYPE, HRM_PERIOD));
-    }
-    if (this.splitSpeedCadenceEnabled) {
-      messages.push(...openChannelMessages(this.speedChannel, this.speedDeviceId, SPEED_DEVICE_TYPE, SPD_CAD_PERIOD));
-      messages.push(...openChannelMessages(this.cadenceChannel, this.cadenceDeviceId, CADENCE_DEVICE_TYPE, SPD_CAD_PERIOD));
-    }
-    if (this.fecEnabled) {
-      messages.push(...openChannelMessages(this.fecChannel, this.fecDeviceId, FEC_DEVICE_TYPE, FEC_PERIOD));
-    }
-    debuglog(`ANT+ server start [power deviceId=${deviceId} channel=${channel}] [speed/cadence deviceId=${speedCadenceDeviceId} channel=${speedCadenceChannel}] [hrm=${this.hrmEnabled} splitSc=${this.splitSpeedCadenceEnabled} fec=${this.fecEnabled}]`);
-    for (let m of messages) {
-      stick.write(m);
-    }
-    this.broadcastInterval.reset();
-    this.speedCadenceInterval.reset();
-    if (this.hrmInterval) {
-      this.hrmInterval.reset();
-    }
-    if (this.fecInterval) {
-      this.fecInterval.reset();
-    }
-    this._isRunning = true;
-  }
-
-  get isRunning() {
-    return this._isRunning;
+    stick.on('error', this._onStickError);
+    stick.on('startup', this._onStickStartup);
+    this._listenersAttached = true;
+    this.wrapStickClose();
   }
 
   /**
-   * Stop the ANT+ server (stop broadcasting and unassign channels).
+   * @private
    */
-  stop() {
-    if (!this._isRunning) {
+  detachStickListeners() {
+    const stick = this.stick;
+    if (!this._listenersAttached || !stick || typeof stick.removeListener !== 'function') {
       return;
     }
-    this.broadcastInterval.cancel();
-    this.speedCadenceInterval.cancel();
-    if (this.hrmInterval) {
-      this.hrmInterval.cancel();
+    stick.removeListener('error', this._onStickError);
+    stick.removeListener('startup', this._onStickStartup);
+    this._listenersAttached = false;
+  }
+
+  /**
+   * gd-ant-plus USBDriver.close() dereferences endpoint/interface objects that
+   * may already be gone after a mid-ride unplug and can throw synchronously.
+   * Wrap it once per stick so callers (including app shutdown) never see that
+   * exception.
+   * @private
+   */
+  wrapStickClose() {
+    const stick = this.stick;
+    if (!stick || typeof stick.close !== 'function' || stick.__gymSafeClose) {
+      return;
     }
-    if (this.fecInterval) {
-      this.fecInterval.cancel();
+    const originalClose = stick.close;
+    const safeClose = (...args) => {
+      try {
+        return originalClose.apply(stick, args);
+      } catch (error) {
+        console.warn(`[gym-ant] ignoring ANT+ stick close error: ${describeStickError(error)}`);
+        return false;
+      }
+    };
+    try {
+      safeClose.__gymSafeClose = true;
+      stick.close = safeClose;
+    } catch (_error) {
+      // Frozen or non-writable stick objects still work through AntServer.close().
     }
+  }
+
+  /**
+   * @private
+   * @param {*} error
+   */
+  handleStickError(error) {
+    try {
+      this.handleStickFault(error);
+    } catch (handlingError) {
+      debuglog(`ANT+ stick error handler failed: ${describeStickError(handlingError)}`);
+    }
+  }
+
+  /**
+   * Mark the stick unavailable, stop its timers and wait for a 'startup' event
+   * to reinitialize the channels. Never throws.
+   * @private
+   * @param {*} error
+   */
+  handleStickFault(error) {
+    if (this._faulted && this._suspended) {
+      return;
+    }
+    const wasWanted = this._wantRunning;
+    this._faulted = true;
+    this._suspended = true;
+    this._isRunning = false;
+    this.cancelIntervals();
+    const message = `[gym-ant] ANT+ stick unavailable: ${describeStickError(error)}`;
+    if (wasWanted) {
+      console.warn(`${message}; waiting for stick restart`);
+    } else {
+      debuglog(message);
+    }
+  }
+
+  /**
+   * Recover from a stick self-reset or fault once the stick signals startup.
+   * @private
+   */
+  handleStickStartup() {
+    if (!this._wantRunning) {
+      return;
+    }
+    if (this._isRunning && !this._faulted && !this._suspended) {
+      // Self-reset while running: the stick dropped its channels, so resend setup.
+      debuglog('ANT+ stick restarted while running; reinitializing channels');
+      if (this.writeChannelSetup()) {
+        this.resetIntervals();
+      }
+      return;
+    }
+    debuglog('ANT+ stick restarted; recovering ANT+ channels');
+    this._faulted = false;
+    this._suspended = false;
+    this._isRunning = true;
+    if (this.writeChannelSetup()) {
+      this.resetIntervals();
+    }
+  }
+
+  /**
+   * Write a message to the stick without allowing a failure to escape. A write
+   * failure marks the stick faulted so ticks stop spamming a dead endpoint.
+   * @private
+   * @param {Buffer} message
+   * @returns {boolean}
+   */
+  safeWrite(message) {
+    if (this._suspended) {
+      return false;
+    }
+    if (!this.stick || typeof this.stick.write !== 'function') {
+      this.handleStickFault(new Error('ANT+ stick is not available'));
+      return false;
+    }
+    try {
+      this.stick.write(message);
+      return true;
+    } catch (error) {
+      this.handleStickFault(error);
+      return false;
+    }
+  }
+
+  /**
+   * @private
+   * @returns {number[]} configured active channel numbers
+   */
+  activeChannels() {
     const channels = [this.channel, this.speedCadenceChannel];
     if (this.hrmEnabled) {
       channels.push(this.hrChannel);
@@ -488,11 +661,131 @@ export class AntServer {
     if (this.fecEnabled) {
       channels.push(this.fecChannel);
     }
-    for (const channel of channels) {
-      this.stick.write(Ant.Messages.closeChannel(channel));
-      this.stick.write(Ant.Messages.unassignChannel(channel));
+    return channels;
+  }
+
+  /**
+   * @private
+   * @returns {boolean} true when every channel setup message was written
+   */
+  writeChannelSetup() {
+    const {channel, deviceId, speedCadenceChannel, speedCadenceDeviceId} = this;
+    const messages = [
+      ...openChannelMessages(channel, deviceId, PWR_DEVICE_TYPE, PWR_PERIOD),
+      ...openChannelMessages(speedCadenceChannel, speedCadenceDeviceId, SPD_CAD_DEVICE_TYPE, SPD_CAD_PERIOD),
+    ];
+    if (this.hrmEnabled) {
+      messages.push(...openChannelMessages(this.hrChannel, this.hrDeviceId, HRM_DEVICE_TYPE, HRM_PERIOD));
     }
+    if (this.splitSpeedCadenceEnabled) {
+      messages.push(...openChannelMessages(this.speedChannel, this.speedDeviceId, SPEED_DEVICE_TYPE, SPEED_PERIOD));
+      messages.push(...openChannelMessages(this.cadenceChannel, this.cadenceDeviceId, CADENCE_DEVICE_TYPE, CADENCE_PERIOD));
+    }
+    if (this.fecEnabled) {
+      messages.push(...openChannelMessages(this.fecChannel, this.fecDeviceId, FEC_DEVICE_TYPE, FEC_PERIOD));
+    }
+    debuglog(`ANT+ server setup [power deviceId=${deviceId} channel=${channel}] [speed/cadence deviceId=${speedCadenceDeviceId} channel=${speedCadenceChannel}] [hrm=${this.hrmEnabled} splitSc=${this.splitSpeedCadenceEnabled} fec=${this.fecEnabled}]`);
+    for (const message of messages) {
+      if (!this.safeWrite(message)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /**
+   * @private
+   */
+  resetIntervals() {
+    this.broadcastInterval.reset();
+    this.speedCadenceInterval.reset();
+    if (this.hrmInterval) {
+      this.hrmInterval.reset();
+    }
+    if (this.fecInterval) {
+      this.fecInterval.reset();
+    }
+  }
+
+  /**
+   * @private
+   */
+  cancelIntervals() {
+    this.broadcastInterval.cancel();
+    this.speedCadenceInterval.cancel();
+    if (this.hrmInterval) {
+      this.hrmInterval.cancel();
+    }
+    if (this.fecInterval) {
+      this.fecInterval.cancel();
+    }
+  }
+
+  /**
+   * Start the ANT+ server (setup channels and start broadcasting).
+   */
+  start() {
+    if (this._isRunning) {
+      return;
+    }
+    this._wantRunning = true;
+    this._faulted = false;
+    this._suspended = false;
+    this._isRunning = true;
+    if (!this.writeChannelSetup()) {
+      return;
+    }
+    this.resetIntervals();
+  }
+
+  get isRunning() {
+    return this._isRunning;
+  }
+
+  /**
+   * Stop the ANT+ server (stop broadcasting and unassign channels).
+   * Safe to call after an unplug or stick fault.
+   */
+  stop() {
+    this._wantRunning = false;
+    const wasActive = this._isRunning && !this._faulted && !this._suspended;
     this._isRunning = false;
+    this.cancelIntervals();
+    if (!wasActive) {
+      this._faulted = false;
+      this._suspended = false;
+      return;
+    }
+    for (const channel of this.activeChannels()) {
+      if (!this.safeWrite(Ant.Messages.closeChannel(channel))) {
+        break;
+      }
+      if (!this.safeWrite(Ant.Messages.unassignChannel(channel))) {
+        break;
+      }
+    }
+    this._faulted = false;
+    this._suspended = false;
+  }
+
+  /**
+   * Stop broadcasting, detach stick listeners and close the stick without
+   * throwing (even when the stick was unplugged mid-ride).
+   */
+  close() {
+    try {
+      this.stop();
+    } catch (error) {
+      debuglog(`ANT+ stop during close failed: ${describeStickError(error)}`);
+    }
+    this.detachStickListeners();
+    if (this.stick && typeof this.stick.close === 'function') {
+      try {
+        this.stick.close();
+      } catch (error) {
+        console.warn(`[gym-ant] failed to close ANT+ stick: ${describeStickError(error)}`);
+      }
+    }
   }
 
   /**
@@ -541,7 +834,10 @@ export class AntServer {
    * Broadcast instantaneous power and cadence, with periodic common pages.
    */
   onBroadcastInterval() {
-    const {stick, channel, power, cadence} = this;
+    if (this._suspended) {
+      return;
+    }
+    const {channel, power, cadence} = this;
     this.accumulatedPower = (this.accumulatedPower + toFiniteOrZero(power)) & 0xffff;
     this.powerPageCount++;
     let page;
@@ -559,7 +855,7 @@ export class AntServer {
     }
     const message = Ant.Messages.broadcastData([channel, ...page]);
     debuglog(`ANT+ broadcast power page=0x${page[0].toString(16)} power=${power}W cadence=${cadence}rpm accumulatedPower=${this.accumulatedPower}W eventCount=${this.eventCount} message=${message.toString('hex')}`);
-    stick.write(message);
+    this.safeWrite(message);
     this.eventCount++;
     this.eventCount &= 0xff;
   }
@@ -570,7 +866,10 @@ export class AntServer {
    * plus the dedicated Bike Speed/Cadence profiles when enabled.
    */
   onSpeedCadenceInterval() {
-    const {stick, speedCadenceChannel} = this;
+    if (this._suspended) {
+      return;
+    }
+    const {speedCadenceChannel} = this;
     const {crankEventTime, crankRevolutions, wheelEventTime, wheelRevolutions} = this.speedCadence;
     const data = [
       speedCadenceChannel,
@@ -581,14 +880,14 @@ export class AntServer {
     ];
     const message = Ant.Messages.broadcastData(data);
     debuglog(`ANT+ broadcast speed/cadence crankRevolutions=${crankRevolutions} crankEventTime=${crankEventTime} wheelRevolutions=${wheelRevolutions} wheelEventTime=${wheelEventTime} message=${message.toString('hex')}`);
-    stick.write(message);
+    this.safeWrite(message);
     if (!this.splitSpeedCadenceEnabled) {
       return;
     }
     const speedPage = buildSplitSpeedPage({wheelEventTime, wheelRevolutions});
     const cadencePage = buildSplitCadencePage({crankEventTime, crankRevolutions});
-    stick.write(Ant.Messages.broadcastData([this.speedChannel, ...speedPage]));
-    stick.write(Ant.Messages.broadcastData([this.cadenceChannel, ...cadencePage]));
+    this.safeWrite(Ant.Messages.broadcastData([this.speedChannel, ...speedPage]));
+    this.safeWrite(Ant.Messages.broadcastData([this.cadenceChannel, ...cadencePage]));
     debuglog(`ANT+ broadcast split speed/cadence speedChannel=${this.speedChannel} cadenceChannel=${this.cadenceChannel}`);
   }
 
@@ -596,6 +895,9 @@ export class AntServer {
    * Broadcast an ANT+ Heart Rate Monitor page.
    */
   onHrmInterval() {
+    if (this._suspended) {
+      return;
+    }
     const tickStart = this.hrmElapsedSeconds;
     this.hrmElapsedSeconds += HRM_BROADCAST_INTERVAL;
     this.hrmOperatingTimeAccumulator += HRM_BROADCAST_INTERVAL;
@@ -621,15 +923,23 @@ export class AntServer {
       }
       this.hrmBeatAccumulator = after - newBeats;
     }
+    this.hrmPageCount++;
+    const pageNumber = this.hrmPageCount % 64 === 0 ? 0x01 : 0x00;
+    if (pageNumber !== this.hrmPage) {
+      this.hrmPage = pageNumber;
+      this.hrmPageToggle ^= 1;
+    }
     const page = buildHrmPage({
+      page: pageNumber,
+      toggle: Boolean(this.hrmPageToggle),
       operatingTime: this.hrmOperatingTime,
       beatEventTime: this.hrmBeatEventTime,
       beatCount: this.hrmBeatCount,
       heartRate: this.heartRate,
     });
     const message = Ant.Messages.broadcastData([this.hrChannel, ...page]);
-    debuglog(`ANT+ broadcast hrm hr=${this.heartRate} beatCount=${this.hrmBeatCount} beatEventTime=${this.hrmBeatEventTime}`);
-    this.stick.write(message);
+    debuglog(`ANT+ broadcast hrm page=${pageNumber} hr=${this.heartRate} beatCount=${this.hrmBeatCount} beatEventTime=${this.hrmBeatEventTime}`);
+    this.safeWrite(message);
   }
 
   /**
@@ -637,6 +947,9 @@ export class AntServer {
    * occasional common identity pages).
    */
   onFecInterval() {
+    if (this._suspended) {
+      return;
+    }
     this.fecTickCount++;
     const tick = this.fecTickCount;
     let page;
@@ -652,17 +965,21 @@ export class AntServer {
         heartRate: this.heartRate,
       });
     } else {
+      const power = clampRound(this.power, 0, 0x0fff, 0);
+      // FE-C accumulated power increments once per event count (page 0x19),
+      // using the same instantaneous power value that is transmitted.
+      this.fecAccumulatedPower = (this.fecAccumulatedPower + power) & 0xffff;
       page = buildFeTrainerPage({
         eventCount: this.fecEventCount,
         cadence: this.cadence,
-        accumulatedPower: this.accumulatedPower,
-        power: this.power,
+        accumulatedPower: this.fecAccumulatedPower,
+        power,
       });
       this.fecEventCount = (this.fecEventCount + 1) & 0xff;
     }
     const message = Ant.Messages.broadcastData([this.fecChannel, ...page]);
     debuglog(`ANT+ broadcast fec page=0x${page[0].toString(16)} tick=${tick}`);
-    this.stick.write(message);
+    this.safeWrite(message);
   }
 }
 

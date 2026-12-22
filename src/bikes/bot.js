@@ -86,26 +86,32 @@ export class BotBikeClient extends EventEmitter {
    */
   onUdpError(err) {
     console.error('bot control: UDP socket error:', err && err.message);
-    this.disconnect();
+    this.disconnect().catch(() => {});
   }
 
   /**
    * Tear down the UDP socket and stats timer so the app can reconnect without
    * leaving the port bound (EADDRINUSE) or a timer running forever.
+   * Always returns a Promise so app.js teardown can call disconnect().catch().
+   * @returns {Promise<void>}
    */
-  disconnect() {
+  async disconnect() {
     if (this._timer) {
       this._timer.cancel();
     }
-    if (this._udpServer) {
-      this._udpServer.removeAllListeners('message');
-      this._udpServer.removeAllListeners('error');
-      try {
-        this._udpServer.close();
-      } catch (e) {
-        // socket may already be closed
-      }
-      this._udpServer = null;
+    const server = this._udpServer;
+    this._udpServer = null;
+    if (server) {
+      server.removeAllListeners('message');
+      server.removeAllListeners('error');
+      await new Promise((resolve) => {
+        try {
+          server.close(() => resolve());
+        } catch (e) {
+          // Socket may never have been bound or may already be closed.
+          resolve();
+        }
+      });
     }
     this.emit('disconnect', {address: this._address});
   }

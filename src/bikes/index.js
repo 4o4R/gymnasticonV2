@@ -9,7 +9,7 @@ import {BotBikeClient} from './bot.js'; // Simulation/bot mode profile.
 import {macAddress} from '../util/mac-address.js'; // MAC normalization helper used when targeting specific peripherals.
 import {createNameFilter, createAddressFilter} from '../util/ble-scan.js'; // BLE scanning utilities.
 import {Ic8BikeClient} from './ic8.js'; // Schwinn IC8 / Bowflex C6 profile.
-import {FtmsBikeClient, matchesFtmsName, createFtmsFilter} from './ftms.js'; // Generic spec-compliant FTMS profile (e.g. iConsole+).
+import {FtmsBikeClient, matchesFtmsName, createFtmsFilter, isIdleRestPending} from './ftms.js'; // Generic spec-compliant FTMS profile (e.g. iConsole+).
 
 const NAME_MATCHERS = { // Heuristics used during autodetect to match advertising names.
   flywheel: createNameFilter(FLYWHEEL_LOCALNAME), // Flywheel bikes advertise a fixed prefix.
@@ -63,6 +63,7 @@ function createKeiserBikeClient(options, noble, peripheral) { // Factory for Kei
     address: options.keiserAddress,
     equipmentId: options.keiserEquipmentId,
     scanCoordinator: options.scanCoordinator,
+    bikeDisconnectTimeout: options.bikeDisconnectTimeout,
     peripheral,
   });
 }
@@ -132,6 +133,14 @@ async function autodetectBikeClient(options, noble) { // Attempt to identify the
   if (options.pelotonPath && fs.existsSync(options.pelotonPath) && !isAntUsbStick(options.pelotonPath)) { // If the Peloton USB serial device is present, prefer that profile immediately unless it's an ANT+ stick.
     console.log('[gym-cli] Peloton USB detected at', options.pelotonPath);
     return createPelotonBikeClient(options, noble);
+  }
+
+  // A console released by the FTMS idle timeout may already be asleep, so a
+  // fresh autodetect scan would find nothing and fall back to another profile.
+  // The FTMS client owns the sleep/wake wait; route straight back to it.
+  if (isIdleRestPending()) {
+    console.log('[gym-cli] Reconnecting to the FTMS bike released while idle');
+    return createFtmsBikeClient(options, noble);
   }
 
   const detector = new BikeAutoDetector(noble, NAME_MATCHERS); // Reuse the shared detector so matcher updates live in one place.

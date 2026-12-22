@@ -1,4 +1,6 @@
 import {EventEmitter} from 'events';
+import {existsSync, unlinkSync} from 'fs';
+import {join} from 'path';
 
 import test from '../support/tape.js';
 import {createFilter, createNameFilter, createAddressFilter, scan} from '../../util/ble-scan.js';
@@ -161,7 +163,7 @@ test('scan() resolves on timeout when noble scan startup never settles', async (
   t.end();
 });
 
-test('scan() stops a scan that only starts after the timeout already fired', async (t) => {
+test('scan() does not stop a scan again when a cancelled startup resolves late', async (t) => {
   const noble = new EventEmitter();
   let finishStartup;
   noble.startScanningAsync = () => new Promise((resolve) => {
@@ -180,6 +182,32 @@ test('scan() stops a scan that only starts after the timeout already fired', asy
   await new Promise((resolve) => setTimeout(resolve, 10));
 
   t.equal(stopCalls, 1, 'late completion cannot stop a successor scan');
+  t.end();
+});
+
+test('scan() never runs a shell for a non-hciN adapter name', async (t) => {
+  const markerName = `gym-injection-scan-${process.pid}.txt`;
+  const marker = join(process.cwd(), markerName);
+  if (existsSync(marker)) unlinkSync(marker);
+  const noble = new EventEmitter();
+  noble.startScanningAsync = async () => {
+    throw new Error('Could not start scanning, state is unknown');
+  };
+  try {
+    let error = null;
+    try {
+      await scan(noble, [], () => false, {
+        timeoutMs: 100,
+        adapter: `hci0 & echo pwn>${markerName}`,
+      });
+    } catch (caught) {
+      error = caught;
+    }
+    t.match(error?.message, /state is unknown/, 'the original scan error is preserved');
+    t.notOk(existsSync(marker), 'no shell command was executed');
+  } finally {
+    if (existsSync(marker)) unlinkSync(marker);
+  }
   t.end();
 });
 

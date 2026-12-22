@@ -7,6 +7,20 @@ const HEART_RATE_SERVICE = '180d';
 const HEART_RATE_CHARACTERISTIC = '2a37';
 const DEFAULT_FAILURE_BACKOFF_MS = 60000;
 const DEFAULT_STALE_TIMEOUT_MS = 15000;
+export const DEFAULT_EXCLUDED_LOCAL_NAMES = ['GymnasticonV2'];
+
+export function normalizeExcludeLocalNames(value) {
+  if (value === undefined) {
+    return DEFAULT_EXCLUDED_LOCAL_NAMES.map(item => item.toLowerCase());
+  }
+  if (value === null || value === false) {
+    return [];
+  }
+  const list = Array.isArray(value) ? value : [value];
+  return list
+    .filter(item => typeof item === 'string' && item.trim())
+    .map(item => item.trim().toLowerCase());
+}
 
 export class HeartRateClient extends EventEmitter {
   constructor(noble, options = {}) {
@@ -16,6 +30,9 @@ export class HeartRateClient extends EventEmitter {
     this.deviceName = options.deviceName;
     this.serviceUuid = (options.serviceUuid || HEART_RATE_SERVICE).toLowerCase();
     this.characteristicUuid = (options.characteristicUuid || HEART_RATE_CHARACTERISTIC).toLowerCase();
+    // Our own BLE advertisement includes 0x180D. Exclude local bridge names
+    // (case-insensitive substring match) so a scan cannot connect to itself.
+    this.excludeLocalNames = normalizeExcludeLocalNames(options.excludeLocalNames);
     this.connectionManager = options.connectionManager || new BluetoothConnectionManager(noble, {
       timeout: options.connectionTimeout,
       maxRetries: options.connectionRetries,
@@ -68,6 +85,9 @@ export class HeartRateClient extends EventEmitter {
 
   buildFilter() {
     return (peripheral) => {
+      if (this.isExcludedLocalName(peripheral)) {
+        return false;
+      }
       if (this.isInFailureBackoff(peripheral)) {
         return false;
       }
@@ -76,6 +96,15 @@ export class HeartRateClient extends EventEmitter {
       }
       return this.advertisesHrService(peripheral);
     };
+  }
+
+  isExcludedLocalName(peripheral) {
+    const localName = peripheral?.advertisement?.localName;
+    if (typeof localName !== 'string' || !localName) {
+      return false;
+    }
+    const normalized = localName.toLowerCase();
+    return this.excludeLocalNames.some(pattern => normalized.includes(pattern));
   }
 
   matchesDeviceName(peripheral) {

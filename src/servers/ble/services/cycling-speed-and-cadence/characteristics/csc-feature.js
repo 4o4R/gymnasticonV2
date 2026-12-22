@@ -1,11 +1,17 @@
 import {Characteristic, Descriptor} from '../../../bleno-deps.js'; // Import the shared bleno helpers so stub loading stays centralized.
 
-const FLAG_WHEEL = 1 << 0; // BLE Spec 2A5C bit indicating wheel revolution support.
-const FLAG_CRANK = 1 << 1; // BLE Spec 2A5C bit indicating crank revolution support.
+const FLAG_WHEEL = 1 << 0; // BLE Spec 2A5C bit indicating wheel revolution data supported.
+const FLAG_CRANK = 1 << 1; // BLE Spec 2A5C bit indicating crank revolution data supported.
+export const DEFAULT_CSC_FEATURES = Object.freeze({ wheel: true, crank: true });
+
+function normalizeCapabilities(capabilities = {}) {
+  return { wheel: Boolean(capabilities?.wheel), crank: Boolean(capabilities?.crank) };
+}
 
 export class CscFeatureCharacteristic extends Characteristic { // Characteristic that reports which CSC features this server exposes.
-  constructor(capabilities = { wheel: false, crank: true }) { // Allow the caller to specify wheel/crank support when constructing the characteristic.
-    const value = buildValue(capabilities); // Generate the initial two-byte bitfield based on the requested capabilities.
+  constructor(capabilities = DEFAULT_CSC_FEATURES) { // Allow the caller to specify wheel/crank support when constructing the characteristic.
+    const normalized = normalizeCapabilities(capabilities);
+    const value = buildValue(normalized); // Generate the initial two-byte bitfield based on the requested capabilities.
     super({ // Initialize the bleno Characteristic with the metadata required by the BLE specification.
       uuid: '2a5c', // Standard UUID for Cycling Speed and Cadence Feature.
       properties: ['read'], // Feature characteristics are read-only.
@@ -14,15 +20,17 @@ export class CscFeatureCharacteristic extends Characteristic { // Characteristic
       ],
       value // Supply the feature bitfield as the default value.
     });
-    this.capabilities = { ...capabilities }; // Store the current capabilities so we can detect changes later.
+    this.capabilities = normalized; // Store the current capabilities so we can detect changes later.
   }
 
   updateCapabilities(capabilities) { // Allow the server to refresh the advertised features on the fly.
-    const nextValue = buildValue(capabilities); // Recompute the packed bitfield for the requested capabilities.
+    const normalized = normalizeCapabilities(capabilities);
+    const nextValue = buildValue(normalized); // Recompute the packed bitfield for the requested capabilities.
     if (this.value.equals(nextValue)) { // Skip updates when nothing changed to avoid redundant work.
+      this.capabilities = normalized;
       return;
     }
-    this.capabilities = { ...capabilities }; // Persist the new capabilities for future comparisons.
+    this.capabilities = normalized; // Persist the new capabilities for future comparisons.
     // Teaching note: mutate the existing buffer in place as well as storing the
     // new one, so servers that snapshot characteristic.value at setServices time
     // still observe the updated feature bits on later reads.

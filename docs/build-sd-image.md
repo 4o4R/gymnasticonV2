@@ -5,7 +5,8 @@ Use this guide to build Gymnasticon Raspberry Pi images on Linux. The build wrap
 ## Requirements
 
 - A Linux host, Windows 10/11 with WSL2, or a Mac running an x86_64 Linux VM.
-- Docker Desktop 4.x or newer on Windows, with WSL integration enabled.
+- Docker Desktop 4.x or newer on Windows, with a real Linux WSL2 distribution
+  (for example Ubuntu) and Docker Desktop WSL integration enabled for it.
 - At least 15 GB of free space inside the Linux filesystem.
 - The repository cloned inside the Linux filesystem.
 
@@ -104,10 +105,15 @@ only partition macOS displays; the Linux root partition is intentionally hidden.
 The same FAT partition is mounted at `/boot/firmware` on Bookworm and `/boot` on
 Buster.
 
-At the top level of `bootfs`, optionally add:
+Images ship with **no default password**, no console autologin, and SSH
+disabled. At the top level of `bootfs`, optionally add:
 
-- `gymnasticon-wifi.env` for Wi-Fi credentials.
+- `gymnasticon-wifi.env` for Wi-Fi credentials (copy `gymnasticon-wifi.env.example`).
 - `gymnasticon.json` for bike-specific Gymnasticon settings.
+- `gymnasticon-ssh.env` to opt into SSH (copy `gymnasticon-ssh.env.example`,
+  set `SSH_ENABLE=1`, and provide an `SSH_AUTHORIZED_KEY` or `SSH_PASSWORD`).
+  The helper applies it on every boot, so it keeps working with the read-only
+  overlay root.
 
 ## First Boot
 
@@ -118,10 +124,15 @@ filesystem writable, create an empty file named `no_read_only` on `bootfs`
 before the first boot (both `/boot/no_read_only` and `/boot/firmware/no_read_only`
 are honoured) and the overlay is skipped.
 
-`bootfs` itself stays writable and is re-read on **every** boot:
+After first boot the image remounts `bootfs` read-only (`bootfs-ro.service`) to
+protect the FAT partition from corruption. To change its files, edit the card on
+another computer, or remount it temporarily as root (`sudo mount -o remount,rw
+/boot/firmware` on Bookworm or `sudo mount -o remount,rw /boot` on Buster).
+Files on `bootfs` are re-read on **every** boot:
 
 - `gymnasticon-wifi-setup.service` applies `gymnasticon-wifi.env` each boot, so
   editing the SSID or passphrase on the card is enough to change networks.
+- `gymnasticon-ssh-setup.service` applies `gymnasticon-ssh.env` each boot.
 - `gymnasticon-mods.service` copies `gymnasticon.json` to
   `/etc/gymnasticon.json` each boot when the file exists. That means the copy on
   `bootfs` is the source of truth: editing `/etc/gymnasticon.json` on the running
@@ -137,6 +148,9 @@ On the appliance image, run standalone hardware commands with `sudo`. The
 installed systemd service supplies its Bluetooth capabilities automatically.
 
 ## Release Checklist
+
+Images ship without a default password, console autologin, or SSH enabled. SSH
+can be opted into per boot from `gymnasticon-ssh.env` on `bootfs`.
 
 Before publishing an image:
 
@@ -159,7 +173,7 @@ After testing the images and pushing the matching Git tag, create or update the
 GitHub release with both images and their checksums:
 
 ```bash
-scripts/create-release-from-image.sh v2.0.4 release-assets
+scripts/create-release-from-image.sh v3.5.0 release-assets
 ```
 
 Add `--draft` to create a draft release. The uploader verifies every checksum

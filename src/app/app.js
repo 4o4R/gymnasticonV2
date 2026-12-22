@@ -10,7 +10,7 @@
  */
 
 // Core server components
-import {execSync} from 'child_process'; // Spawn lightweight system probes (hciconfig) when noble never reports a state.
+import {execFileSync} from 'child_process'; // Spawn lightweight system probes (hciconfig) without a shell.
 import {GymnasticonServer} from '../servers/ble/index.js';
 import {MultiBleServer} from '../servers/ble/multi-server.js';
 import {AntServer} from '../servers/ant/index.js';
@@ -29,7 +29,7 @@ import {stopBluetoothStack} from '../util/bluetooth-shutdown.js';
 import {ScanCoordinator} from '../util/scan-coordinator.js';
 import {startScanningBounded} from '../util/ble-scan.js';
 import {normalizeAdapterId, normalizeAdapterName} from '../util/adapter-id.js';
-import {detectAdapters, supportsExtendedScan} from '../util/adapter-detect.js';
+import {detectAdapters, isHciAdapterName} from '../util/adapter-detect.js';
 import {isSingleAdapterMultiRoleCapable} from '../util/hardware-info.js';
 
 // Utility modules
@@ -53,11 +53,26 @@ const DEFAULT_SENSOR_DISCOVERY_DELAY_MS = 1000;
 const DEFAULT_SENSOR_RETRY_DELAY_MS = 60000;
 const DEFAULT_SENSOR_MAX_RETRY_DELAY_MS = 300000;
 const MAX_INTEGRATION_SECONDS = 30; // Longest cadence/speed gap we integrate in one step (guard against unit mistakes and clock jumps).
-const ADAPTER_PROBE_MIN_INTERVAL_MS = 15000; // How often hotplug re-detects radios, so a late USB dongle is picked up without spawning hciconfig constantly.
+const ADAPTER_PROBE_MIN_INTERVAL_MS = 15000; // How often idle maintenance re-detects radios, so a late USB dongle is picked up.
+const ADAPTER_PROBE_RIDE_INTERVAL_MS = 60000; // Throttle the synchronous sysfs/hciconfig/lsusb probe while a ride is live.
 const SERVER_RETRY_MIN_INTERVAL_MS = 15000; // Floor between automatic attempts to restore a missing BLE output.
+const DEFAULT_BIKE_CONNECT_TIMEOUT_SECONDS = 30; // Safe fallback when bikeConnectTimeout is 0/negative/invalid.
 const HEART_RATE_STALE_SECONDS = 10; // External BLE heart-rate readings older than this fall back to console heart rate in auto mode.
 const EXTERNAL_SENSOR_STALE_SECONDS = 5; // Optional BLE speed/cadence readings older than this are ignored.
 const STATS_LOG_INTERVAL_SECONDS = 5; // Throttle per-sample stats lines so a Pi Zero journal is not flooded.
+
+export function resolveBikeConnectTimeoutSeconds(value) {
+  // 0/negative/NaN used to disable the watchdog and let a hung bike.connect()
+  // block the ride loop forever. Treat unusable values as "use the default".
+  if (typeof value !== 'number' && typeof value !== 'string') {
+    return DEFAULT_BIKE_CONNECT_TIMEOUT_SECONDS;
+  }
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return DEFAULT_BIKE_CONNECT_TIMEOUT_SECONDS;
+  }
+  return seconds;
+}
 
 function normalizeHeartRateSource(value) {
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -99,6 +114,9 @@ export class App {
     this.noble = opts.noble || nobleDefault;
     this.heartRateNoble = opts.heartRateNoble || this.noble;
     this.heartRateAdapter = normalizeAdapterName(opts.heartRateAdapter) || opts.heartRateAdapter;
+    this.HeartRateClient = opts.HeartRateClient || HeartRateClient; // Injectable for tests that assert wiring.
+    this.initializeBluetooth = opts.initializeBluetooth || initializeBluetooth; // Injectable radio opener for reinit tests.
+    this.bikeConnectTimeoutSeconds = resolveBikeConnectTimeoutSeconds(opts.bikeConnectTimeout);
     this.metricsProcessor = opts.metricsProcessor || new MetricsProcessor({ smoothingFactor: opts.powerSmoothing });
     this.healthMonitor = opts.healthMonitor || new HealthMonitor(opts.healthCheckInterval);
     this.connectionManager =
@@ -185,7 +203,7 @@ export class App {
     this.pendingNobleReinit = false;
     this.serverStopOperation = null;
     this.serverStartOperation = null;
-    this.connectTimeout = new Timer(opts.bikeConnectTimeout, { repeats: false });
+    this.connectTimeout = new Timer(this.bikeConnectTimeoutSeconds, { repeats: false });
     this.connectTimeout.on('timeout', this.onBikeConnectTimeout.bind(this));
     this.pingInterval = new Timer(opts.serverPingInterval, {unref: true});
     this.pingInterval.on('timeout', this.onPingInterval.bind(this));
@@ -222,11 +240,12 @@ export class App {
       if (hrNoble !== this.noble) {
         this.logger.log(`Heart-rate client using dedicated adapter ${this.heartRateAdapter}`);
       }
-      this.hrClient = new HeartRateClient(hrNoble, {
+      this.hrClient = new this.HeartRateClient(hrNoble, {
         deviceName: opts.heartRateDevice,
         serviceUuid: opts.heartRateServiceUuid,
         connectionManager: this.connectionManager,
         scanCoordinator: this.scanCoordinatorFor(hrNoble),
+        excludeLocalNames: this.heartRateExcludeLocalNames(),
       });
       this.hrClient.on('heartRate', this.onHeartRateBound);
     } else {
@@ -256,7 +275,9 @@ export class App {
     this.externalCadence = null; // {value (rpm), at (seconds)}
     this.lastStatsLogAt = null;
 
-    this.multiRoleInfo = isSingleAdapterMultiRoleCapable();
+    this.multiRoleInfo = opts.multiRoleInfo || isSingleAdapterMultiRoleCapable();
+    // A user-supplied adapter list (or pinned primary) must survive hotplug refreshes.
+    this.serverAdaptersExplicit = normalizeAdapterList(opts.serverAdapters).length > 0 || Boolean(opts.serverAdapterExplicit);
     this.serverAdapters = resolveServerAdapters(opts, this.multiRoleInfo);
     if (this.serverAdapters.length) {
       this.opts.serverAdapters = this.serverAdapters;
@@ -411,6 +432,27 @@ export class App {
     this.logger.log('[gym-app] BLE server advertising');
   }
 
+  /**
+   * Start advertising after a bike connects without tearing down a healthy
+   * bike when the radio refuses to advertise. Maintenance retries the output.
+   * @param {string} reason - short reason for logs.
+   * @returns {Promise<boolean>} true when advertising is live.
+   * @private
+   */
+  async startAdvertisingForRide(reason = 'bike-connected') {
+    try {
+      await this.ensureServerStarted(reason);
+      return true;
+    } catch (error) {
+      this.serverStarted = false;
+      this.nextServerRetryAt = 0; // Let the next maintenance tick retry the output.
+      this.logger.warn(
+        `[gym-app] BLE advertising failed at ride start; keeping the bike connection and retrying output: ${error.message}`
+      );
+      return false;
+    }
+  }
+
   setBikeAdapter(adapter, reason = 'unspecified') {
     // Teaching note: normalize adapter names so "hci0" becomes "0", which
     // noble understands when it parses the environment variable.
@@ -422,9 +464,6 @@ export class App {
     const normalizedName = normalizeAdapterName(adapter) || adapter;
     this.opts.bikeAdapter = normalizedName;
     process.env['NOBLE_HCI_DEVICE_ID'] = adapterId;
-    // Teaching note: configure extended scan before noble is (re)initialized,
-    // because the env var is read when the module loads.
-    this.configureExtendedScan(adapter);
     // Teaching note: changing the bike adapter can affect whether we need
     // multi-role (single vs dual adapter), so recompute it here too.
     this.configureMultiRole();
@@ -475,19 +514,6 @@ export class App {
     }
     const serverLabel = serverAdapters.length ? serverAdapters.join(',') : this.opts.serverAdapter;
     this.logger.log(`[gym-app] multi-role ${sameAdapter ? 'enabled' : 'disabled'} (bike=${this.opts.bikeAdapter} server=${serverLabel})`);
-  }
-
-  configureExtendedScan(adapter) {
-    // Teaching note: Extended scan needs Bluetooth 5.0+ controllers. On older
-    // radios, enabling it can suppress discover events, so we disable it.
-    const extendedScan = supportsExtendedScan(adapter);
-    if (extendedScan.supported) {
-      process.env['NOBLE_EXTENDED_SCAN'] = '1';
-    } else {
-      delete process.env['NOBLE_EXTENDED_SCAN'];
-    }
-    const versionLabel = extendedScan.version ? ` (HCI ${extendedScan.version})` : '';
-    this.logger.log(`[gym-app] extended scan ${extendedScan.supported ? 'enabled' : 'disabled'} for ${adapter}${versionLabel}`);
   }
 
   attachNobleDiagnostics() {
@@ -562,7 +588,11 @@ export class App {
     this.stopAnt();
     this.pingInterval.cancel();
     await this.stopServerAdvertising('bike-reconnect-grace-expired');
-    if (!this.bikeConnected) this.maintenanceInterval.cancel();
+    // Maintenance must keep running between rides: adapter hotplug detection
+    // and the noble rebind are exactly what is needed after advertising stops.
+    if (!this.maintenanceInterval._timeout) {
+      this.maintenanceInterval.reset();
+    }
   }
 
   async maintainConnections() {
@@ -620,7 +650,10 @@ export class App {
    */
   async refreshRadioRoles({reason = 'unspecified', force = false} = {}) {
     const now = Date.now();
-    if (!force && now - this.lastAdapterProbeAt < ADAPTER_PROBE_MIN_INTERVAL_MS) return false;
+    // detection runs synchronous hciconfig/lsusb probes; probe less often while
+    // a ride is live so a Pi Zero event loop is not stalled every 15 seconds.
+    const probeIntervalMs = this.bikeConnected ? ADAPTER_PROBE_RIDE_INTERVAL_MS : ADAPTER_PROBE_MIN_INTERVAL_MS;
+    if (!force && now - this.lastAdapterProbeAt < probeIntervalMs) return false;
     this.lastAdapterProbeAt = now;
 
     let detected = [];
@@ -629,7 +662,7 @@ export class App {
       // Injectable so tests can model hotplug without touching /sys.
       const detect = typeof this.opts.detectAdapters === 'function' ? this.opts.detectAdapters : detectAdapters;
       detection = detect();
-      detected = detection?.adapters || [];
+      detected = (detection?.adapters || []).map(adapter => normalizeAdapterName(adapter) || adapter).filter(Boolean);
     } catch (_error) {
       return false; // A failed probe must never blank working roles.
     }
@@ -640,20 +673,37 @@ export class App {
     const currentBike = normalizeAdapterName(this.opts.bikeAdapter) || this.opts.bikeAdapter;
     let bikeAdapterChanged = false;
     if (!this.bikeConnected && !this.bike && currentBike && !detected.includes(currentBike)) {
-      const replacement = detection?.bikeAdapter;
-      if (replacement && detected.includes(replacement)) {
+      const hinted = normalizeAdapterName(detection?.bikeAdapter) || detection?.bikeAdapter;
+      const replacement = hinted && detected.includes(hinted)
+        ? hinted
+        : detected.find(adapter => adapter !== currentBike);
+      if (replacement) {
         this.setBikeAdapter(replacement, `${reason}-hotplug`);
         bikeAdapterChanged = true;
         this.pendingNobleReinit = true;
       }
     }
 
-    const desired = resolveServerAdapters({
+    const resolveOptions = {
       ...this.opts,
-      // A derived list must be recomputed; only a user-supplied one is sticky.
-      serverAdapters: this.opts.serverAdapterExplicit ? this.opts.serverAdapters : undefined,
+      // A derived list must be recomputed; a user-supplied list or pinned
+      // primary adapter is sticky across hotplug refreshes.
+      serverAdapters: this.serverAdaptersExplicit ? this.opts.serverAdapters : undefined,
       detectedAdapters: detected,
-    }, this.multiRoleInfo);
+    };
+    if (!this.serverAdaptersExplicit && !this.opts.serverAdapterExplicit) {
+      const currentServer = normalizeAdapterName(this.opts.serverAdapter) || this.opts.serverAdapter;
+      if (currentServer && !detected.includes(currentServer)) {
+        // A derived advertising adapter vanished (USB dongle unplugged): move
+        // advertising to a radio that is actually present.
+        const normalizedBike = normalizeAdapterName(this.opts.bikeAdapter) || this.opts.bikeAdapter;
+        const replacement = detected.find(adapter => adapter !== normalizedBike) ||
+          detected.find(adapter => adapter === normalizedBike) ||
+          detected[0];
+        if (replacement) resolveOptions.serverAdapter = replacement;
+      }
+    }
+    const desired = resolveServerAdapters(resolveOptions, this.multiRoleInfo);
     const current = (this.serverAdapters || []).map(String);
     const next = desired.map(String);
     const rolesChanged = !(current.length === next.length && current.every((adapter, index) => adapter === next[index]));
@@ -879,11 +929,12 @@ export class App {
   isAdapterUp(adapterName) {
     // Teaching note: noble sometimes never updates state on some kernels, but
     // hciconfig still reports the true adapter status.
-    if (!adapterName) {
-      return false;
+    const normalized = normalizeAdapterName(adapterName);
+    if (!isHciAdapterName(normalized)) {
+      return false; // Never pass an unvalidated adapter name to a system command.
     }
     try {
-      const output = execSync(`hciconfig ${adapterName}`, { stdio: ['ignore', 'pipe', 'ignore'] })
+      const output = execFileSync('hciconfig', [normalized], { stdio: ['ignore', 'pipe', 'ignore'] })
         .toString();
       return /UP RUNNING/.test(output);
     } catch (_error) {
@@ -960,7 +1011,7 @@ export class App {
     // Drop every scan claim on the old radio before its socket is replaced.
     await this.releaseScanOwnership(`reinitialize-${reason}`);
     if (!this.keepRunning) return;
-    const { noble } = await initializeBluetooth(this.opts.bikeAdapter, { forceNewInstance: true });
+    const { noble } = await this.initializeBluetooth(this.opts.bikeAdapter, { forceNewInstance: true });
     if (!this.keepRunning) {
       stopBluetoothStack(noble);
       return;
@@ -979,7 +1030,7 @@ export class App {
       maxRetries: this.opts.connectionRetries,
     });
     try {
-      await this.rebuildHeartRateClient();
+      await this.rebuildHeartRateClient(previousNoble);
     } finally {
       // The abandoned native poll handle otherwise survives every fallback and
       // eventually prevents a clean process exit.
@@ -989,22 +1040,65 @@ export class App {
     }
   }
 
-  async rebuildHeartRateClient() {
+  heartRateExcludeLocalNames() {
+    // Never let HR discovery connect back to Gymnasticon's own advertisement.
+    return this.opts.serverName ? [this.opts.serverName] : undefined;
+  }
+
+  /**
+   * Pick the noble instance for heart-rate discovery, replacing a binding that
+   * was just stopped by a bike-noble reinit instead of handing it to the client.
+   * @param {object|null} previousNoble - the noble instance being replaced.
+   * @returns {Promise<object>} the noble instance the HR client should use.
+   * @private
+   */
+  async resolveHeartRateNoble(previousNoble = null) {
+    const wantsDedicatedAdapter = Boolean(this.heartRateAdapter && this.heartRateAdapter !== this.opts.bikeAdapter);
+    if (!wantsDedicatedAdapter) {
+      const stale = this.heartRateNoble;
+      this.heartRateNoble = this.noble;
+      if (stale && stale !== this.noble) {
+        try { stopBluetoothStack(stale); } catch (_error) { /* already closed */ }
+      }
+      return this.noble;
+    }
+    const current = this.heartRateNoble;
+    if (current && current !== this.noble && current !== previousNoble) {
+      return current;
+    }
+    try {
+      const {noble} = await this.initializeBluetooth(this.heartRateAdapter, {forceNewInstance: true});
+      if (!this.keepRunning) {
+        stopBluetoothStack(noble);
+        this.heartRateNoble = this.noble;
+        return this.noble;
+      }
+      this.heartRateNoble = noble;
+      return noble;
+    } catch (error) {
+      this.logger.warn(
+        `[gym-app] unable to open dedicated heart-rate adapter ${this.heartRateAdapter}; using bike adapter: ${error.message}`
+      );
+      this.heartRateNoble = this.noble;
+      return this.noble;
+    }
+  }
+
+  async rebuildHeartRateClient(previousNoble = null) {
     // Teaching note: only rebuild when HR is enabled and uses the bike adapter.
     if (!this.heartRateAutoPreference) {
       return;
     }
-    const wantsDedicatedAdapter = Boolean(this.heartRateAdapter && this.heartRateAdapter !== this.opts.bikeAdapter);
-    const nextNoble = wantsDedicatedAdapter ? this.heartRateNoble : this.noble;
-    this.heartRateNoble = nextNoble;
     if (this.hrClient) {
       await this.hrClient.disconnect().catch(() => {});
     }
-    this.hrClient = new HeartRateClient(nextNoble, {
+    const nextNoble = await this.resolveHeartRateNoble(previousNoble);
+    this.hrClient = new this.HeartRateClient(nextNoble, {
       deviceName: this.opts.heartRateDevice,
       serviceUuid: this.opts.heartRateServiceUuid,
       connectionManager: this.connectionManager,
       scanCoordinator: this.scanCoordinatorFor(nextNoble),
+      excludeLocalNames: this.heartRateExcludeLocalNames(),
     });
     this.hrClient.on('heartRate', this.onHeartRateBound);
   }
@@ -1222,27 +1316,24 @@ export class App {
           // Teaching note: using bound handlers allows us to remove listeners when we reconnect.
           this.bike.on('disconnect', this.onBikeDisconnectBound); // Restart the app when the bike disconnects unexpectedly.
           this.bike.on('stats', this.onBikeStatsBound); // Stream bike telemetry into the BLE/ANT broadcasters.
-          const configuredConnectSeconds = Number(this.opts.bikeConnectTimeout);
-          const baseConnectMs = (Number.isFinite(configuredConnectSeconds) && configuredConnectSeconds > 0
-            ? configuredConnectSeconds : 30) * 1000;
-          const connectBudgetMs = typeof this.bike.getConnectTimeoutMs === 'function'
+          const baseConnectMs = this.bikeConnectTimeoutSeconds * 1000;
+          const proposedBudgetMs = typeof this.bike.getConnectTimeoutMs === 'function'
             ? this.bike.getConnectTimeoutMs(baseConnectMs)
             : baseConnectMs;
-          if (connectBudgetMs > baseConnectMs) {
-            // A bike that waits for a sleeping console gets an extended budget.
-            await this.raceConnectWatchdog(this.bike.connect(), {timeoutMs: connectBudgetMs});
-          } else {
-            this.connectTimeout.reset();
-            await this.raceConnectWatchdog(this.bike.connect()); // Begin scanning or connecting based on the specific bike implementation.
-            this.connectTimeout.cancel(); // Clear the watchdog because the connect phase finished successfully.
-          }
+          const connectBudgetMs = Number.isFinite(proposedBudgetMs) && proposedBudgetMs > 0
+            ? Math.max(baseConnectMs, proposedBudgetMs)
+            : baseConnectMs;
+          // Always use an explicit finite bound: bikeConnectTimeout 0/invalid
+          // values resolve to the safe default instead of disabling the watchdog.
+          await this.raceConnectWatchdog(this.bike.connect(), {timeoutMs: connectBudgetMs});
           this.bikeConnected = true;
           this.receiverGraceActive = false;
           this.receiverGrace.cancel();
           this.logger.log(`bike connected ${this.bike.address}`); // Log the MAC so users can confirm which console paired.
           // Teaching note: only advertise once the bike is connected so we do
-          // not broadcast phantom sensors while idle.
-          await this.ensureServerStarted('bike-connected');
+          // not broadcast phantom sensors while idle. A failed start must not
+          // drop the ride; maintenance retries the advertising output.
+          await this.startAdvertisingForRide('bike-connected');
           if (!this.keepRunning) break;
           if (this.antEnabled && !this.antServer?.isRunning) {
             this.startAnt(); // Fire up ANT+ broadcasting (no-op if the stick is missing).
@@ -1310,18 +1401,16 @@ export class App {
       };
       const cleanup = () => {
         clearTimeout(timer);
-        this.connectTimeout.removeListener('timeout', onTimeout);
         this.startupCancellations.delete(cancel);
       };
       this.startupCancellations.add(cancel);
+      const baseMs = this.bikeConnectTimeoutSeconds * 1000;
       if (discovery) {
-        const configured = Number(this.opts.bikeConnectTimeout);
-        const scanMs = configured > 0 && Number.isFinite(configured) ? configured * 1000 : 30000;
-        timer = setTimeout(onTimeout, scanMs + 1000);
+        timer = setTimeout(onTimeout, baseMs + 1000);
       } else if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
         timer = setTimeout(onTimeout, timeoutMs);
       } else {
-        this.connectTimeout.once('timeout', onTimeout);
+        timer = setTimeout(onTimeout, baseMs);
       }
       Promise.resolve(promise).then(
         (value) => {
@@ -1438,6 +1527,7 @@ export class App {
         logger: this.logger,
         connectionManager: this.connectionManager,
         scanCoordinator: this.scanCoordinator,
+        excludeLocalNames: this.heartRateExcludeLocalNames(),
         deviceName: this.opts.speedSensorName,
         wheelCircumferenceM: this.speedOptions.circumferenceM,
         connectTimeout: this.opts.sensorConnectTimeout ?? sharedDefaults.sensorConnectTimeout,
@@ -1483,6 +1573,7 @@ export class App {
         logger: this.logger,
         connectionManager: this.connectionManager,
         scanCoordinator: this.scanCoordinator,
+        excludeLocalNames: this.heartRateExcludeLocalNames(),
         deviceName: this.opts.cadenceSensorName,
         connectTimeout: this.opts.sensorConnectTimeout ?? sharedDefaults.sensorConnectTimeout,
         statTimeout: this.opts.sensorStatTimeout || 5000,
@@ -1735,8 +1826,9 @@ export class App {
     }
   }
 
-  onBikeStats({ power, cadence, speed, heartRate }) {
+  onBikeStats(stats) {
     if (!this.keepRunning) return;
+    const { power, cadence, speed, heartRate } = stats || {};
     const now = this.monotonicNow();
     const scaledPower = power > 0 ? Math.max(0, Math.round(power * this.powerScale + this.powerOffset)) : 0; // Apply calibration and clamp to non-negative watts.
     const bikeCadence = Number.isFinite(cadence) ? Math.max(0, cadence) : null;
@@ -1765,6 +1857,10 @@ export class App {
     }
     this.statsTimeout.reset(); // Clear the bike stats timeout since we just received fresh data.
     this.bikeDisconnectTimeout.reset();
+    if (this.pingInterval._timeout) {
+      // Real stats are the keep-alive; only idle gaps should emit ping frames.
+      this.pingInterval.reset();
+    }
     this.power = processed.power; // Store the smoothed power for ping intervals and ANT+ updates.
     this.currentCadence = processed.cadence; // Track cadence for ANT+ and BLE keep-alives.
     if (this.isSimulationMode()) {
@@ -1786,6 +1882,11 @@ export class App {
 
     if (typeof heartRate === 'number') {
       this.bikeHeartRate = heartRate > 0 ? { value: heartRate, at: this.monotonicNow() } : null;
+    } else if (!('heartRate' in (stats || {}))) {
+      // A console frame without a heart-rate field means the console no longer
+      // has fresh HR (for example FTMS expiry); drop the previous value now
+      // instead of waiting for the generic 10 s app staleness window.
+      this.bikeHeartRate = null;
     }
     this.publishHeartRate();
 

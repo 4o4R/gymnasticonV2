@@ -34,6 +34,31 @@ test('FlywheelBikeClient.connect() connects without passing noble options', asyn
   t.end();
 });
 
+test('FlywheelBikeClient selects UART TX/RX by UUID regardless of characteristic order', async t => {
+  for (const swapped of [false, true]) {
+    const {noble, tx, rx} = createFlywheelHarness({swapCharacteristics: swapped});
+    const writes = [];
+    rx.writeAsync = async (data) => { writes.push(data); };
+    const client = new FlywheelBikeClient(noble, (p) => p.advertisement.localName === 'Flywheel 1');
+    await client.connect();
+
+    t.equal(client.tx, tx, `notify (TX) characteristic selected by UUID (swapped=${swapped})`);
+    t.equal(client.rx, rx, `write (RX) characteristic selected by UUID (swapped=${swapped})`);
+    t.ok(tx.subscribed, `only the notify characteristic was subscribed (swapped=${swapped})`);
+
+    const stats = [];
+    client.on('stats', value => stats.push(value));
+    const active = Buffer.from('ff1f0c0122000000000000005a00000000000000000000000000000a000000016155', 'hex');
+    tx.emit('read', active);
+    t.equal(stats.length, 1, `notifications from TX are parsed (swapped=${swapped})`);
+    await client.send(Buffer.from('0102', 'hex'));
+    t.equal(writes.length, 1, `send() writes to RX (swapped=${swapped})`);
+    t.deepEqual(writes[0], Buffer.from('0102', 'hex'), `send() payload reaches RX (swapped=${swapped})`);
+    await client.disconnect();
+  }
+  t.end();
+});
+
 test('FlywheelBikeClient applies the power/cadence dropout filter on receive', async t => {
   const {noble, tx} = createFlywheelHarness();
   const client = new FlywheelBikeClient(noble, (p) => p.advertisement.localName === 'Flywheel 1');
@@ -127,7 +152,7 @@ function createFakePeripheral({completes = true} = {}) {
 /**
  * Minimal noble + Nordic UART bike stand-in for FlywheelBikeClient.connect().
  */
-function createFlywheelHarness({completes = true} = {}) {
+function createFlywheelHarness({completes = true, swapCharacteristics = false} = {}) {
   const noble = new EventEmitter();
   noble.state = 'poweredOn';
   noble.startScanningAsync = async () => {};
@@ -139,9 +164,11 @@ function createFlywheelHarness({completes = true} = {}) {
 
   const tx = new EventEmitter();
   tx.uuid = '6e400003b5a3f393e0a9e50e24dcca9e';
-  tx.subscribeAsync = async () => {};
+  tx.subscribed = false;
+  tx.subscribeAsync = async () => { tx.subscribed = true; };
   const rx = {uuid: '6e400002b5a3f393e0a9e50e24dcca9e', writeAsync: async () => {}};
-  peripheral.discoverSomeServicesAndCharacteristicsAsync = async () => ({characteristics: [tx, rx]});
+  const characteristics = swapCharacteristics ? [rx, tx] : [tx, rx];
+  peripheral.discoverSomeServicesAndCharacteristicsAsync = async () => ({characteristics});
 
   setTimeout(() => noble.emit('discover', peripheral), 0);
   return {noble, peripheral, tx, rx};

@@ -12,6 +12,7 @@ import {HeartRateClient} from '../../hr/heart-rate-client.js';
 import {BleServer} from '../../util/ble-server.js';
 import {stopBluetoothStack} from '../../util/bluetooth-shutdown.js';
 import {BluetoothConnectionManager} from '../../util/connection-manager.js';
+import {disconnectPeripheral} from '../../util/noble-wrapper.js';
 
 test('BluetoothConnectionManager cancels a timed-out physical connection', async t => {
   const peripheral = new EventEmitter();
@@ -34,6 +35,51 @@ test('BluetoothConnectionManager cancels a timed-out physical connection', async
   }
   t.equal(disconnectCalls, 1, 'cancels the in-flight physical connection');
   t.equal(manager.connections.size, 0, 'removes the completed attempt from the connection map');
+  t.end();
+});
+
+test('disconnectPeripheral retries after a timeout instead of caching false', async t => {
+  const peripheral = new EventEmitter();
+  peripheral.id = 'device-1';
+  peripheral.state = 'connected';
+  peripheral._noble = {_bindings: {}};
+  let disconnectCalls = 0;
+  peripheral.disconnect = function disconnect() {
+    disconnectCalls += 1;
+    if (disconnectCalls >= 2) {
+      this.state = 'disconnected';
+      this.emit('disconnect');
+    }
+  };
+
+  const first = await disconnectPeripheral(peripheral, 10);
+  t.equal(first, false, 'the first disconnect times out');
+  t.equal(peripheral.state, 'connected', 'the link is still connected after the timeout');
+
+  const second = await disconnectPeripheral(peripheral, 100);
+  t.equal(second, true, 'a later force-drop retries and succeeds');
+  t.equal(disconnectCalls, 2, 'disconnect was attempted again after the timeout');
+  t.equal(peripheral.state, 'disconnected', 'the link is released');
+  t.end();
+});
+
+test('disconnectPeripheral coalesces concurrent calls while a disconnect is in flight', async t => {
+  const peripheral = new EventEmitter();
+  peripheral.id = 'device-2';
+  peripheral.state = 'connected';
+  peripheral._noble = {_bindings: {}};
+  let disconnectCalls = 0;
+  peripheral.disconnect = function disconnect() {
+    disconnectCalls += 1;
+  };
+
+  const first = disconnectPeripheral(peripheral, 100);
+  const second = disconnectPeripheral(peripheral, 100);
+  t.equal(first, second, 'concurrent calls share the in-flight operation');
+  peripheral.state = 'disconnected';
+  peripheral.emit('disconnect');
+  t.equal(await first, true, 'the shared operation resolves once');
+  t.equal(disconnectCalls, 1, 'disconnect was called once');
   t.end();
 });
 
@@ -221,7 +267,7 @@ test('manual installer documentation installs node-gyp before deriving its path'
   t.ok(verifyIndex > deriveIndex, 'resolved node-gyp path is verified');
   t.ok(useIndex > verifyIndex, 'verified node-gyp path is used by npm install');
 
-  t.match(readme, /npm install --omit=dev/, 'manual install still installs production dependencies');
+  t.match(readme, /npm install --production/, 'manual install uses --production (honored by npm 6 on Node 14)');
   t.match(readme, /npm_config_python=\/usr\/bin\/python3/, 'manual install keeps npm_config_python');
   t.match(readme, /CXXFLAGS=-std=gnu\+\+14/, 'manual install keeps CXXFLAGS');
   t.end();
@@ -385,21 +431,33 @@ test('boot Bluetooth reprobe never resets a radio that Gymnasticon is using', t 
   t.end();
 });
 
-test('GymnasticonApp seeds ConfigManager with documented defaults when config file is missing', t => {
+test('GymnasticonApp seeds ConfigManager with documented defaults when config file is missing', async t => {
+  const configPath = join(process.cwd(), `.gymnasticon-missing-${process.pid}.json`);
+  if (existsSync(configPath)) unlinkSync(configPath);
   const app = new GymnasticonApp({
-    configPath: '/tmp/nonexistent-gymnasticon.json',
+    configPath,
     healthMonitor: { stop() {} },
   });
-  t.deepEqual(app.configManager.defaults, {
-    bike: 'autodetect',
-    defaultBike: 'keiser',
-    serverName: 'GymnasticonV2',
-    bikeReceiveTimeout: 10,
-    bikeDisconnectTimeout: 60,
-    serverReconnectGrace: 60,
-    powerScale: 1,
-    powerOffset: 0,
-  }, 'configManager receives the full set of documented defaults');
+  try {
+    t.deepEqual(app.configManager.defaults, {
+      bike: 'autodetect',
+      defaultBike: 'keiser',
+      serverName: 'GymnasticonV2',
+      bikeReceiveTimeout: 10,
+      bikeDisconnectTimeout: 60,
+      serverReconnectGrace: 60,
+      powerScale: 1,
+      powerOffset: 0,
+    }, 'configManager receives the full set of documented defaults');
+
+    const loaded = await app.configManager.load();
+    t.equal(app.configManager.source, 'default', 'a missing file is created from the defaults');
+    t.equal(loaded.bike, 'autodetect', 'the loaded config carries the default bike profile');
+    t.equal(loaded.serverName, 'GymnasticonV2', 'the loaded config carries the default server name');
+    t.equal(loaded.bikeDisconnectTimeout, 60, 'the loaded config carries the documented timeout defaults');
+  } finally {
+    if (existsSync(configPath)) unlinkSync(configPath);
+  }
   t.end();
 });
 

@@ -20,9 +20,23 @@ trim_value() {
   printf '%s' "$value"
 }
 
-escape_wpa_value() {
-  # WPA supplicant needs quotes escaped so SSIDs/PSKs with spaces or quotes still parse correctly.
-  printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+hex_encode() {
+  # wpa_supplicant accepts unquoted hex for ssid= so arbitrary SSID bytes
+  # (spaces, quotes, backslashes) survive without ambiguous escaping.
+  printf '%s' "$1" | od -An -tx1 | tr -d ' \n'
+}
+
+derive_psk_hex() {
+  local ssid="$1"
+  local passphrase="$2"
+  if printf '%s' "$passphrase" | grep -qE '^[0-9a-fA-F]{64}$'; then
+    printf '%s' "$passphrase" | tr 'A-F' 'a-f'
+    return 0
+  fi
+  if [ "${#passphrase}" -lt 8 ] || [ "${#passphrase}" -gt 63 ]; then
+    return 1
+  fi
+  python3 -c 'import hashlib, sys; print(hashlib.pbkdf2_hmac("sha1", sys.argv[2].encode("utf-8"), sys.argv[1].encode("utf-8"), 4096, 32).hex())' "$ssid" "$passphrase" 2>/dev/null
 }
 
 load_user_overrides() {
@@ -142,10 +156,13 @@ write_wpa_supplicant() {
     return # Give the user a chance to fix their env file without bricking Wi-Fi.
   fi
 
-  local escaped_ssid # WPA files need escaped strings so keep these in separate variables.
-  local escaped_psk
-  escaped_ssid="$(escape_wpa_value "$WIFI_SSID")" # Protect quotes/backslashes in the SSID.
-  escaped_psk="$(escape_wpa_value "$passphrase")" # Protect quotes/backslashes in the password.
+  local ssid_hex
+  local psk_hex
+  ssid_hex="$(hex_encode "$WIFI_SSID")"
+  if ! psk_hex="$(derive_psk_hex "$WIFI_SSID" "$passphrase")" || [ -z "$psk_hex" ]; then
+    log "WIFI_PSK must be 8-63 characters or 64 hex digits; leaving ${WPA_SUPPLICANT_PATH} untouched."
+    return 1
+  fi
 
   cat > "$WPA_SUPPLICANT_PATH" <<EOF # Overwrite the system config so the Pi joins the requested network on next boot.
 # Managed by gymnasticon-wifi-setup.sh. Edit ${CONFIG_FILE} to change these values.
@@ -154,8 +171,8 @@ update_config=1
 country=${WIFI_COUNTRY:-$DEFAULT_WIFI_COUNTRY}
 
 network={
-    ssid="${escaped_ssid}"
-    psk="${escaped_psk}"
+    ssid=${ssid_hex}
+    psk=${psk_hex}
     key_mgmt=WPA-PSK
 }
 EOF

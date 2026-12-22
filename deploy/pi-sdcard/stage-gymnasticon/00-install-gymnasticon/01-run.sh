@@ -51,7 +51,7 @@ APP_EOF
 # Install production dependencies using the bundled Node runtime.
 on_chroot <<'NPM_EOF'
   # Force a full PATH so node-gyp-build can always find a shell inside qemu-user
-  su ${GYMNASTICON_USER} -c 'export PATH=/bin:/usr/bin:/usr/local/bin:/opt/gymnasticon/node/bin:/sbin:/usr/sbin:\$PATH; cd /opt/gymnasticon/app; CXXFLAGS="-std=gnu++14" npm install --omit=dev'
+  su ${GYMNASTICON_USER} -c 'export PATH=/bin:/usr/bin:/usr/local/bin:/opt/gymnasticon/node/bin:/sbin:/usr/sbin:\$PATH; cd /opt/gymnasticon/app; CXXFLAGS="-std=gnu++14" npm install --production'
 NPM_EOF
 
 # Deploy helper scripts, services, and firmware/udev assets.
@@ -66,6 +66,10 @@ install -v -m 644 files/gymnasticon-mods.service "${ROOTFS_DIR}/etc/systemd/syst
 install -v -m 755 files/gymnasticon-wifi-setup.sh "${ROOTFS_DIR}/usr/local/sbin/gymnasticon-wifi-setup.sh"
 install -v -m 644 files/gymnasticon-wifi-setup.service "${ROOTFS_DIR}/etc/systemd/system/gymnasticon-wifi-setup.service"
 install -v -m 644 files/gymnasticon-wifi.env.example "${BOOTFS_DIR}/gymnasticon-wifi.env.example"
+install -d -m 755 "${ROOTFS_DIR}/opt/gymnasticon/bin"
+install -v -m 755 files/gymnasticon-ssh-setup.sh "${ROOTFS_DIR}/usr/local/sbin/gymnasticon-ssh-setup.sh"
+install -v -m 644 files/gymnasticon-ssh-setup.service "${ROOTFS_DIR}/etc/systemd/system/gymnasticon-ssh-setup.service"
+install -v -m 644 files/gymnasticon-ssh.env.example "${BOOTFS_DIR}/gymnasticon-ssh.env.example"
 install -d -m 755 "${ROOTFS_DIR}/lib/firmware/brcm"
 install -v -m 644 files/firmware/brcm/BCM20702A1-0a5c-21e8.hcd "${ROOTFS_DIR}/lib/firmware/brcm/"
 install -v -m 644 files/btusb.conf "${ROOTFS_DIR}/etc/modprobe.d/btusb.conf"
@@ -75,15 +79,15 @@ install -v -m 644 files/overlayfs.sh "${ROOTFS_DIR}/etc/profile.d/overlayfs.sh"
 install -v -m 755 files/overctl "${ROOTFS_DIR}/usr/local/sbin/overctl"
 install -v -m 644 files/watchdog.conf "${ROOTFS_DIR}/etc/watchdog.conf"
 # Ensure onboard BT firmware exists in both /lib/firmware and the legacy /etc/firmware path.
-# Only copy optional Pi Zero W Bluetooth firmware if present in the base image
-install -v -d -m 755 "${ROOTFS_DIR}/etc/firmware/brcm"
-FW_SRC="/lib/firmware/brcm/BCM43430A1.hcd"
+# Copy from inside the target rootfs, never from the build host's /lib/firmware.
+FW_NAME="BCM43430A1.hcd"
+FW_SRC="${ROOTFS_DIR}/lib/firmware/brcm/${FW_NAME}"
 if [ -f "${FW_SRC}" ]; then
-    install -v -m 644 "${FW_SRC}" "${ROOTFS_DIR}/lib/firmware/brcm/"
+    install -v -d -m 755 "${ROOTFS_DIR}/etc/firmware/brcm"
+    install -v -m 644 "${FW_SRC}" "${ROOTFS_DIR}/etc/firmware/brcm/${FW_NAME}"
 else
     echo "Skipping missing firmware ${FW_SRC}"
 fi
-ln -sf /lib/firmware "${ROOTFS_DIR}/etc/firmware" || true
 
 # Detect availability of the miniuart BT overlay so we only turn on onboard BT when the dtbo exists (modern images).
 MINIUART_OVERLAY="miniuart-bt"
@@ -120,6 +124,8 @@ fi
 systemctl enable gymnasticon
 systemctl enable gymnasticon-mods
 systemctl enable gymnasticon-wifi-setup.service
+systemctl enable gymnasticon-ssh-setup.service
+systemctl disable ssh >/dev/null 2>&1 || true
 
 systemctl enable lockrootfs
 
@@ -128,20 +134,18 @@ dphys-swapfile uninstall
 systemctl disable dphys-swapfile.service
 apt-get remove -y --purge logrotate fake-hwclock rsyslog
 
-WIFI_COUNTRY=${WPA_COUNTRY:-US}
-mkdir -p /etc/systemd/system/getty@tty1.service.d
-AUTOLOGIN_USER=${FIRST_USER_NAME:-pi}
-cat >/etc/systemd/system/getty@tty1.service.d/override.conf <<GETTY_OVERRIDE
-[Service]
-ExecStart=
-ExecStart=-/sbin/agetty --autologin ${AUTOLOGIN_USER} --noclear %I \$TERM
-GETTY_OVERRIDE
+# No known default credentials: pi has no password unless configured from
+# bootfs, and root is locked regardless of pi-gen's stage1 default.
+usermod -p '!' root || passwd -l root || true
+usermod -p '!' "${FIRST_USER_NAME:-pi}" || true
+rm -f /etc/systemd/system/getty@tty1.service.d/override.conf
 systemctl daemon-reload
 
+WIFI_COUNTRY=${WPA_COUNTRY:-US}
 raspi-config nonint do_wifi_country "${WIFI_COUNTRY}" || true
 rfkill unblock all || true
 if [ -f "${BOOT_DIR}/cmdline.txt" ]; then
-  sed -i 's/[[:space:]]*console=ttyAMA0,[0-9]\\+//g; s/[[:space:]]*console=serial0,[0-9]\\+//g' "${BOOT_DIR}/cmdline.txt"
+  sed -i -E 's/[[:space:]]*console=(ttyAMA0|serial0),[0-9]+//g' "${BOOT_DIR}/cmdline.txt"
 fi
 CHROOT_EOF
 

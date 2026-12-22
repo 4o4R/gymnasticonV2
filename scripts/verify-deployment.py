@@ -61,6 +61,38 @@ class DeploymentChecks(unittest.TestCase):
         source = 'set -e\non_chroot() { bash -e; }\n' + STAGE.read_text()
         return self.run_shell(source)
 
+    def run_installer_checkout(self, app_dir, pull_exit=0):
+        source = INSTALLER.read_text().split("# Ensure we are not executing", 1)[0]
+        self.stub("git", 'echo "git $*" >> "$DEPLOY_LOG"\n'
+                          'if [ "$1" = "clone" ]; then mkdir -p "$3/.git"; fi\n'
+                          'if [ "$1" = "-C" ]; then exit "${GIT_PULL_EXIT:-0}"; fi')
+        self.env["GIT_PULL_EXIT"] = str(pull_exit)
+        return self.run_shell(source + f'\nsynchronize_app_checkout "{app_dir}"\n')
+
+    def test_installer_reuses_existing_checkout_when_update_fails(self):
+        app = self.root / "opt/gymnasticon"
+        (app / ".git").mkdir(parents=True)
+        (app / "marker").write_text("keep me")
+        result = self.run_installer_checkout(app, pull_exit=1)
+        self.assert_ok(result)
+        self.assertTrue((app / "marker").exists(), "failed git pull must not remove the checkout")
+        self.assertIn("git -C " + str(app) + " pull --ff-only", self.actions())
+
+    def test_installer_clones_only_when_checkout_is_absent(self):
+        app = self.root / "opt/gymnasticon"
+        result = self.run_installer_checkout(app)
+        self.assert_ok(result)
+        self.assertTrue((app / ".git").exists())
+        self.assertTrue(any(line.startswith("git clone ") and line.endswith(str(app)) for line in self.actions()))
+
+    def test_installer_rejects_non_git_directory_without_deleting_it(self):
+        app = self.root / "opt/gymnasticon"
+        app.mkdir(parents=True)
+        (app / "marker").write_text("keep me")
+        result = self.run_installer_checkout(app)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertTrue((app / "marker").exists(), "non-git directory must be preserved")
+
     def run_installer_mirror_setup(self, installer=INSTALLER):
         # The remaining installer intentionally stops services and installs the
         # app. Execute its actual prerequisite functions without that entrypoint.
@@ -187,6 +219,29 @@ class DeploymentChecks(unittest.TestCase):
         self.assertEqual(self.actions(), ["overlay", "systemctl disable lockrootfs",
                                          "systemctl enable bootfs-ro", "reboot"])
 
+
+    def test_image_configs_ship_without_default_credentials(self):
+        for name in ("config", "config.bookworm", "config.buster"):
+            text = (REPO / "deploy/pi-sdcard" / name).read_text()
+            self.assertNotIn("FIRST_USER_PASS=raspberry", text, name)
+            self.assertNotIn("FIRST_USER_PASS=", text, name)
+            self.assertRegex(text, r"(?m)^ENABLE_SSH=0$", name)
+
+    def test_image_stage_disables_autologin_and_ssh_until_bootfs_opt_in(self):
+        stage = INSTALL_STAGE.read_text()
+        self.assertNotIn("--autologin", stage)
+        self.assertNotIn("getty@tty1.service.d/override.conf >", stage)
+        self.assertIn("gymnasticon-ssh-setup.service", stage)
+        self.assertIn("usermod -p '!' root", stage)
+        self.assertIn("--production", stage)
+        self.assertNotIn("--omit=dev", stage)
+
+    def test_image_stage_fixes_console_and_firmware_paths(self):
+        stage = INSTALL_STAGE.read_text()
+        self.assertIn("console=(ttyAMA0|serial0)", stage)
+        self.assertNotIn('FW_SRC="/lib/firmware/brcm/BCM43430A1.hcd"', stage)
+        self.assertIn('FW_SRC="${ROOTFS_DIR}/lib/firmware/brcm/${FW_NAME}"', stage)
+        self.assertIn("dtoverlay", stage)
 
     def test_service_unit_does_not_wait_for_the_network(self):
         settings = [line for line in SERVICE_UNIT.read_text().splitlines()

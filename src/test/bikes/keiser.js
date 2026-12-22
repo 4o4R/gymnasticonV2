@@ -8,6 +8,7 @@ import {
   createKeiserPeripheralFilter,
   createKeiserSpeedEstimator,
   equipmentIdFromAdvertisement,
+  matchesKeiserName,
   normalizeEquipmentId,
 } from '../../bikes/keiser.js';
 
@@ -167,62 +168,6 @@ test('bikeVersion() Tests Keiser bike version (5.12)', t => {
   t.equal(timeout, 30, 'Timeout: 30 seconds');
 });
 
-test('KeiserBikeClient.startScanWithFallback() uses normal noble scan when available', async t => {
-  t.plan(1);
-  const noble = {
-    startScanningAsync: async () => {},
-    _bindings: {
-      startScanning: () => {
-        throw new Error('bindings path should not run');
-      }
-    }
-  };
-  const client = new KeiserBikeClient(noble);
-  await client.startScanWithFallback(null, true);
-  t.pass('scan started via noble');
-});
-
-test('KeiserBikeClient.startScanWithFallback() falls back on unknown state', async t => {
-  t.plan(3);
-  let called = false;
-  const noble = {
-    _discoveredPeripheralUUids: ['old'],
-    _allowDuplicates: false,
-    startScanningAsync: async () => {
-      throw new Error('Could not start scanning, state is unknown (not poweredOn)');
-    },
-    _bindings: {
-      startScanning: (serviceUuids, allowDuplicates) => {
-        called = true;
-        t.equal(serviceUuids, null, 'passes service UUIDs through');
-        t.equal(allowDuplicates, true, 'passes duplicate setting through');
-      }
-    }
-  };
-  const client = new KeiserBikeClient(noble);
-  await client.startScanWithFallback(null, true);
-  t.equal(called, true, 'bindings fallback started scan');
-});
-
-test('KeiserBikeClient.startScanWithFallback() rethrows non-state errors', async t => {
-  t.plan(1);
-  const noble = {
-    startScanningAsync: async () => {
-      throw new Error('Permission denied');
-    },
-    _bindings: {
-      startScanning: () => {}
-    }
-  };
-  const client = new KeiserBikeClient(noble);
-  try {
-    await client.startScanWithFallback(null, true);
-    t.fail('expected error');
-  } catch (error) {
-    t.equal(String(error.message), 'Permission denied', 'non-state scan errors are preserved');
-  }
-});
-
 test('parse() accepts the documented realtime data-type range 128..227', t => {
   t.plan(4);
   const lower = parse(frameWithDataType(128));
@@ -250,13 +195,50 @@ test('createKeiserPeripheralFilter() accepts only the configured console address
 });
 
 test('createKeiserPeripheralFilter() keeps the name heuristics when no address is configured', t => {
-  t.plan(3);
+  t.plan(5);
   const filter = createKeiserPeripheralFilter();
   t.ok(filter(fakeConsole({address: 'C0:FF:EE:00:00:02'})), 'matches the advertised Keiser name');
   t.ok(filter({address: 'C0:FF:EE:00:00:03', advertisement: {localName: '', manufacturerData: Buffer.from(KEISER_DATA_HEX, 'hex')}}),
-    'matches the Keiser magic payload when the name is missing');
+    'matches the Keiser payload when the name is missing');
   t.notOk(filter({address: 'C0:FF:EE:00:00:04', advertisement: {localName: 'Other', manufacturerData: Buffer.from('ffff', 'hex')}}),
     'still rejects unrelated devices');
+  t.notOk(filter({address: 'C0:FF:EE:00:00:05', advertisement: {localName: 'LE_WH-1000XM3'}}),
+    'rejects headphones whose name ends in M3');
+  t.notOk(filter({
+    address: 'C0:FF:EE:00:00:06',
+    advertisement: {
+      localName: '',
+      // Old matcher accepted a bare 0x03 prefix and parsed this as 30566 W.
+      manufacturerData: Buffer.from('0300010200010000000066770000000000000000', 'hex'),
+    },
+  }), 'rejects non-Keiser payloads that start with 0x03');
+});
+
+test('matchesKeiserName() anchors real Keiser names and validates payload structure', t => {
+  t.plan(14);
+  t.ok(matchesKeiserName(fakeConsole({address: 'C0:FF:EE:00:00:10', name: 'M3i'})), 'accepts M3i with a real payload');
+  t.ok(matchesKeiserName({advertisement: {localName: 'M3'}}), 'accepts M3 without manufacturer data');
+  t.ok(matchesKeiserName({advertisement: {localName: 'M3i-TBT'}}), 'accepts M3i-TBT');
+  t.ok(matchesKeiserName({advertisement: {localName: 'M3i-TBT#123'}}), 'accepts M3i-TBT with a console suffix');
+  t.ok(matchesKeiserName({advertisement: {localName: 'M3iX#123'}}), 'accepts M3iX with a console suffix');
+  t.ok(matchesKeiserName({advertisement: {localName: 'Keiser M3i'}}), 'accepts a Keiser-prefixed name');
+  t.ok(matchesKeiserName({advertisement: {localName: '', manufacturerData: Buffer.from(KEISER_DATA_HEX, 'hex')}}),
+    'accepts a valid Keiser payload without a local name');
+  t.notOk(matchesKeiserName({advertisement: {localName: 'LE_WH-1000XM3'}}), 'rejects Sony headphones ending in M3');
+  t.notOk(matchesKeiserName({advertisement: {localName: 'XM3 Buds'}}), 'rejects unrelated names containing M3');
+  t.notOk(matchesKeiserName({advertisement: {localName: 'M3 headphones'}}), 'rejects unrelated names prefixed with M3');
+  t.notOk(matchesKeiserName({
+    advertisement: {localName: 'M3i', manufacturerData: Buffer.from('0300010200010000000066770000000000000000', 'hex')},
+  }), 'rejects non-Keiser manufacturer data even when the name looks Keiser-like');
+  t.notOk(matchesKeiserName({
+    advertisement: {localName: '', manufacturerData: Buffer.from('0201063000ff3803460573000d0004270100ff', 'hex')},
+  }), 'rejects Keiser-like headers with an out-of-range equipment ID');
+  t.notOk(matchesKeiserName({
+    advertisement: {localName: '', manufacturerData: Buffer.from('0201063064003803460573000d00042701000a', 'hex')},
+  }), 'rejects an undefined data type byte');
+  t.notOk(matchesKeiserName({
+    advertisement: {localName: '', manufacturerData: Buffer.from('0201063000', 'hex')},
+  }), 'rejects a header-only payload without telemetry');
 });
 
 test('KeiserBikeClient.isMatchingPeripheral() ignores other consoles when an address is configured', t => {
@@ -429,8 +411,8 @@ test('KeiserBikeClient falls back to the captured payload signature when no equi
 });
 
 
-test('createKeiserSpeedEstimator() computes and holds speed across distance increments', t => {
-  t.plan(4);
+test('createKeiserSpeedEstimator() computes and holds speed after two observed distance changes', t => {
+  t.plan(6);
   let time = 0;
   const estimator = createKeiserSpeedEstimator({now: () => time});
   t.equal(
@@ -441,30 +423,73 @@ test('createKeiserSpeedEstimator() computes and holds speed across distance incr
   time = 10;
   t.equal(
     estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80}),
-    10,
-    '+100 m over 10 s is 10 m/s'
+    undefined,
+    'first change only anchors the transition interval'
   );
   time = 15;
   t.equal(
     estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80}),
-    10,
-    'held between distance increments'
+    undefined,
+    'nothing is held before the first full interval is known'
   );
   time = 20;
   t.equal(
     estimator.update({distanceMeters: 300, distanceUnit: 'km', cadence: 80}),
     10,
+    'two transitions 10 s apart at +100 m gives 10 m/s'
+  );
+  time = 25;
+  t.equal(
+    estimator.update({distanceMeters: 300, distanceUnit: 'km', cadence: 80}),
+    10,
+    'held between distance increments'
+  );
+  time = 30;
+  t.equal(
+    estimator.update({distanceMeters: 400, distanceUnit: 'km', cadence: 80}),
+    10,
     'next matching increment keeps the same speed'
   );
 });
 
+test('createKeiserSpeedEstimator() does not inflate the first speed when connecting mid-interval at 8 m/s', t => {
+  t.plan(5);
+  let time = 0;
+  const estimator = createKeiserSpeedEstimator({now: () => time});
+  // True bike: 8 m/s with 0.1 km steps => a distance change every 12.5 s.
+  // Connect 3.5 s before the next change (the worst real-world baseline case).
+  time = 9.0;
+  t.equal(
+    estimator.update({distanceMeters: 0, distanceUnit: 'km', cadence: 80}),
+    undefined,
+    'mid-interval first observation is only a baseline'
+  );
+  time = 12.5;
+  t.equal(
+    estimator.update({distanceMeters: 100, distanceUnit: 'km', cadence: 80}),
+    undefined,
+    'the truncated first partial interval is not reported as speed'
+  );
+  time = 25.0;
+  const firstReported = estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80});
+  t.ok(firstReported >= 7 && firstReported <= 9,
+    `a full 12.5 s interval reports about 8 m/s (got ${firstReported})`);
+  t.notOk(firstReported > 10, 'no 4x inflated first speed');
+  time = 30.0;
+  t.equal(
+    estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80}),
+    firstReported,
+    'speed stays held until the next increment'
+  );
+});
+
 test('createKeiserSpeedEstimator() resets on distance decrease and unit change', t => {
-  t.plan(6);
+  t.plan(9);
   let time = 0;
   const estimator = createKeiserSpeedEstimator({now: () => time});
   estimator.update({distanceMeters: 100, distanceUnit: 'km', cadence: 80});
   time = 10;
-  estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80});
+  estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80}); // anchor
   time = 20;
   t.equal(
     estimator.update({distanceMeters: 50, distanceUnit: 'km', cadence: 80}),
@@ -474,101 +499,141 @@ test('createKeiserSpeedEstimator() resets on distance decrease and unit change',
   time = 30;
   t.equal(
     estimator.update({distanceMeters: 150, distanceUnit: 'km', cadence: 80}),
-    10,
-    'speed resumes after the new baseline'
+    undefined,
+    'first change after a decrease anchors the new interval'
   );
   time = 40;
   t.equal(
-    estimator.update({distanceMeters: 250, distanceUnit: 'mi', cadence: 80}),
-    undefined,
-    'unit change resets the baseline'
+    estimator.update({distanceMeters: 250, distanceUnit: 'km', cadence: 80}),
+    10,
+    'speed resumes after a full new interval'
   );
   time = 50;
   t.equal(
     estimator.update({distanceMeters: 350, distanceUnit: 'mi', cadence: 80}),
-    10,
-    'speed resumes in the new unit'
+    undefined,
+    'unit change resets the baseline'
   );
-  estimator.reset();
   time = 60;
   t.equal(
     estimator.update({distanceMeters: 450, distanceUnit: 'mi', cadence: 80}),
     undefined,
-    'reset() clears the baseline'
+    'first change in the new unit anchors the baseline'
   );
   time = 70;
   t.equal(
     estimator.update({distanceMeters: 550, distanceUnit: 'mi', cadence: 80}),
+    10,
+    'speed resumes in the new unit'
+  );
+  estimator.reset();
+  time = 80;
+  t.equal(
+    estimator.update({distanceMeters: 650, distanceUnit: 'mi', cadence: 80}),
+    undefined,
+    'reset() clears the baseline'
+  );
+  time = 90;
+  t.equal(
+    estimator.update({distanceMeters: 750, distanceUnit: 'mi', cadence: 80}),
+    undefined,
+    'fresh baseline needs a full interval too'
+  );
+  time = 100;
+  t.equal(
+    estimator.update({distanceMeters: 850, distanceUnit: 'mi', cadence: 80}),
     10,
     'fresh baseline works after reset()'
   );
 });
 
 test('createKeiserSpeedEstimator() returns 0 and resets when cadence stops', t => {
-  t.plan(5);
+  t.plan(7);
   let time = 0;
   const estimator = createKeiserSpeedEstimator({now: () => time});
   estimator.update({distanceMeters: 100, distanceUnit: 'km', cadence: 80});
   time = 10;
-  estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80});
-  time = 11;
+  estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 80}); // anchor
+  time = 20;
+  estimator.update({distanceMeters: 300, distanceUnit: 'km', cadence: 80}); // 10 m/s
+  time = 21;
   t.equal(
-    estimator.update({distanceMeters: 200, distanceUnit: 'km', cadence: 0}),
+    estimator.update({distanceMeters: 300, distanceUnit: 'km', cadence: 0}),
     0,
     'zero cadence reports 0'
   );
-  time = 12;
-  t.equal(
-    estimator.update({distanceMeters: 300, distanceUnit: 'km', cadence: 80}),
-    undefined,
-    'cadence stop clears the baseline'
-  );
-  time = 13;
-  t.equal(
-    estimator.update({distanceMeters: 300, distanceUnit: 'km', cadence: Number.NaN}),
-    0,
-    'non-finite cadence reports 0'
-  );
-  time = 14;
+  time = 22;
   t.equal(
     estimator.update({distanceMeters: 400, distanceUnit: 'km', cadence: 80}),
     undefined,
-    'baseline re-established after non-finite cadence'
+    'cadence stop clears the baseline'
   );
-  time = 24;
+  time = 23;
+  t.equal(
+    estimator.update({distanceMeters: 400, distanceUnit: 'km', cadence: Number.NaN}),
+    0,
+    'non-finite cadence reports 0'
+  );
+  time = 34;
   t.equal(
     estimator.update({distanceMeters: 500, distanceUnit: 'km', cadence: 80}),
-    10,
-    'speed resumes once cadence returns'
+    undefined,
+    'a new baseline is established once cadence returns'
+  );
+  time = 44;
+  t.equal(
+    estimator.update({distanceMeters: 600, distanceUnit: 'km', cadence: 80}),
+    undefined,
+    'the first transition after resuming only anchors the interval'
+  );
+  time = 56;
+  t.equal(
+    estimator.update({distanceMeters: 700, distanceUnit: 'km', cadence: 80}),
+    100 / 12,
+    'resumed speed uses the full 12 s interval'
+  );
+  time = 57;
+  t.equal(
+    estimator.update({distanceMeters: 700, distanceUnit: 'km', cadence: 0}),
+    0,
+    'a second stop clears speed again'
   );
 });
 
 test('createKeiserSpeedEstimator() ignores implausible speed and resets the baseline', t => {
-  t.plan(3);
+  t.plan(4);
   let time = 0;
   const estimator = createKeiserSpeedEstimator({now: () => time});
   estimator.update({distanceMeters: 0, distanceUnit: 'km', cadence: 80});
   time = 10;
-  t.equal(
-    estimator.update({distanceMeters: 1000, distanceUnit: 'km', cadence: 80}),
-    undefined,
-    '100 m/s is implausible'
-  );
-  time = 15;
-  t.equal(
-    estimator.update({distanceMeters: 1000, distanceUnit: 'km', cadence: 80}),
-    undefined,
-    'no stale speed is held after an implausible delta'
-  );
+  estimator.update({distanceMeters: 100, distanceUnit: 'km', cadence: 80}); // anchor
   time = 20;
   t.equal(
     estimator.update({distanceMeters: 1100, distanceUnit: 'km', cadence: 80}),
+    undefined,
+    '100 m/s is implausible'
+  );
+  time = 25;
+  t.equal(
+    estimator.update({distanceMeters: 1100, distanceUnit: 'km', cadence: 80}),
+    undefined,
+    'no stale speed is held after an implausible delta'
+  );
+  time = 30;
+  t.equal(
+    estimator.update({distanceMeters: 1200, distanceUnit: 'km', cadence: 80}),
     10,
     'valid delta after the reset baseline'
   );
+  time = 40;
+  t.equal(
+    estimator.update({distanceMeters: 1300, distanceUnit: 'km', cadence: 80}),
+    10,
+    'subsequent intervals remain valid'
+  );
 });
 
-test('KeiserBikeClient emits parsed extras and derived speed', async t => {
+test('KeiserBikeClient emits parsed extras, diagnostics, and derived speed', async t => {
   const address = 'c0:ff:ee:00:00:01';
   const noble = new EventEmitter();
   noble.state = 'poweredOn';
@@ -578,7 +643,12 @@ test('KeiserBikeClient emits parsed extras and derived speed', async t => {
   };
   noble.stopScanning = () => {};
   let time = 1000;
-  const client = new KeiserBikeClient(noble, {address, now: () => time});
+  const logs = [];
+  const client = new KeiserBikeClient(noble, {
+    address,
+    now: () => time,
+    logger: {log: (line) => logs.push(line), warn() {}, error() {}},
+  });
   await client.connect();
   const stats = [];
   client.on('stats', (value) => stats.push(value));
@@ -586,13 +656,27 @@ test('KeiserBikeClient emits parsed extras and derived speed', async t => {
   client.onReceive(adWithFrame(frameWithDistance(1, {metric: true}), address));
   time = 1010;
   client.onReceive(adWithFrame(frameWithDistance(2, {metric: true}), address));
-  t.equal(stats.length, 2, 'both advertisements emitted stats');
+  time = 1020;
+  client.onReceive(adWithFrame(frameWithDistance(3, {metric: true}), address));
+  t.equal(stats.length, 3, 'all advertisements emitted stats');
   t.equal(stats[0].heartRate, 135, 'extra fields survive the dropout filter');
+  t.equal(stats[0].calories, 13, 'calories exposed in stats');
+  t.equal(stats[0].durationSeconds, 279, 'duration exposed in stats');
+  t.equal(stats[0].equipmentId, DOCUMENTED_EQUIPMENT_ID, 'equipment ID exposed in stats');
   t.equal(stats[0].speed, undefined, 'first distance sample has no speed yet');
   t.equal(stats[1].heartRate, 135, 'heart rate still present');
   t.equal(stats[1].distanceUnit, 'km', 'distance unit preserved');
   t.equal(stats[1].gear, 10, 'gear preserved');
-  t.equal(stats[1].speed, 10, 'speed derived from the distance increment');
+  t.equal(stats[1].speed, undefined, 'first distance transition only anchors the interval');
+  t.equal(stats[2].speed, 10, 'speed derived from two full distance increments');
+  const diagnostics = client.diagnostics;
+  t.equal(diagnostics.heartRate, 135, 'diagnostics exposes heart rate');
+  t.equal(diagnostics.gear, 10, 'diagnostics exposes gear');
+  t.equal(diagnostics.calories, 13, 'diagnostics exposes calories');
+  t.equal(diagnostics.durationSeconds, 279, 'diagnostics exposes duration');
+  t.ok(logs.some(line => line.includes('heartRate=135') && line.includes('gear=10') &&
+    line.includes('calories=13') && line.includes('duration=279s')),
+    'extras are logged for diagnostics');
   await client.disconnect();
   t.end();
 });
@@ -627,5 +711,157 @@ test('Keiser holds the shared scan so accessory cleanup cannot stop reception', 
   await client.disconnect();
   t.equal(coordinator.has(client.scanTag), false, 'disconnect drops the scan claim');
   t.equal(stops, 1, 'the last owner stops the shared scan once');
+  t.end();
+});
+
+function createScanningNoble() {
+  const noble = new EventEmitter();
+  noble.state = 'poweredOn';
+  noble.scanning = false;
+  noble.scanStarts = 0;
+  noble.scanStops = 0;
+  noble.startScanningAsync = async () => {
+    if (noble.scanning) throw new Error('scan already in progress');
+    noble.scanning = true;
+    noble.scanStarts += 1;
+  };
+  noble.stopScanning = () => {
+    noble.scanning = false;
+    noble.scanStops += 1;
+  };
+  return noble;
+}
+
+const silentKeiserLogger = {log() {}, warn() {}, error() {}};
+
+test('KeiserBikeClient.disconnect() cancels a connect that is still scanning', async t => {
+  const address = 'c0:ff:ee:00:00:21';
+  const consoleAd = fakeConsole({address});
+  const noble = createScanningNoble();
+  const coordinator = new ScanCoordinator(noble, {logger: silentKeiserLogger});
+  const client = new KeiserBikeClient(noble, {
+    address,
+    scanCoordinator: coordinator,
+    logger: silentKeiserLogger,
+  });
+  const connecting = client.connect();
+  await new Promise(resolve => setImmediate(resolve));
+  t.equal(client.state, 'connecting', 'connect is waiting for a matching advertisement');
+  t.ok(coordinator.has(client.scanTag), 'the pending connect holds the shared scan');
+
+  const disconnecting = client.disconnect();
+  const outcome = await connecting.then(() => null, error => error);
+  await disconnecting;
+  t.match(outcome?.message, /cancelled/, 'the cancelled connect rejects');
+  t.equal(client.state, 'disconnected', 'the client ends disconnected');
+  t.equal(coordinator.holderCount, 0, 'the scan claim is released');
+
+  let stats = 0;
+  client.on('stats', () => stats++);
+  noble.emit('discover', consoleAd);
+  await new Promise(resolve => setImmediate(resolve));
+  t.equal(stats, 0, 'a cancelled connect never emits stats');
+  t.equal(client.state, 'disconnected', 'a late advertisement cannot revive the connection');
+  t.equal(coordinator.holderCount, 0, 'a cancelled connect does not re-take the scan claim');
+
+  const second = client.connect();
+  await new Promise(resolve => setImmediate(resolve));
+  t.ok(coordinator.has(client.scanTag), 'a new connect can claim the scan again');
+  const cancelSecond = client.disconnect();
+  await second.catch(() => {});
+  await cancelSecond;
+  t.equal(coordinator.holderCount, 0, 'the second cancelled connect also cleans up');
+  t.end();
+});
+
+test('Keiser beacons keep arriving after an unexpected noble scanStop (coordinator repair)', async t => {
+  const address = 'c0:ff:ee:00:00:22';
+  const consoleAd = fakeConsole({address});
+  const noble = createScanningNoble();
+  const coordinator = new ScanCoordinator(noble, {logger: silentKeiserLogger});
+  const client = new KeiserBikeClient(noble, {
+    address,
+    scanCoordinator: coordinator,
+    peripheral: consoleAd,
+    logger: silentKeiserLogger,
+  });
+  await client.connect();
+  t.equal(noble.scanStarts, 1, 'connect started one native scan');
+  t.equal(coordinator.isScanning, true, 'the coordinator owns the scan');
+
+  // Simulate noble/bleno stopping the radio behind the coordinator's back.
+  noble.scanning = false;
+  noble.emit('scanStop');
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+
+  t.equal(noble.scanStarts, 2, 'the coordinator restarted the stopped scan');
+  t.equal(coordinator.isScanning, true, 'the coordinator reports an active scan again');
+  t.ok(coordinator.has(client.scanTag), 'the ride still owns its scan claim');
+
+  let received = 0;
+  client.on('stats', () => received++);
+  noble.emit('discover', consoleAd);
+  t.equal(received, 1, 'beacon reception continues without waiting for the 60 s timeout');
+  await client.disconnect();
+  t.equal(coordinator.holderCount, 0, 'disconnect releases the repaired scan');
+  t.equal(noble.scanStops, 1, 'the intentional disconnect stops the scan once');
+  t.end();
+});
+
+test('KeiserBikeClient respects bikeDisconnectTimeout and disables the timer for 0', async t => {
+  const address = 'c0:ff:ee:00:00:23';
+  const consoleAd = fakeConsole({address});
+
+  const nobleDisabled = createScanningNoble();
+  const disabled = new KeiserBikeClient(nobleDisabled, {
+    address,
+    peripheral: consoleAd,
+    bikeDisconnectTimeout: 0,
+    scanCoordinator: new ScanCoordinator(nobleDisabled, {logger: silentKeiserLogger}),
+    logger: silentKeiserLogger,
+  });
+  t.equal(disabled.bikeDisconnectTimeout, 0, '0 disables the configured timeout');
+  await disabled.connect();
+  t.equal(disabled.bikeTimeout, null, 'no internal bike timeout is armed when disabled');
+  await disabled.disconnect();
+
+  const nobleTimed = createScanningNoble();
+  const timed = new KeiserBikeClient(nobleTimed, {
+    address,
+    peripheral: fakeConsole({address}),
+    bikeDisconnectTimeout: 0.03,
+    scanCoordinator: new ScanCoordinator(nobleTimed, {logger: silentKeiserLogger}),
+    logger: silentKeiserLogger,
+  });
+  let disconnects = 0;
+  timed.on('disconnect', () => disconnects++);
+  await timed.connect();
+  t.equal(timed.bikeTimeout?.interval, 0.03, 'the Keiser timeout uses the configured value');
+  await new Promise(resolve => setTimeout(resolve, 80));
+  t.equal(timed.state, 'disconnected', 'the configured timeout disconnects the silent bike');
+  t.equal(disconnects, 1, 'disconnect is emitted once');
+
+  const defaultClient = new KeiserBikeClient(createScanningNoble(), {logger: silentKeiserLogger});
+  t.equal(defaultClient.bikeDisconnectTimeout, 60, 'the standalone default remains 60 s');
+  t.end();
+});
+
+test('Keiser stats timeout does not emit synthetic zero stats that reset app freshness', async t => {
+  const address = 'c0:ff:ee:00:00:24';
+  const noble = createScanningNoble();
+  const client = new KeiserBikeClient(noble, {
+    address,
+    peripheral: fakeConsole({address}),
+    scanCoordinator: new ScanCoordinator(noble, {logger: silentKeiserLogger}),
+    logger: silentKeiserLogger,
+  });
+  await client.connect();
+  let stats = 0;
+  client.on('stats', () => stats++);
+  await client.onStatsTimeout();
+  t.equal(stats, 0, 'silence is left to the app bikeReceiveTimeout/bikeDisconnectTimeout timers');
+  t.equal(client.state, 'connected', 'the beacon connection stays open while the app judges freshness');
+  await client.disconnect();
   t.end();
 });

@@ -121,19 +121,55 @@ test('slow CSC pedaling gets two crank periods before being treated as stopped',
   t.end();
 });
 
-test('IC8 publishes each self-contained FTMS notification immediately', t => {
+test('IC8 merges split FTMS notifications so power and cadence never blank', t => {
   const client = createClient();
   const stats = [];
   client.on('stats', value => stats.push(value));
-  client.onIndoorBikeData(Buffer.from('4500a000c800', 'hex'));
-  t.equal(stats.length, 1, 'speed-absent notification emits immediately');
-  t.equal(stats[0].power, 200, 'power decoded');
-  t.equal(stats[0].cadence, 80, 'cadence decoded');
-  t.equal(stats[0].speed, undefined, 'absent speed is not invented');
+  // Split capture shape: bit0=1 fragment (cadence 80, power 200, no speed)
+  // then bit0=0 completion (19.40 km/h). The old immediate parser produced
+  // power 200,0,200,0 on this stream.
+  const fragment = Buffer.from('4500a000c800', 'hex');
+  const completion = Buffer.from('00009407', 'hex');
+  for (let i = 0; i < 3; i += 1) {
+    client.onIndoorBikeData(fragment);
+    client.onIndoorBikeData(completion);
+  }
+  t.equal(stats.length, 3, 'one merged record per split pair');
+  t.equal(stats.every(s => s.power === 200), true, 'power never blanks');
+  t.equal(stats.every(s => s.cadence === 80), true, 'cadence never blanks');
+  t.ok(Math.abs(stats[0].speed - (1940 / 100) * (1000 / 3600)) < 1e-9, 'speed decoded from the completion');
+  t.end();
+});
 
+test('IC8 keeps native power/cadence when an alternating frame omits the field', t => {
+  let now = 0;
+  const client = new Ic8BikeClient({noble: {}, now: () => now});
+  const stats = [];
+  client.on('stats', value => stats.push(value));
+  // First notification carries cadence/power with speed 0 (flags 0x0044).
+  const complete = indoorBikeFrame({cadenceRpm: 80, powerWatts: 200, withSpeed: false});
+  client.onIndoorBikeData(complete);
+  t.equal(stats[stats.length - 1].power, 200, 'power decoded');
+  // A speed-only complete record arrives before the next powered record.
   client.onIndoorBikeData(Buffer.from('0000100e', 'hex'));
-  t.equal(stats.length, 2, 'speed-only notification emits its own record');
-  t.ok(Math.abs(stats[1].speed - 10) < 1e-9, 'speed decoded');
+  t.equal(stats[stats.length - 1].power, 200, 'power persists across a frame that omits it');
+  t.equal(stats[stats.length - 1].cadence, 80, 'cadence persists across a frame that omits it');
+  t.ok(Math.abs(stats[stats.length - 1].speed - 10) < 1e-9, 'speed from the current frame');
+  t.end();
+});
+
+test('IC8 expires native FTMS power/cadence after 10 seconds without them', t => {
+  let now = 0;
+  const client = new Ic8BikeClient({noble: {}, now: () => now});
+  const stats = [];
+  client.on('stats', value => stats.push(value));
+  client.onIndoorBikeData(indoorBikeFrame({cadenceRpm: 80, powerWatts: 200}));
+  t.equal(stats[stats.length - 1].power, 200, 'native power initially decoded');
+  now = 11000;
+  client.onIndoorBikeData(Buffer.from('0000100e', 'hex'));
+  const latest = stats[stats.length - 1];
+  t.equal(latest.power, 0, 'stale native power expires to 0');
+  t.equal(latest.cadence, 0, 'stale native cadence expires to 0');
   t.end();
 });
 
@@ -349,6 +385,48 @@ test('IC8 connect() rejects with the existing error when neither CSC nor FTMS is
   } catch (error) {
     t.match(error.message, /CSC Measurement characteristic not found/, 'keeps the reported error message');
   }
+  t.ok(harness.disconnectCalls >= 1, 'physical link released after failed connect');
+  t.equal(harness.peripheral.state, 'disconnected', 'peripheral disconnected');
+  t.equal(client.device, null, 'client dropped the peripheral');
+  t.equal(client.state.watts, 0, 'runtime state cleared');
+  t.end();
+});
+
+test('IC8 connect() releases the link when every subscription fails or discovery errors', async t => {
+  const noSource = createBleHarness({csc: true, ftms: true, cscSubscribeFails: true, ftmsSubscribeFails: true});
+  const noSourceClient = new Ic8BikeClient({noble: noSource.noble, log: silentLog});
+  await noSourceClient.connect().then(() => t.fail('connect should fail'), error => {
+    t.match(error.message, /Unable to subscribe to any IC8 measurement characteristic/, 'subscription failure surfaced');
+  });
+  t.ok(noSource.disconnectCalls >= 1, 'link released after subscriptions failed');
+  t.equal(noSource.peripheral.state, 'disconnected', 'peripheral disconnected');
+  t.equal(noSourceClient.device, null, 'device reference cleared');
+
+  const badDiscovery = createBleHarness({discoverFails: true});
+  const badDiscoveryClient = new Ic8BikeClient({noble: badDiscovery.noble, log: silentLog});
+  await badDiscoveryClient.connect().then(() => t.fail('connect should fail'), error => {
+    t.match(error.message, /GATT discovery failed/, 'discovery error surfaced');
+  });
+  t.ok(badDiscovery.disconnectCalls >= 1, 'link released after GATT discovery error');
+  t.equal(badDiscovery.peripheral.state, 'disconnected', 'peripheral disconnected');
+  t.equal(badDiscoveryClient.device, null, 'device reference cleared');
+  t.end();
+});
+
+test('IC8 disconnect() cancels a connect stuck in GATT discovery and releases the link', async t => {
+  const harness = createBleHarness({discoverHangs: true});
+  const client = new Ic8BikeClient({noble: harness.noble, log: silentLog});
+  const pending = client.connect();
+  await new Promise(r => setTimeout(r, 10));
+  await client.disconnect();
+  const outcome = await Promise.race([
+    pending.then(() => 'resolved', error => error.message),
+    new Promise(r => setTimeout(() => r('hung'), 200)),
+  ]);
+  t.match(outcome, /cancelled/, 'connect rejects when cancelled');
+  t.ok(harness.disconnectCalls >= 1, 'physical link released');
+  t.equal(harness.peripheral.state, 'disconnected', 'peripheral disconnected');
+  t.equal(client.device, null, 'device reference cleared');
   t.end();
 });
 
@@ -422,10 +500,12 @@ function createBleHarness({
   ftmsSubscribeFails = false,
   cscSubscribeFails = false,
   resistanceSubscribeFails = false,
+  discoverFails = false,
+  discoverHangs = false,
 } = {}) {
   const noble = new EventEmitter();
   noble.state = 'poweredOn';
-  const harness = {noble, scannedUuids: undefined};
+  const harness = {noble, scannedUuids: undefined, disconnectCalls: 0};
   noble.startScanningAsync = async (uuids) => { harness.scannedUuids = uuids; };
   noble.stopScanningAsync = async () => {};
   noble.stopScanning = () => {};
@@ -447,10 +527,19 @@ function createBleHarness({
 
   const peripheral = new EventEmitter();
   peripheral.address = 'aa:bb:cc:dd:ee:ff';
+  peripheral.state = 'disconnected';
   peripheral.advertisement = {localName: 'IC8', serviceUuids: []};
-  peripheral.connectAsync = async () => {};
-  peripheral.disconnectAsync = async () => peripheral.emit('disconnect');
-  peripheral.discoverSomeServicesAndCharacteristicsAsync = async () => ({characteristics});
+  peripheral.connectAsync = async () => { peripheral.state = 'connected'; };
+  peripheral.disconnectAsync = async () => {
+    harness.disconnectCalls += 1;
+    peripheral.state = 'disconnected';
+    peripheral.emit('disconnect');
+  };
+  peripheral.discoverSomeServicesAndCharacteristicsAsync = () => {
+    if (discoverHangs) return new Promise(() => {});
+    if (discoverFails) return Promise.reject(new Error('GATT discovery failed'));
+    return Promise.resolve({characteristics});
+  };
 
   setTimeout(() => noble.emit('discover', peripheral), 0);
   return Object.assign(harness, {peripheral, characteristics}, handles);

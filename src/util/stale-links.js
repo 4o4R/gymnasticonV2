@@ -1,5 +1,6 @@
 import {execFileSync} from 'child_process';
 import {monotonicMs} from './time.js';
+import {normalizeAdapterName} from './adapter-id.js';
 
 // A link to the bike that noble no longer tracks is never closed by anyone: the bike stays
 // connected, stops advertising, and every later scan for it comes back empty. This happens when
@@ -34,23 +35,46 @@ async function waitUntil(predicate, timeoutMs) {
   return true;
 }
 
+function nobleAdapterName(noble) {
+  // noble instances remember the adapter they were bound to; fall back to the
+  // ambient env only for legacy callers that did not go through initializeBluetooth.
+  const stashed = normalizeAdapterName(noble?.__gymnasticonAdapterId);
+  if (stashed) {
+    return stashed;
+  }
+  const env = process.env.NOBLE_HCI_DEVICE_ID;
+  if (env !== undefined && env !== null && String(env).trim() !== '') {
+    return normalizeAdapterName(env);
+  }
+  return null;
+}
+
 /**
  * Disconnect central links on `adapter` that none of `nobles` tracks (the app's own bike and
- * sensor links are left alone). Resolves to the number of links released.
+ * sensor links are left alone). Connection handles are per-controller, so only noble
+ * instances bound to the same adapter may protect a handle or supply the HCI binding.
+ * Resolves to the number of links released.
  */
 export async function releaseUntrackedLinks(nobles, adapter = 'hci0', {list = listCentralLinks, timeoutMs = RELEASE_TIMEOUT_MS, log = console.log} = {}) {
   const instances = [...new Set((Array.isArray(nobles) ? nobles : [nobles]).filter(Boolean))];
-  const hci = instances.map(noble => noble?._bindings?._hci).find(candidate => typeof candidate?.disconnect === 'function');
-  if (!hci) return 0; // stub noble or no HCI bindings
-  const tracked = handle => instances.some(noble => noble?._bindings?._handles?.[handle] !== undefined);
-  const stale = list(adapter).filter(link => !tracked(link.handle));
+  const targetAdapter = normalizeAdapterName(adapter) || adapter;
+  // Instances without any adapter identity are legacy/stub doubles; keep treating
+  // them as belonging to the requested adapter, but never mix explicitly-bound radios.
+  const bound = instances.filter((noble) => {
+    const name = nobleAdapterName(noble);
+    return !name || name === targetAdapter;
+  });
+  const hci = bound.map(noble => noble?._bindings?._hci).find(candidate => typeof candidate?.disconnect === 'function');
+  if (!hci) return 0; // stub noble or no HCI bindings for this adapter
+  const tracked = handle => bound.some(noble => noble?._bindings?._handles?.[handle] !== undefined);
+  const stale = list(targetAdapter).filter(link => !tracked(link.handle));
   for (const {address, handle} of stale) {
     log(`[ble] closing untracked link to ${address} (handle ${handle})`);
     hci.disconnect(handle);
   }
   if (stale.length) {
     const handles = new Set(stale.map(link => link.handle));
-    await waitUntil(() => !list(adapter).some(link => handles.has(link.handle)), timeoutMs);
+    await waitUntil(() => !list(targetAdapter).some(link => handles.has(link.handle)), timeoutMs);
   }
   return stale.length;
 }

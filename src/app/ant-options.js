@@ -3,20 +3,22 @@ export function resolveAntOptions({antEnabled, antPlus, antAuto, providedOptions
   const provided = providedOptions instanceof Set
     ? providedOptions
     : new Set(providedOptions);
+  const cliEnabled = provided.has('antEnabled') && typeof antEnabled === 'boolean';
+  const cliPlus = !cliEnabled && provided.has('antPlus') && typeof antPlus === 'boolean';
   let enabled;
 
-  if (provided.has('antEnabled')) {
+  if (cliEnabled) {
     enabled = antEnabled;
-  } else if (provided.has('antPlus')) {
+  } else if (cliPlus) {
     enabled = antPlus;
   } else if (typeof antEnabled === 'boolean') {
     enabled = antEnabled;
   }
 
-  const auto = antAuto === undefined ? true : antAuto;
+  const auto = typeof antAuto === 'boolean' ? antAuto : true;
   return {
     antAuto: auto,
-    antEnabled: enabled === undefined ? Boolean(auto) : enabled,
-    antEnabledExplicit: provided.has('antEnabled') || provided.has('antPlus'),
+    antEnabled: enabled === undefined ? auto : enabled,
+    antEnabledExplicit: cliEnabled || cliPlus,
   };
 }

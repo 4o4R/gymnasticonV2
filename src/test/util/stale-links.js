@@ -48,3 +48,38 @@ test('releaseUntrackedLinks() does nothing without HCI bindings', async t => {
   t.equal(listed, false, 'does not even run hcitool for a stub noble');
   t.end();
 });
+
+test('releaseUntrackedLinks() does not let another adapter protect a reused handle', async t => {
+  const bikeLinks = [{address: 'e0:df:01:c6:26:80', handle: 64}];
+  const hrLinks = [{address: 'aa:bb:cc:dd:ee:99', handle: 64}];
+  const bikeNoble = fakeNoble(bikeLinks, {});
+  bikeNoble.__gymnasticonAdapterId = '0';
+  const hrNoble = fakeNoble(hrLinks, {64: 'hr', hr: 64});
+  hrNoble.__gymnasticonAdapterId = '1';
+
+  const released = await releaseUntrackedLinks([bikeNoble, hrNoble], 'hci0', {
+    list: () => bikeLinks,
+    log: () => {},
+  });
+
+  t.equal(released, 1, 'the stale hci0 link is released despite the same handle on hci1');
+  t.deepEqual(bikeNoble._bindings._hci.disconnected, [64], 'the bike adapter HCI closes the link');
+  t.deepEqual(hrNoble._bindings._hci.disconnected, [], 'the other adapter HCI is untouched');
+  t.end();
+});
+
+test('releaseUntrackedLinks() ignores nobles bound to a different adapter', async t => {
+  const hrLinks = [{address: 'aa:bb:cc:dd:ee:99', handle: 64}];
+  const hrNoble = fakeNoble(hrLinks, {64: 'hr'});
+  hrNoble.__gymnasticonAdapterId = 'hci1';
+  let listed = false;
+
+  const released = await releaseUntrackedLinks([hrNoble], 'hci0', {
+    list: () => { listed = true; return hrLinks; },
+    log: () => {},
+  });
+
+  t.equal(released, 0, 'no noble bound to hci0 means nothing to check on hci0');
+  t.equal(listed, false, 'hcitool is not even queried');
+  t.end();
+});

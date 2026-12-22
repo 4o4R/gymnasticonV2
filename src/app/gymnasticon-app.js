@@ -13,6 +13,19 @@ import {normalizeAdapterName} from '../util/adapter-id.js';
 
 const DEFAULT_CONFIG_PATH = '/etc/gymnasticon.json'; // Matches deploy/gymnasticon.service expectations.
 
+function resolveConfigPathFromOptions(options = {}) {
+  const provided = new Set(options.providedOptions || []);
+  const cliConfigPath = typeof options.configPath === 'string' && options.configPath.trim() ? options.configPath : '';
+  const cliConfig = typeof options.config === 'string' && options.config.trim() ? options.config : '';
+  if (provided.has('configPath') && cliConfigPath) {
+    return cliConfigPath;
+  }
+  if (provided.has('config') && cliConfig) {
+    return cliConfig;
+  }
+  return cliConfigPath || cliConfig || DEFAULT_CONFIG_PATH;
+}
+
 /**
  * There are a few option keys that are injected by the CLI/runtime and should
  * always override whatever is in the config file (for example, the BLE noble
@@ -33,7 +46,7 @@ export class GymnasticonApp {
     this.options = {...options}; // Keep a local copy so we can add helper instances without mutating caller state.
 
     // Resolve the config path. Support both the legacy --config flag and the new --config-path option.
-    const configPath = this.options.configPath || this.options.config || DEFAULT_CONFIG_PATH;
+    const configPath = resolveConfigPathFromOptions(this.options);
     console.log('[gym-cli] Resolved config path:', configPath);
 
     // Instantiate helpers, but allow callers (tests) to inject their own instances when needed.
@@ -144,6 +157,7 @@ export class GymnasticonApp {
       source: this.configManager?.source,
       fileConfig,
       filledFromDefaults: this.configManager?.filledFromDefaults,
+      invalidKeys: this.configManager?.invalidKeys,
       effectiveOptions: mergedOptions,
       providedOptions: providedOptionKeys,
     })) {
@@ -184,9 +198,10 @@ export class GymnasticonApp {
  * @param {Set<string>} [params.providedOptions] - camelCase keys passed explicitly on the command line
  * @returns {string[]} lines to print
  */
-export function formatConfigReport({configPath, source, fileConfig = {}, effectiveOptions = {}, providedOptions = new Set(), filledFromDefaults = []}) {
+export function formatConfigReport({configPath, source, fileConfig = {}, effectiveOptions = {}, providedOptions = new Set(), filledFromDefaults = [], invalidKeys = {}}) {
   const prefix = '[gym-cli]';
   const filled = new Set(filledFromDefaults || []);
+  const invalid = invalidKeys && typeof invalidKeys === 'object' ? invalidKeys : {};
   const entries = Object.entries(fileConfig || {}).filter(([key]) => !key.startsWith('_'));
   const fromFileCount = entries.filter(([key]) => !filled.has(key)).length;
   let header;
@@ -205,6 +220,18 @@ export function formatConfigReport({configPath, source, fileConfig = {}, effecti
     let line = `${prefix}   ${key} = ${formatValue(value)}`;
     if (filled.has(key)) {
       line += '  (not in file; default)';
+    }
+    if (Object.prototype.hasOwnProperty.call(invalid, key)) {
+      const info = invalid[key];
+      line += `  (invalid value ${formatValue(info.value)}; using default ${formatValue(info.fallback)})`;
+    }
+    const nestedInvalid = Object.keys(invalid).filter(name => name.startsWith(`${key}.`));
+    if (nestedInvalid.length) {
+      const details = nestedInvalid.map(name => {
+        const info = invalid[name];
+        return `${name} = ${formatValue(info.value)} (using default ${formatValue(info.fallback)})`;
+      });
+      line += `  (invalid nested setting${nestedInvalid.length === 1 ? '' : 's'}: ${details.join(', ')})`;
     }
     if (key in effectiveOptions) {
       const effective = effectiveOptions[key];

@@ -35,12 +35,22 @@ function advertisesFtms(peripheral) {
 // Consoles stay awake while connected. After an idle release we hold off reconnecting
 // until the console sleeps, or until it outlasts its own sleep timeout (someone is riding).
 // Module-level so it survives the app recreating the client on each connect attempt.
-const rest = {since: null, lastSeen: 0, announced: false};
+const rest = {since: null, lastSeen: 0, announced: false, asleep: false};
 
 export function resetIdleRest() {
   rest.since = null;
   rest.lastSeen = 0;
   rest.announced = false;
+  rest.asleep = false;
+}
+
+/**
+ * True while a released FTMS bike is waiting for its console to sleep/wake.
+ * Autodetect uses this to avoid scanning a sleeping console (and to avoid
+ * handing the client a peripheral captured before the console slept).
+ */
+export function isIdleRestPending() {
+  return rest.since !== null;
 }
 
 /**
@@ -84,6 +94,9 @@ export class FtmsBikeClient extends EventEmitter {
     this.connectionAttempt = null;
     this.stats = {power: 0, cadence: 0};
     this.fieldSeen = {};
+    this.lastStatsAt = null;
+    this.idleTimer = null;
+    this.emitDisconnectEvent = undefined;
     this.assembler = new IndoorBikeDataAssembler();
     this.onReceive = this.onReceive.bind(this);
     this.onDisconnect = this.onDisconnect.bind(this);
@@ -123,17 +136,47 @@ export class FtmsBikeClient extends EventEmitter {
     try {
       await Promise.race([this.establish(attempt), cancelled]);
     } catch (error) {
-      if (this.state === 'connecting') this.state = 'disconnected';
+      await this.cleanupFailedConnect();
       throw error;
     }
   }
 
-  async establish(attempt) {
-    if (rest.since) {
-      await this.waitForConsoleSleep(attempt);
+  async cleanupFailedConnect() {
+    const peripheral = this.peripheral;
+    this.connectionAttempt = null;
+    this.emitDisconnectEvent = undefined;
+    this.stopIdleWatch();
+    if (this.indoorBikeData) {
+      this.indoorBikeData.off?.('data', this.onReceive);
+      this.indoorBikeData = null;
     }
-    this.throwIfCancelled(attempt);
-    const preDiscovered = this.preDiscoveredPeripheral;
+    if (peripheral) {
+      peripheral.off?.('disconnect', this.onDisconnect);
+      if (this.peripheral === peripheral) {
+        this.peripheral = null;
+      }
+      try {
+        await disconnectPeripheral(peripheral);
+      } catch (err) {
+        debuglog('error releasing FTMS bike after failed connect', err);
+      }
+    }
+    this.assembler.reset();
+    this.stats = {power: 0, cadence: 0};
+    this.fieldSeen = {};
+    this.lastStatsAt = null;
+    this.state = 'disconnected';
+  }
+
+  async establish(attempt) {
+    const restPending = rest.since !== null;
+    if (restPending) {
+      await this.waitForConsoleSleep(attempt);
+      this.throwIfCancelled(attempt);
+    }
+    // A peripheral autodetect captured before the console slept is stale: the
+    // wake scan below must wait for the console to advertise again.
+    const preDiscovered = restPending ? null : this.preDiscoveredPeripheral;
     this.preDiscoveredPeripheral = null;
     this.scanSeen = {devices: new Set(), events: 0};
     // No service UUID filter: many consoles only expose FTMS after connecting, not in their advertisement.
@@ -169,7 +212,7 @@ export class FtmsBikeClient extends EventEmitter {
     const {characteristics} = await peripheral.discoverSomeServicesAndCharacteristicsAsync(
       [FTMS_SERVICE_UUID], [INDOOR_BIKE_DATA_UUID]);
     this.throwIfCancelled(attempt);
-    const [indoorBikeData] = characteristics;
+    const [indoorBikeData] = characteristics || [];
     if (!indoorBikeData) {
       throw new Error('FTMS Indoor Bike Data characteristic not found');
     }
@@ -179,10 +222,35 @@ export class FtmsBikeClient extends EventEmitter {
     this.throwIfCancelled(attempt);
 
     this.lastActive = monotonicMs();
+    this.lastStatsAt = null;
     this.state = 'connected';
+    resetIdleRest();
+    this.startIdleWatch();
+  }
+
+  startIdleWatch() {
+    this.stopIdleWatch();
+    if (!(this.idleTimeoutMs > 0)) {
+      return;
+    }
+    const intervalMs = Math.max(10, Math.min(1000, this.idleTimeoutMs / 4));
+    this.idleTimer = setInterval(() => this.checkIdle(), intervalMs);
+    if (typeof this.idleTimer.unref === 'function') {
+      this.idleTimer.unref();
+    }
+  }
+
+  stopIdleWatch() {
+    if (this.idleTimer) {
+      clearInterval(this.idleTimer);
+      this.idleTimer = null;
+    }
   }
 
   waitForConsoleSleep(attempt) {
+    if (rest.asleep) {
+      return Promise.resolve();
+    }
     if (!rest.announced) {
       console.log('[ftms] bike was released while idle; waiting for its console to sleep before reconnecting');
       rest.announced = true;
@@ -211,9 +279,13 @@ export class FtmsBikeClient extends EventEmitter {
         if (!asleep && !stillAwake) {
           return;
         }
-        console.log(asleep
-          ? '[ftms] console is asleep; will reconnect when it wakes'
-          : '[ftms] console stayed awake past its sleep timeout; someone is riding, reconnecting');
+        if (asleep) {
+          console.log('[ftms] console is asleep; will reconnect when it wakes');
+          rest.asleep = true;
+          finish();
+          return;
+        }
+        console.log('[ftms] console stayed awake past its sleep timeout; someone is riding, reconnecting');
         resetIdleRest();
         finish();
       };
@@ -223,7 +295,10 @@ export class FtmsBikeClient extends EventEmitter {
       }
       this.noble.on('discover', onDiscover);
       attempt.once('cancel', finish);
-      timer = setInterval(check, Math.min(1000, this.consoleQuietMs / 4));
+      // Require a full quiet window observed by this wait, never a stale
+      // timestamp from before a reconnect attempt started.
+      rest.lastSeen = Math.max(rest.lastSeen, monotonicMs());
+      timer = setInterval(check, Math.max(10, Math.min(1000, this.consoleQuietMs / 4)));
       scanAttempted = true;
       this.startSleepScan();
     });
@@ -270,6 +345,7 @@ export class FtmsBikeClient extends EventEmitter {
     }
     if (!record) return;
     const now = this.now();
+    this.lastStatsAt = monotonicMs();
     const stats = {...this.stats};
     if (record.power !== undefined) {
       stats.power = record.power;
@@ -284,6 +360,13 @@ export class FtmsBikeClient extends EventEmitter {
     } else if (this.fieldExpired('cadence', now)) {
       stats.cadence = 0;
       delete this.fieldSeen.cadence;
+    }
+    if (record.resistance !== undefined) {
+      stats.resistance = record.resistance;
+      this.fieldSeen.resistance = now;
+    } else if (this.fieldExpired('resistance', now)) {
+      delete stats.resistance;
+      delete this.fieldSeen.resistance;
     }
     if (record.heartRate !== undefined) {
       if (record.heartRate > 0) {
@@ -315,15 +398,42 @@ export class FtmsBikeClient extends EventEmitter {
 
   checkIdle() {
     const now = monotonicMs();
-    if (this.stats.power > 0 || this.stats.cadence > 0) {
+    const statsFresh = this.lastStatsAt !== null && now - this.lastStatsAt < this.fieldStaleMs;
+    if (statsFresh && (this.stats.power > 0 || this.stats.cadence > 0)) {
       this.lastActive = now;
       return;
     }
-    if (this.idleTimeoutMs > 0 && this.state === 'connected' && now - this.lastActive >= this.idleTimeoutMs) {
+    if (this.idleTimeoutMs > 0 && this.state === 'connected' &&
+      this.lastActive !== undefined && now - this.lastActive >= this.idleTimeoutMs) {
       console.log(`[ftms] no pedalling for ${Math.round(this.idleTimeoutMs / 60000)} min; releasing the bike so its console can sleep`);
       rest.since = now;
       rest.lastSeen = now;
+      rest.asleep = false;
+      rest.announced = false;
       this.disconnect();
+    }
+  }
+
+  teardownConnection(emitEvent) {
+    const peripheral = this.peripheral;
+    let address;
+    this.stopIdleWatch();
+    if (peripheral) {
+      peripheral.off?.('disconnect', this.onDisconnect);
+      address = peripheral.address;
+    }
+    this.peripheral = null;
+    if (this.indoorBikeData) {
+      this.indoorBikeData.off?.('data', this.onReceive);
+      this.indoorBikeData = null;
+    }
+    this.assembler.reset();
+    this.stats = {power: 0, cadence: 0};
+    this.fieldSeen = {};
+    this.lastStatsAt = null;
+    this.state = 'disconnected';
+    if (emitEvent) {
+      this.emit('disconnect', {address});
     }
   }
 
@@ -337,19 +447,26 @@ export class FtmsBikeClient extends EventEmitter {
       attempt.cancelled = true;
       attempt.emit('cancel');
     }
-    if (this.state === 'disconnected' || !this.peripheral) {
-      this.state = 'disconnected';
+    this.stopIdleWatch();
+    const peripheral = this.peripheral;
+    if (!peripheral) {
+      this.teardownConnection(false);
       return;
     }
+    const hadActiveState = this.state !== 'disconnected';
+    this.emitDisconnectEvent = hadActiveState;
     this.state = 'disconnecting';
     try {
-      await disconnectPeripheral(this.peripheral);
+      await disconnectPeripheral(peripheral);
     } catch (err) {
       debuglog('error disconnecting from FTMS bike', err);
-    } finally {
-      if (this.state !== 'disconnected') {
-        this.onDisconnect();
-      }
+    }
+    const alreadyTornDown = this.peripheral !== peripheral;
+    const shouldEmit = this.emitDisconnectEvent;
+    this.emitDisconnectEvent = undefined;
+    this.teardownConnection(false);
+    if (!alreadyTornDown && shouldEmit) {
+      this.emit('disconnect', {address: peripheral.address});
     }
   }
 
@@ -361,23 +478,16 @@ export class FtmsBikeClient extends EventEmitter {
       attempt.cancelled = true;
       attempt.emit('cancel');
     }
-    this.assembler.reset();
-    if (this.state === 'disconnected') {
+    if (this.state === 'disconnected' && !this.peripheral) {
       return;
     }
-    this.state = 'disconnected';
-    let address;
-    if (this.peripheral) {
-      this.peripheral.off('disconnect', this.onDisconnect);
-      address = this.peripheral.address;
-      this.peripheral = null;
+    const hadActiveState = this.state !== 'disconnected';
+    const emitEvent = this.emitDisconnectEvent !== false;
+    this.emitDisconnectEvent = undefined;
+    const address = this.peripheral?.address;
+    this.teardownConnection(false);
+    if (hadActiveState && emitEvent) {
+      this.emit('disconnect', {address});
     }
-    if (this.indoorBikeData) {
-      this.indoorBikeData.off('data', this.onReceive);
-      this.indoorBikeData = null;
-    }
-    this.stats = {power: 0, cadence: 0};
-    this.fieldSeen = {};
-    this.emit('disconnect', {address});
   }
 }

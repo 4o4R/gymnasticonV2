@@ -2,6 +2,8 @@ import {EventEmitter} from 'events';
 import {scan} from '../util/ble-scan.js';
 import {macAddress} from '../util/mac-address.js';
 import {connectWithTimeout, disconnectPeripheral} from '../util/noble-wrapper.js';
+import {loadDependency, toDefaultExport} from '../util/optional-deps.js';
+import {FTMS_SERVICE_UUID, INDOOR_BIKE_DATA_UUID, IndoorBikeDataAssembler, parseIndoorBikeData} from './ftms-indoor-bike.js';
 
 export const IC4_LOCALNAME = 'IC Bike';
 
@@ -15,9 +17,6 @@ export function matchesIc4OrSchwinn290(peripheral) {
   }
   return name === 'ftms-bike' || (name.includes('schwinn') && name.includes('290'));
 }
-
-import {loadDependency, toDefaultExport} from '../util/optional-deps.js';
-import {FTMS_SERVICE_UUID, INDOOR_BIKE_DATA_UUID, IndoorBikeDataAssembler, parseIndoorBikeData} from './ftms-indoor-bike.js';
 
 const debugModule = loadDependency('debug', '../../stubs/debug.cjs', import.meta);
 const debuglog = toDefaultExport(debugModule)('gym:bikes:ic4');
@@ -43,6 +42,7 @@ export class Ic4BikeClient extends EventEmitter {
     this.preDiscoveredPeripheral = options.peripheral || null;
     this.connectionAttempt = null;
     this.indoorBikeDataAssembler = new IndoorBikeDataAssembler();
+    this.emitDisconnectEvent = undefined;
     this.onReceive = this.onReceive.bind(this);
     this.onDisconnect = this.onDisconnect.bind(this);
   }
@@ -58,40 +58,51 @@ export class Ic4BikeClient extends EventEmitter {
     const attempt = new EventEmitter();
     attempt.cancelled = false;
     this.connectionAttempt = attempt;
+    this.state = 'connecting';
+    const cancelled = new Promise((_resolve, reject) => {
+      attempt.once('cancel', () => reject(new Error('IC4 connection cancelled')));
+    });
+    cancelled.catch(() => {});
+    try {
+      await Promise.race([this.establish(attempt), cancelled]);
+    } catch (error) {
+      await this.cleanupFailedConnect();
+      throw error;
+    }
+  }
+
+  async establish(attempt) {
     const scanOptions = {
       allowDuplicates: false,
       active: true,
       cancellation: attempt,
     };
-
-    this.state = 'connecting';
     const preDiscovered = this.preDiscoveredPeripheral;
     this.preDiscoveredPeripheral = null;
     // Many consoles omit FTMS from their advertisement; rely on the name/address filter instead.
     const peripheral = preDiscovered && this.filter(preDiscovered)
       ? preDiscovered
       : await scan(this.noble, null, this.filter, scanOptions);
-    if (this.connectionAttempt !== attempt) throw new Error('IC4 connection cancelled');
-    this.peripheral = peripheral;
-    if (!this.peripheral) {
-      this.state = 'disconnected';
+    this.throwIfCancelled(attempt);
+    if (!peripheral) {
       throw new Error('Unable to find IC4 bike');
     }
+    this.peripheral = peripheral;
     // Teaching note: noble's connectAsync is util.promisify(connect) and
     // connect() only accepts a callback, so no options object may be passed.
     // The 10s connect budget is enforced by connectWithTimeout() instead.
     await connectWithTimeout(this.peripheral);
-    if (this.connectionAttempt !== attempt) {
-      if (this.peripheral !== peripheral) await disconnectPeripheral(peripheral);
-      throw new Error('IC4 connection cancelled');
-    }
+    this.throwIfCancelled(attempt);
     this.peripheral.on('disconnect', this.onDisconnect);
 
     // discover services/characteristics
     const {characteristics} = await this.peripheral.discoverSomeServicesAndCharacteristicsAsync(
       [FTMS_SERVICE_UUID], [INDOOR_BIKE_DATA_UUID]);
-    if (this.connectionAttempt !== attempt) throw new Error('IC4 connection cancelled');
-    const [indoorBikeData] = characteristics;
+    this.throwIfCancelled(attempt);
+    const [indoorBikeData] = characteristics || [];
+    if (!indoorBikeData) {
+      throw new Error('FTMS Indoor Bike Data characteristic not found');
+    }
     this.indoorBikeData = indoorBikeData;
 
     // subscribe to receive data
@@ -118,9 +129,15 @@ export class Ic4BikeClient extends EventEmitter {
     //
     //await this.indoorBikeData.subscribeAsync(); // doesn't work
     await this.enableNotifications();
-    if (this.connectionAttempt !== attempt) throw new Error('IC4 connection cancelled');
+    this.throwIfCancelled(attempt);
 
     this.state = 'connected';
+  }
+
+  throwIfCancelled(attempt) {
+    if (attempt.cancelled || this.connectionAttempt !== attempt) {
+      throw new Error('IC4 connection cancelled');
+    }
   }
 
   async enableNotifications() {
@@ -150,6 +167,48 @@ export class Ic4BikeClient extends EventEmitter {
     }
     const detail = primaryError?.message || 'no CCCD descriptor and subscribeAsync failed';
     throw new Error(`Unable to enable IC4 notifications: ${detail}`);
+  }
+
+  async cleanupFailedConnect() {
+    const peripheral = this.peripheral;
+    this.connectionAttempt = null;
+    this.emitDisconnectEvent = undefined;
+    if (this.indoorBikeData) {
+      this.indoorBikeData.off?.('data', this.onReceive);
+      this.indoorBikeData = null;
+    }
+    if (peripheral) {
+      peripheral.off?.('disconnect', this.onDisconnect);
+      if (this.peripheral === peripheral) {
+        this.peripheral = null;
+      }
+      try {
+        await disconnectPeripheral(peripheral);
+      } catch (err) {
+        debuglog('error releasing IC4 bike after failed connect', err);
+      }
+    }
+    this.indoorBikeDataAssembler.reset();
+    this.state = 'disconnected';
+  }
+
+  teardownConnection(emitEvent) {
+    const peripheral = this.peripheral;
+    let address;
+    if (peripheral) {
+      peripheral.off?.('disconnect', this.onDisconnect);
+      address = peripheral.address;
+    }
+    this.peripheral = null;
+    if (this.indoorBikeData) {
+      this.indoorBikeData.off?.('data', this.onReceive);
+      this.indoorBikeData = null;
+    }
+    this.indoorBikeDataAssembler.reset();
+    this.state = 'disconnected';
+    if (emitEvent) {
+      this.emit('disconnect', {address});
+    }
   }
 
   /**
@@ -194,23 +253,29 @@ export class Ic4BikeClient extends EventEmitter {
   async disconnect() {
     const attempt = this.connectionAttempt;
     this.connectionAttempt = null;
-    if (attempt) {
+    if (attempt && !attempt.cancelled) {
       attempt.cancelled = true;
       attempt.emit('cancel');
     }
-    if (this.state === 'disconnected' || !this.peripheral) {
-      this.state = 'disconnected';
+    const peripheral = this.peripheral;
+    if (!peripheral) {
+      this.teardownConnection(false);
       return;
     }
+    const hadActiveState = this.state !== 'disconnected';
+    this.emitDisconnectEvent = hadActiveState;
     this.state = 'disconnecting';
     try {
-      await disconnectPeripheral(this.peripheral);
+      await disconnectPeripheral(peripheral);
     } catch (err) {
       debuglog('error disconnecting from IC4 bike', err);
-    } finally {
-      if (this.state !== 'disconnected') {
-        this.onDisconnect();
-      }
+    }
+    const alreadyTornDown = this.peripheral !== peripheral;
+    const shouldEmit = this.emitDisconnectEvent;
+    this.emitDisconnectEvent = undefined;
+    this.teardownConnection(false);
+    if (!alreadyTornDown && shouldEmit) {
+      this.emit('disconnect', {address: peripheral.address});
     }
   }
 
@@ -220,30 +285,23 @@ export class Ic4BikeClient extends EventEmitter {
    * @private
    */
   onDisconnect() {
+    const attempt = this.connectionAttempt;
     this.connectionAttempt = null;
-    this.indoorBikeDataAssembler.reset();
-    if (this.state === 'disconnected') {
+    if (attempt && !attempt.cancelled) {
+      attempt.cancelled = true;
+      attempt.emit('cancel');
+    }
+    if (this.state === 'disconnected' && !this.peripheral) {
       return;
     }
-    this.state = 'disconnected';
-    let address;
-    if (this.peripheral) {
-      this.peripheral.off('disconnect', this.onDisconnect);
-      address = this.peripheral.address;
-      this.peripheral = null;
+    const hadActiveState = this.state !== 'disconnected';
+    const emitEvent = this.emitDisconnectEvent !== false;
+    this.emitDisconnectEvent = undefined;
+    const address = this.peripheral?.address;
+    this.teardownConnection(false);
+    if (hadActiveState && emitEvent) {
+      this.emit('disconnect', {address});
     }
-    if (this.indoorBikeData) {
-      this.indoorBikeData.off('data', this.onReceive);
-      this.indoorBikeData = null;
-    }
-
-    /**
-     * Disconnect event.
-     * @event BikeClient#disconnect
-     * @type {object}
-     * @property {string} address - mac address
-     */
-    this.emit('disconnect', {address});
   }
 }
 

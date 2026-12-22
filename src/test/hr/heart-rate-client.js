@@ -316,6 +316,77 @@ test('HeartRateClient name filter requires the configured device name', t => {
   t.end();
 });
 
+test('HeartRateClient excludes Gymnasticon own advertisements by default', t => {
+  const noble = new FakeNoble();
+  const client = new HeartRateClient(noble, {
+    connectionManager: {connect: async () => {}},
+    scanCoordinator: new ScanCoordinator(noble, {logger: {warn() {}}}),
+  });
+
+  t.notOk(client.filter(createPeripheral({localName: 'GymnasticonV2'})),
+    'rejects the default GymnasticonV2 advertisement even with 0x180D');
+  t.notOk(client.filter(createPeripheral({localName: 'gymnasticonv2-extra', serviceUuids: ['180d']})),
+    'local-name matching is case-insensitive substring matching');
+  t.ok(client.filter(createPeripheral({localName: 'Polar H10', serviceUuids: ['180d']})),
+    'accepts a real heart-rate strap');
+  t.ok(client.filter(createPeripheral({localName: 'Wahoo TICKR 1234', serviceUuids: ['180d']})),
+    'accepts another real heart-rate strap');
+  t.notOk(client.filter(createPeripheral({localName: 'Polar H10', serviceUuids: ['1816']})),
+    'still requires the heart-rate service');
+  t.end();
+});
+
+test('HeartRateClient honours custom excludeLocalNames strings and arrays', t => {
+  const noble = new FakeNoble();
+  const coordinator = new ScanCoordinator(noble, {logger: {warn() {}}});
+
+  const one = new HeartRateClient(noble, {
+    connectionManager: {connect: async () => {}},
+    scanCoordinator: coordinator,
+    excludeLocalNames: 'Poller',
+  });
+  t.notOk(one.filter(createPeripheral({localName: 'Gymnasticon Poller 1', serviceUuids: ['180d']})),
+    'excludes a custom poller name');
+  t.ok(one.filter(createPeripheral({localName: 'GymnasticonV2', serviceUuids: ['180d']})),
+    'custom list replaces the default when supplied explicitly');
+
+  const many = new HeartRateClient(noble, {
+    connectionManager: {connect: async () => {}},
+    scanCoordinator: coordinator,
+    excludeLocalNames: ['GymnasticonV2', 'MyBridge Poller'],
+  });
+  t.notOk(many.filter(createPeripheral({localName: 'MyBridge Poller', serviceUuids: ['180d']})),
+    'array entry matches case-insensitively');
+  t.notOk(many.filter(createPeripheral({localName: 'gymnasticonv2', serviceUuids: ['180d']})),
+    'default own name can coexist in an explicit array');
+  t.ok(many.filter(createPeripheral({localName: 'Polar H10', serviceUuids: ['180d']})),
+    'real straps remain eligible');
+
+  const disabled = new HeartRateClient(noble, {
+    connectionManager: {connect: async () => {}},
+    scanCoordinator: coordinator,
+    excludeLocalNames: [],
+  });
+  t.ok(disabled.filter(createPeripheral({localName: 'GymnasticonV2', serviceUuids: ['180d']})),
+    'an empty list disables exclusion');
+  t.end();
+});
+
+test('HeartRateClient does not connect to its own excluded advertisement', async t => {
+  const noble = new FakeNoble();
+  const client = createClient(noble);
+  const own = createPeripheral({localName: 'GymnasticonV2', characteristics: [createCharacteristic()]});
+
+  await client.connect();
+  await client.onDiscover(own);
+
+  t.equal(own.disconnectCalls, 0, 'no connection is attempted to own advertisement');
+  t.equal(client.connected, false, 'client stays disconnected');
+  t.equal(client.connecting, false, 'filtered candidate does not latch connecting');
+  await client.disconnect();
+  t.end();
+});
+
 test('HeartRateClient backs off a failed candidate before retrying it', async t => {
   const noble = new FakeNoble();
   let now = 1000;

@@ -52,6 +52,13 @@ if [[ ! -d "${asset_dir}" ]]; then
 fi
 
 asset_dir="$(cd "${asset_dir}" && pwd)"
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+repo_slug="${GH_REPO:-}"
+if [[ -z "${repo_slug}" ]]; then
+  origin_url="$(git -C "${repo_root}" config --get remote.origin.url 2>/dev/null || true)"
+  repo_slug="$(printf '%s' "${origin_url}" | sed -nE 's#^(https://|git@|ssh://git@)github\.com[/:]([^/]+/[^/]+?)(\.git)?$#\2#p')"
+fi
+repo_slug="${repo_slug:-4o4R/gymnasticonV2}"
 assets=()
 
 for variant in modern legacy; do
@@ -71,13 +78,14 @@ for variant in modern legacy; do
   assets+=("${asset_dir}/${image_name}" "${asset_dir}/${checksum_name}")
 done
 
-if gh release view "${tag}" >/dev/null 2>&1; then
-  echo "Updating existing release ${tag}..."
-  gh release upload "${tag}" "${assets[@]}" --clobber
+if gh release view "${tag}" --repo "${repo_slug}" >/dev/null 2>&1; then
+  echo "Updating existing release ${tag} on ${repo_slug}..."
+  gh release upload "${tag}" "${assets[@]}" --repo "${repo_slug}" --clobber
 else
   create_args=(
     "${tag}"
     "${assets[@]}"
+    --repo "${repo_slug}"
     --verify-tag
     --title "${tag}"
     --generate-notes
@@ -86,9 +94,9 @@ else
     create_args+=(--draft)
   fi
 
-  echo "Creating release ${tag}..."
+  echo "Creating release ${tag} on ${repo_slug}..."
   gh release create "${create_args[@]}"
 fi
 
-release_url="$(gh release view "${tag}" --json url --jq .url)"
+release_url="$(gh release view "${tag}" --repo "${repo_slug}" --json url --jq .url)"
 echo "Published ${release_url}"

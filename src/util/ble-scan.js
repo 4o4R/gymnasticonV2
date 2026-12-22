@@ -1,6 +1,7 @@
-import {execSync} from 'child_process';
+import {execFileSync} from 'child_process';
 import {macAddress} from './mac-address.js';
 import {normalizeAdapterName} from './adapter-id.js';
+import {isHciAdapterName} from './adapter-detect.js';
 
 const activeScanRequests = new WeakMap();
 const SCAN_START_TIMEOUT_MS = 10000;
@@ -164,11 +165,12 @@ function isStateUnknownError(error) {
 }
 
 function isAdapterUp(adapterName) {
-  if (!adapterName) {
-    return false;
+  const normalized = normalizeAdapterName(adapterName);
+  if (!isHciAdapterName(normalized)) {
+    return false; // Never pass an unvalidated adapter name to a system command.
   }
   try {
-    const output = execSync(`hciconfig ${adapterName}`, { stdio: ['ignore', 'pipe', 'ignore'] })
+    const output = execFileSync('hciconfig', [normalized], { stdio: ['ignore', 'pipe', 'ignore'] })
       .toString();
     return /UP RUNNING/.test(output);
   } catch (_error) {

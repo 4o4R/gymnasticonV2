@@ -2,6 +2,7 @@ import test from '../support/tape.js';
 import {loadDependency, toDefaultExport} from '../../util/optional-deps.js';
 import {
   AntServer,
+  allocateDeviceIds,
   buildFeGeneralPage,
   buildFeTrainerPage,
   buildFecIdentityPage,
@@ -21,6 +22,18 @@ function fakeStick() {
   return {writes, write: (m) => writes.push(m)};
 }
 
+function decodeAntMessage(buffer) {
+  const length = buffer[1];
+  const messageId = buffer[2];
+  const payload = [...buffer.subarray(3, 3 + length)];
+  const checksum = buffer[3 + length];
+  let expected = 0;
+  for (let i = 0; i < 3 + length; i++) {
+    expected = (expected ^ buffer[i]) & 0xff;
+  }
+  return {length, messageId, payload, checksum, checksumValid: checksum === expected};
+}
+
 function trackAntMessages() {
   const Messages = Ant.Messages;
   const originals = {
@@ -36,7 +49,7 @@ function trackAntMessages() {
   const calls = [];
   const record = (name) => (...args) => {
     calls.push({name, channel: args[0], args});
-    return {name, args};
+    return originals[name].apply(Messages, args);
   };
   for (const name of Object.keys(originals)) {
     if (name !== 'broadcastData') {
@@ -87,7 +100,6 @@ test('AntServer opens all default profiles with distinct device ids and channels
     [1, 2, 3, 4, 5, 6],
     'profiles use separate default channels',
   );
-  t.equal(new AntServer(stick, {deviceId: 0xffff}).speedCadenceDeviceId, 1, 'wrapped id skips wildcard 0');
 
   server.start();
   t.ok(server.isRunning, 'server is running');
@@ -102,14 +114,73 @@ test('AntServer opens all default profiles with distinct device ids and channels
   t.end();
 });
 
-test('AntServer wraps device ids and never uses wildcard 0', t => {
+test('AntServer configures every channel with the ANT+ spec device type, period, RF and id', t => {
+  const stick = fakeStick();
+  const server = new AntServer(stick);
+  const expected = [
+    {channel: 1, deviceId: 21234, deviceType: 0x0b, period: 8182},
+    {channel: 2, deviceId: 21235, deviceType: 0x79, period: 8086},
+    {channel: 3, deviceId: 21236, deviceType: 0x78, period: 8070},
+    {channel: 4, deviceId: 21237, deviceType: 0x7b, period: 8118},
+    {channel: 5, deviceId: 21238, deviceType: 0x7a, period: 8102},
+    {channel: 6, deviceId: 21239, deviceType: 0x11, period: 8192},
+  ];
+  server.start();
+  const setup = stick.writes.slice(0, 30).map(decodeAntMessage);
+  t.ok(setup.every(m => m.checksumValid), 'every setup message has a valid checksum');
+  for (const profile of expected) {
+    const channelMessages = setup.filter(m => m.payload[0] === profile.channel);
+    t.deepEqual(channelMessages.map(m => m.messageId), [0x42, 0x51, 0x45, 0x43, 0x4b],
+      `channel ${profile.channel} setup order is assign, id, frequency, period, open`);
+    t.deepEqual(channelMessages[0].payload, [profile.channel, 0x10, 0x00],
+      `channel ${profile.channel} assigned as bidirectional transmit on ANT+ network 0`);
+    t.deepEqual(channelMessages[1].payload,
+      [profile.channel, profile.deviceId & 0xff, (profile.deviceId >> 8) & 0xff, profile.deviceType, 0x01],
+      `channel ${profile.channel} device id, type ${profile.deviceType}, transmission type independent channel`);
+    t.deepEqual(channelMessages[2].payload, [profile.channel, 57],
+      `channel ${profile.channel} uses ANT+ RF channel 57 (2457 MHz)`);
+    t.deepEqual(channelMessages[3].payload, [profile.channel, profile.period & 0xff, (profile.period >> 8) & 0xff],
+      `channel ${profile.channel} period is ${profile.period}`);
+    t.deepEqual(channelMessages[4].payload, [profile.channel],
+      `channel ${profile.channel} opened`);
+  }
+  t.equal(setup.filter(m => m.messageId === 0x43 && m.payload[0] === 4)[0].payload[1] | (setup.filter(m => m.messageId === 0x43 && m.payload[0] === 4)[0].payload[2] << 8), 8118,
+    'Bike Speed (0x7B) period is 8118');
+  t.equal(setup.filter(m => m.messageId === 0x43 && m.payload[0] === 5)[0].payload[1] | (setup.filter(m => m.messageId === 0x43 && m.payload[0] === 5)[0].payload[2] << 8), 8102,
+    'Bike Cadence (0x7A) period is 8102');
+  server.stop();
+  const teardown = stick.writes.slice(30).map(decodeAntMessage);
+  t.deepEqual(teardown.filter(m => m.messageId === 0x4c).map(m => m.payload[0]), [1, 2, 3, 4, 5, 6], 'all channels closed on stop');
+  t.deepEqual(teardown.filter(m => m.messageId === 0x41).map(m => m.payload[0]), [1, 2, 3, 4, 5, 6], 'all channels unassigned on stop');
+  t.ok(teardown.every(m => m.checksumValid), 'teardown messages have valid checksums');
+  t.end();
+});
+
+test('AntServer allocates unique device ids around the 65535 wrap boundary', t => {
+  t.deepEqual(allocateDeviceIds(65530), {
+    power: 65530, speedCadence: 65531, hr: 65532, speed: 65533, cadence: 65534, fec: 65535,
+  }, '65530..65535 stay contiguous');
+  t.deepEqual(allocateDeviceIds(65533), {
+    power: 65533, speedCadence: 65534, hr: 65535, speed: 1, cadence: 2, fec: 3,
+  }, 'wrapping skips wildcard 0 and continues at 1');
+  t.deepEqual(allocateDeviceIds(65535), {
+    power: 65535, speedCadence: 1, hr: 2, speed: 3, cadence: 4, fec: 5,
+  }, 'base 65535 starts the sequence at 1');
+  t.deepEqual(allocateDeviceIds(1), {
+    power: 1, speedCadence: 2, hr: 3, speed: 4, cadence: 5, fec: 6,
+  }, 'base id 1 has no collision');
+  for (let base = 65530; base <= 65535; base++) {
+    for (const checkBase of [base, 1]) {
+      const ids = allocateDeviceIds(checkBase);
+      const values = Object.values(ids);
+      t.equal(new Set(values).size, values.length, `base ${checkBase} ids are unique`);
+      t.ok(values.every(id => id >= 1 && id <= 65535), `base ${checkBase} ids are valid non-wildcard ids`);
+    }
+  }
   const server = new AntServer(fakeStick(), {deviceId: 0xfffd});
-  t.equal(server.speedCadenceDeviceId, 0xfffe, 'combined wraps normally');
-  t.equal(server.hrDeviceId, 0xffff, 'HRM wraps normally');
-  t.equal(server.speedDeviceId, 1, 'Bike Speed skips 0 after wrapping');
-  t.equal(server.cadenceDeviceId, 1, 'Bike Cadence wraps through 0 to 1');
-  t.equal(server.fecDeviceId, 2, 'FE-C continues after the wrapped wildcard');
-  t.equal(server.heartRateDeviceId, 0xffff, 'heartRateDeviceId reflects wrapped HRM id');
+  t.equal(server.speedDeviceId, 1, 'Bike Speed wraps to 1');
+  t.equal(server.cadenceDeviceId, 2, 'Bike Cadence does not collide with Bike Speed');
+  t.equal(server.fecDeviceId, 3, 'FE-C continues after cadence');
   t.end();
 });
 
@@ -254,10 +325,22 @@ test('buildPowerPage encodes page 0x10 fields little-endian', t => {
   t.end();
 });
 
-test('buildHrmPage encodes page 0 with event time, beat count, and heart rate', t => {
-  const page = buildHrmPage({operatingTime: 0x123456, beatEventTime: 0xabcd, beatCount: 0x1ff, heartRate: 150});
-  t.equal(page.length, 8, 'HRM page is 8 bytes');
-  t.deepEqual(page, [0x00, 0x56, 0x34, 0x12, 0xcd, 0xab, 0xff, 150], 'HRM page fields encoded correctly');
+test('buildHrmPage encodes page 0 defaults and page 1 cumulative operating time', t => {
+  const defaultPage = buildHrmPage({beatEventTime: 0xabcd, beatCount: 0x1ff, heartRate: 150});
+  t.equal(defaultPage.length, 8, 'HRM page is 8 bytes');
+  t.deepEqual(defaultPage, [0x00, 0xff, 0xff, 0xff, 0xcd, 0xab, 0xff, 150],
+    'page 0 reserves bytes 1-3 (0xFF) and carries beat event time, beat count and heart rate');
+  const operatingPage = buildHrmPage({
+    page: 0x01,
+    operatingTime: 0x123456,
+    beatEventTime: 0xabcd,
+    beatCount: 0x1ff,
+    heartRate: 150,
+  });
+  t.deepEqual(operatingPage, [0x01, 0x56, 0x34, 0x12, 0xcd, 0xab, 0xff, 150],
+    'page 1 carries cumulative operating time in bytes 1-3');
+  t.deepEqual(buildHrmPage({page: 1, toggle: true, operatingTime: 1}),
+    [0x81, 1, 0, 0, 0, 0, 0, 0], 'page change toggle sets bit 7 of the page byte');
   t.equal(buildHrmPage({heartRate: 0})[7], 0, 'unknown heart rate is 0');
   t.equal(buildHrmPage({heartRate: 300})[7], 255, 'heart rate clamps to 255');
   t.end();
@@ -276,10 +359,13 @@ test('buildSplitSpeedPage and buildSplitCadencePage encode dedicated page 0 layo
 test('buildFeGeneralPage encodes elapsed time, distance, speed, heart rate, and capability state', t => {
   const page = buildFeGeneralPage({elapsedSeconds: 12.4, distanceMeters: 1234.9, speedMps: 10.1234, heartRate: 150});
   t.equal(page.length, 8, 'general FE page is 8 bytes');
-  t.deepEqual(page, [0x10, 0x39, 0x31, 0xd2, 0x8b, 0x27, 0x96, 0x3d], 'general FE page fields encoded correctly');
+  t.deepEqual(page, [0x10, 0x19, 0x31, 0xd2, 0x8b, 0x27, 0x96, 0x3d], 'general FE page fields encoded correctly');
+  t.equal(page[1] & 0x1f, 25, 'equipment type byte carries trainer type 25');
+  t.equal(page[1] & 0xe0, 0, 'equipment type reserved bits 5-7 are clear');
+  t.equal(page[7] & 0x08, 0x08, 'virtual speed flag lives in capability byte bit 3');
   t.deepEqual(
     buildFeGeneralPage({}),
-    [0x10, 0x39, 0x00, 0x00, 0x00, 0x00, 0xff, 0x3c],
+    [0x10, 0x19, 0x00, 0x00, 0x00, 0x00, 0xff, 0x3c],
     'missing heart rate reports 0xff and clears the HR capability bit',
   );
   t.deepEqual(
@@ -345,7 +431,32 @@ test('common identity pages encode manufacturer and product information', t => {
   t.end();
 });
 
-test('AntServer HRM broadcasts advance event time, beats, and operating time', t => {
+test('AntServer broadcasts configured identity values in common pages', t => {
+  const tracker = trackAntMessages();
+  try {
+    const stick = fakeStick();
+    const server = new AntServer(stick, {
+      hwVersion: 2,
+      manufacturerId: 0x1234,
+      modelNumber: 0x5678,
+      swRevSup: 5,
+      swRevMain: 3,
+      serialNumber: 0x01020304,
+    });
+    for (let i = 0; i < 130; i++) {
+      server.onBroadcastInterval();
+    }
+    t.deepEqual([...stick.writes[64]], [1, 0x50, 0xff, 0xff, 2, 0x34, 0x12, 0x78, 0x56],
+      'power 0x50 manufacturer page uses configured identity');
+    t.deepEqual([...stick.writes[129]], [1, 0x51, 0xff, 5, 3, 0x04, 0x03, 0x02, 0x01],
+      'power 0x51 product page uses configured identity');
+  } finally {
+    tracker.restore();
+  }
+  t.end();
+});
+
+test('AntServer HRM broadcasts page 0 defaults and interleaves page 1 operating time', t => {
   const tracker = trackAntMessages();
   try {
     const stick = fakeStick();
@@ -356,6 +467,8 @@ test('AntServer HRM broadcasts advance event time, beats, and operating time', t
     t.equal(message.length, 9, 'channel byte plus 8-byte page');
     t.equal(message[0], 3, 'broadcast on HRM channel');
     t.equal(message[1], 0x00, 'HRM data page 0');
+    t.deepEqual([message[2], message[3], message[4]], [0xff, 0xff, 0xff],
+      'page 0 reserved bytes are 0xFF, not operating time');
     t.equal(message[5] | (message[6] << 8), 0, 'beat event time stays at the last beat (none yet)');
     t.equal(message[7], 0, 'no beat yet after one tick');
     t.equal(message[8], 150, 'computed heart rate');
@@ -374,8 +487,28 @@ test('AntServer HRM broadcasts advance event time, beats, and operating time', t
     }
     message = stick.writes[stick.writes.length - 1];
     t.equal(server.hrmOperatingTime, 1, 'operating time advances in 2 second units');
-    t.equal(message[2], 1, 'operating time low byte broadcast');
+    t.equal(message[1], 0x00, 'tick 10 is still page 0');
+    t.deepEqual([message[2], message[3], message[4]], [0xff, 0xff, 0xff],
+      'operating time is not placed on page 0');
     t.equal(message[7], 6, 'beat count continues accumulating');
+
+    for (let i = 10; i < 63; i++) {
+      server.onHrmInterval();
+    }
+    t.equal(server.hrmPageCount, 63, '63 HRM broadcasts sent so far');
+    server.onHrmInterval();
+    message = stick.writes[stick.writes.length - 1];
+    t.equal(message[1] & 0x7f, 0x01, '64th broadcast is page 1');
+    t.equal(message[1] & 0x80, 0x80, 'page change toggle bit set when moving to page 1');
+    t.deepEqual([message[2], message[3], message[4]],
+      [server.hrmOperatingTime & 0xff, (server.hrmOperatingTime >> 8) & 0xff, (server.hrmOperatingTime >> 16) & 0xff],
+      'page 1 bytes 1-3 carry the 24-bit operating time');
+    t.ok(server.hrmOperatingTime >= 7, 'operating time accumulated before first page 1');
+    t.equal(message[8], 150, 'page 1 still carries heart rate');
+    server.onHrmInterval();
+    message = stick.writes[stick.writes.length - 1];
+    t.equal(message[1] & 0x7f, 0x00, 'page 0 resumes after page 1');
+    t.equal(message[1] & 0x80, 0x00, 'toggle bit toggles back on page change');
   } finally {
     tracker.restore();
   }
@@ -402,7 +535,7 @@ test('AntServer FE-C alternates data pages and sends identity pages occasionally
     server.onFecInterval();
     message = stick.writes[stick.writes.length - 1];
     t.equal(message[1], 0x10, 'second tick is General FE Data');
-    t.equal(message[2], 0x39, 'trainer equipment type with virtual speed flag');
+    t.equal(message[2], 0x19, 'equipment type is trainer 25 with reserved bits clear');
     t.equal(message[3], 48, 'elapsed time in 1/4 s units');
     t.equal(message[4], 0xd2, 'distance in metres');
     t.equal(message[5] | (message[6] << 8), 10000, 'speed in mm/s little-endian');
@@ -423,6 +556,48 @@ test('AntServer FE-C alternates data pages and sends identity pages occasionally
     t.deepEqual([...stick.writes[127]], [6, ...buildFecIdentityPage({page: 0x51})], '128th tick is page 0x51');
     t.equal(server.fecEventCount, 64, 'event count tracks trainer pages');
     t.equal(stick.writes[2][2], 1, 'second trainer page uses event count 1');
+  } finally {
+    tracker.restore();
+  }
+  t.end();
+});
+
+test('AntServer FE-C page 0x19 accumulated power advances once per event count', t => {
+  const tracker = trackAntMessages();
+  try {
+    const stick = fakeStick();
+    const server = new AntServer(stick);
+    server.updateMeasurement({power: 250, cadence: 90, speed: 10});
+    const trainerPages = [];
+    for (let i = 0; i < 40; i++) {
+      server.onBroadcastInterval();
+      server.onFecInterval();
+      const latest = stick.writes[stick.writes.length - 1];
+      if (latest[1] === 0x19) {
+        trainerPages.push(latest);
+      }
+    }
+    t.ok(trainerPages.length >= 10, 'collected multiple trainer pages');
+    let previousEventCount = null;
+    let previousAccumulated = null;
+    let ratios = [];
+    for (const page of trainerPages) {
+      const eventCount = page[2];
+      const accumulated = page[4] | (page[5] << 8);
+      if (previousEventCount !== null) {
+        const eventDelta = (eventCount - previousEventCount) & 0xff;
+        const accumulatedDelta = (accumulated - previousAccumulated) & 0xffff;
+        t.equal(eventDelta, 1, 'event count advances by one per trainer page');
+        t.equal(accumulatedDelta, 250, 'accumulated power advances by one power sample per event');
+        ratios.push(accumulatedDelta / eventDelta);
+      }
+      previousEventCount = eventCount;
+      previousAccumulated = accumulated;
+    }
+    const average = ratios.reduce((sum, value) => sum + value, 0) / ratios.length;
+    t.equal(average, 250, 'ranked power (accumulated delta / event delta) equals instantaneous power, not 4x/2x');
+    t.equal(server.fecAccumulatedPower, trainerPages.length * 250, 'FE-C accumulation is independent of the power channel ticks');
+    t.notEqual(server.fecAccumulatedPower, server.accumulatedPower, 'FE-C accumulated power is not driven by the 4 Hz power profile counter');
   } finally {
     tracker.restore();
   }
@@ -475,6 +650,13 @@ test('AntServer speed/cadence tick broadcasts combined and split profiles', t =>
     const combined = stick.writes[0];
     t.equal(combined.length, 9, 'combined page has channel plus 8 bytes');
     t.equal(combined[0], 2, 'combined broadcast on channel 2');
+    t.deepEqual([...combined], [
+      2,
+      0x00, 0x04, // crank event time 1024 (1/1024 s ticks) little-endian
+      0x05, 0x00, // crank revolutions 5
+      0x00, 0x06, // wheel event time 1536
+      0x0c, 0x00, // wheel revolutions 12
+    ], 'combined speed/cadence page carries four little-endian 16-bit fields');
     t.deepEqual([...stick.writes[1]], [4, ...buildSplitSpeedPage({wheelEventTime: 1536, wheelRevolutions: 12})], 'dedicated speed page');
     t.deepEqual([...stick.writes[2]], [5, ...buildSplitCadencePage({crankEventTime: 1024, crankRevolutions: 5})], 'dedicated cadence page');
 

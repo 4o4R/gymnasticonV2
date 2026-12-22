@@ -12,4 +12,4 @@ if [ ! -f "${BUILD_SCRIPT}" ]; then
 fi
 
 cd "${PI_SD_DIR}" # align the working directory so relative paths inside build.sh (like ../config) resolve correctly
-exec bash "${BUILD_SCRIPT}" "$@" # delegate to the real script using bash so execute permissions are not required
+exec bash -e "${BUILD_SCRIPT}" "$@" # delegate with errexit so a failed clone/checkout cannot silently continue

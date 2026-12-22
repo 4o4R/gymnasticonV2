@@ -238,22 +238,22 @@ export const options = {
   'power-smoothing': {
     describe: '<0-1> exponential smoothing factor for power output',
     type: 'number',
-    default: 0.8,
+    default: defaults.powerSmoothing,
   },
   'health-check-interval': {
     describe: '<ms> interval for health monitor checks',
     type: 'number',
-    default: 5000,
+    default: defaults.healthCheckInterval,
   },
   'connection-timeout': {
     describe: '<ms> timeout for BLE connection attempts',
     type: 'number',
-    default: 10000,
+    default: defaults.connectionTimeout,
   },
   'connection-retries': {
     describe: '<count> maximum BLE connection retries',
     type: 'number',
-    default: 3,
+    default: defaults.connectionRetries,
   },
   'connection-retry-delay': {
     describe: '<ms> wait before retrying bike startup after a failure',

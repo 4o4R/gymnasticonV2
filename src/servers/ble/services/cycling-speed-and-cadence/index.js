@@ -4,7 +4,7 @@ import {CscFeatureCharacteristic} from './characteristics/csc-feature.js'; // Fe
 import {ScControlPointCharacteristic} from './characteristics/sc-control-point.js'; // Mandatory control point for cumulative value + calibration requests.
 
 export class CyclingSpeedAndCadenceService extends PrimaryService { // BLE CSC service wrapper that keeps measurement + feature in sync.
-  constructor(capabilities = { supportWheel: false, supportCrank: true }) { // Accept capability flags describing which optional fields are supported.
+  constructor(capabilities = { supportWheel: true, supportCrank: true }) { // Accept capability flags describing which optional fields are supported.
     const measurement = new CscMeasurementCharacteristic(); // Instantiate measurement characteristic once so we can reuse it.
     const feature = new CscFeatureCharacteristic({ // Build the feature characteristic using the initial capability map.
       wheel: !!capabilities.supportWheel, // Normalize to booleans so the characteristic sees a clean value.

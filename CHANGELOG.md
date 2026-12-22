@@ -1,20 +1,38 @@
 # Changelog
 
-## [3.4.0] - 2026-12-22
+## [3.5.0] - 2026-12-22
 ### Added
-- Optional external BLE Cycling Speed and Cadence (CSC) sensors now use the standard CSC service (`0x1816`) and characteristic (`0x2a5b`). Wheel and crank sensors are opt-in (`speedSensorEnabled` / `cadenceSensorEnabled`, disabled by default to avoid extra scanning on single-radio Pi Zero systems); `speedSensorName` / `cadenceSensorName` filter by advertised name, and wheel speed uses the configured `speedFallback.circumferenceM`. Native bike speed/cadence takes precedence, then external CSC data, then the cadence-based speed estimate.
-- MAC address pinning for the Schwinn IC4 / Schwinn 290 (`ic4Address`), LifeFitness IC5 (`ic5Address`), and Schwinn IC8 / Bowflex C6 (`ic8Address`) profiles.
-- IC8 / Bowflex C6 can derive speed from CSC wheel data when FTMS speed is absent.
-- FTMS Indoor Bike Data now reads the optional energy, heart-rate, MET, elapsed-time, and remaining-time fields. Console heart rate is forwarded to the ride outputs, and a field a console stops sending is cleared after 5 seconds.
-- `heartRateDevice` configuration default (the CLI flag already existed) and per-device failure backoff so an unusable strap/watch no longer forces continuous rediscovery.
-- Unit tests for the standard CSC speed/cadence sensors, Peloton serial client, IC5 matching/pinning, and cycling-power clamping.
+- JSON configuration is validated against a schema before reaching the app. Invalid types/ranges/enums, unknown keys, `null`/array files, UTF-8 BOMs, and trailing commas now produce clear `[gym-config]` warnings and per-key fallbacks instead of crashing/restarting, silently disabling timers, or concatenating strings into wattage. `--config` works again alongside `--config-path`, and `"antAuto": false` in JSON is honored.
+- Bootfs SSH opt-in: `gymnasticon-ssh.env` (`SSH_ENABLE=1`, `SSH_AUTHORIZED_KEY` or `SSH_PASSWORD`) enables SSH per boot on the read-only overlay image.
+- Spec-derived FTMS, CSC, ANT+, Keiser, Peloton, Flywheel and config/CLI regression tests; ANT+ tests assert actual channel device type, period, RF and device IDs.
+- `scripts/patch-dependencies.cjs` fixes the `gd-ant-plus@0.0.29` checksum bug (`(checksum ^ byte) % 0xFF` → `& 0xFF`) on install, idempotently.
+- `powerSmoothing` option (default `0.8`) is documented; `powerSmoothing`/`healthCheckInterval`/`connectionTimeout`/`connectionRetries` have defaults.
 
 ### Fixed
-- FTMS Indoor Bike Data flags bit 0 ("More Data") is treated as "instantaneous speed absent" rather than a fragmented record, so consoles that set it no longer stall telemetry.
-- The `ftms` connect budget now includes the console-sleep wait when waiting for a console to sleep; the idle-rest scan goes through the shared scan coordinator and is always stopped.
-- Peloton serial handling: malformed/truncated frames and invalid digits are ignored, power and cadence expire independently, serial errors close the port and emit a single disconnect instead of crashing, and a connect attempt can be cancelled while the port is opening.
+- External BLE CSC speed/cadence sensors work again: both clients called a noble method that does not exist (`discoverServicesAndCharacteristicsAsync`). The near-duplicate clients now share one implementation using `discoverSomeServicesAndCharacteristicsAsync`, with GATT setup deadlines, disconnect listeners, connect-armed watchdogs, unref'd timers, duplicate-frame suppression, wrap/plausibility clamping, shared wheel+crank link handling, and self-advertisement exclusion.
+- FTMS Indoor Bike Data flags bits 8–12 now match the FTMS 1.0 spec (expended energy group, heart rate, MET, elapsed, remaining). Elapsed time can no longer be misread as heart rate. Split records (More Data bit) are merged without blanking power/cadence, while always-set More Data frames flush safely; tests account for every byte including the SP900 trailing vendor byte. FtmsBikeClient forwards resistance, expires omitted fields correctly, releases the GATT link on failed connects, releases silent consoles on idle timeout, and wakes/sleeps correctly on reconnect. IC4/IC5/IC8 connect failures release the peripheral; IC8 matching rejects “8C6E”/“C61A”/“Schwinn 170” false positives.
+- ANT+: Bike Speed and Bike Cadence use the spec periods `8118` and `8102`; FE-C page 0x19 accumulated power matches its event count; FE page 0x10 equipment type is `0x19`; HRM page 0 no longer carries operating time (page 1 does); device IDs allocate uniquely through `1`–`65535` skipping wildcard `0`; the ANT stick has an `error` listener, survives unplug/self-reset, and `close()` never throws.
+- Keiser: anchored name/payload matching rejects headphone/non-Keiser devices; disconnect cancels discovery; scanStop is repaired in the shared scan coordinator; first-speed baseline no longer reports ~4× speed; configured `bikeDisconnectTimeout` (including `0`) is respected and synthetic zero stats no longer reset the app timer; gear/calories/duration/distance are exposed in diagnostics/stats and a throttled `[keiser]` log; the equipment-ID-0 hint logs once per process.
+- Peloton validates frame header/length/checksum and ignores malformed frames; late cancelled opens cannot disconnect a newer connection. Flywheel selects notify/write UART characteristics by UUID rather than handle order. Bot `disconnect()` is async so app teardown `.catch()` works.
+- App/radio: maintenance runs between rides; timed-out `disconnectPeripheral` can retry; stale-link handles are scoped per adapter; explicit `serverAdapters` stays sticky; HR client/self-exclusion rebuild survives noble fallback; failed advertising at ride start is retried without dropping the bike; keep-alive pings reset during real rides; `bikeConnectTimeout: 0` uses a safe finite default; speed estimator returns 0 at 0 cadence and validates bounds; adapter names are strictly validated and passed via `execFileSync` (no shell); hotplug probing is throttled to 60 s mid-ride; pause/grace timing (up to 120 s by default) is documented accurately.
+- Installer re-runs reuse an existing checkout and keep the service unit if an update fails; uses `--production` (npm 6 on Node 14 ignores `--omit=dev`); installs `usbutils`; removes passwordless console autologin and avoids restarting getty; image stage fixes serial-console sed, rootfs firmware source, Wi-Fi PSK/SSID encoding for special characters, and wrapper error handling. Images ship with no default password, no autologin and SSH disabled by default.
+- BLE HR clamps to 0–255 instead of wrapping (`300` no longer becomes `44`); CSC Feature starts as `0x0003` (wheel+crank). Cycling Power clamps power and crank encoding is tested. Stats logging is throttled at info level, per-sample at debug.
+- Removed dead code and false-confidence files (`src/bikes/base.js`, `src/util/platform.js`, `src/util/metrics.js`, `verify-fixes.js`, `src/test/multi-sensor-integration.mjs`, Keiser `startScanWithFallback`, extended-scan plumbing, dead advertising payload builder), removed unused `tape` production dependency, and made `npm run lint` cover `.mjs`.
+- Corrected inaccurate CHANGELOG/README claims (bootfs is read-only after first boot, ANT+ stick is output-only, `heartRateDevice` opt-in, sensor retry behavior, image SSH credentials, and previous release notes).
+
+## [3.4.0] - 2026-12-22
+### Added
+- Optional external BLE CSC wheel/cadence sensor options were introduced but were non-functional until the client fixes in 3.5.0.
+- MAC address pinning for the Schwinn IC4 / Schwinn 290 (`ic4Address`), LifeFitness IC5 (`ic5Address`), and Schwinn IC8 / Bowflex C6 (`ic8Address`) profiles.
+- IC8 / Bowflex C6 can derive speed from CSC wheel data when FTMS speed is absent.
+- `heartRateDevice` configuration default (the CLI flag already existed) and per-device failure backoff so an unusable strap/watch no longer forces continuous rediscovery.
+- Unit tests for the Peloton serial client, IC5 matching/pinning, and cycling-power clamping.
+
+### Fixed
+- The `ftms` connect budget now includes the console-sleep wait when waiting for a console to sleep; the idle-rest scan goes through the shared scan coordinator and is always stopped. (FTMS flag decoding and More Data handling were corrected in 3.5.0.)
+- Peloton serial handling: truncated frames and invalid digits are ignored, power and cadence expire independently, serial errors close the port and emit a single disconnect instead of crashing, and a connect attempt can be cancelled while the port is opening. (Header/checksum validation was added in 3.5.0.)
 - IC4 no longer requires the FTMS service UUID in the advertisement, falls back to `subscribeAsync()` when the manual CCCD write is unavailable, and handles cancelled connects.
-- IC5 autodetection is limited to IC5/bike-specific names instead of matching broad "Life Fitness" equipment; IC8 nameless detection requires both CSC and FTMS UUIDs; IC8 optional service failures no longer abort the connection; IC8 resistance accepts one- or two-byte payloads; native power/cadence is forwarded without extra smoothing; disconnect resets runtime state.
+- IC5 autodetection is limited to IC5/bike-specific names instead of matching broad "Life Fitness" equipment; IC8 nameless detection requires both CSC and FTMS UUIDs; IC8 optional service failures no longer abort the connection; IC8 resistance accepts one- or two-byte payloads; IC8 no longer adds its own power smoother (the app still applies the configured `powerSmoothing` EWMA); disconnect resets runtime state.
 - Flywheel connection-parameter updates use an `hcitool` path fallback, a bounded timeout, and log a visible warning when the workaround cannot run instead of failing silently.
 - Heart-rate client honours a configured device name as a strict filter, backs off failed devices, and drops a silent connected sensor after a stale timeout so scanning can recover.
 - Cycling Power Measurement clamps power to the signed 16-bit range instead of throwing on out-of-range values.
@@ -24,13 +42,13 @@
 ### Added
 - Keiser M Series broadcasts now parse and forward the console heart rate (5 kHz strap), native distance (km or miles), gear, calories, and duration. Keiser speed now uses the console's native distance (held between 0.1 km / 0.1 mile increments) instead of only the cadence estimate.
 - Additive ANT+ profiles are broadcast alongside the existing Bicycle Power and combined Speed/Cadence channels and are enabled by default: Heart Rate Monitor (device type `0x78`, device id + 2), dedicated Bike Speed (`0x7B`, +3) and Bike Cadence (`0x7A`, +4), and FE-C indoor trainer (device type `0x11`, +5) with general FE and trainer data pages. Disable any of them with `antHrmEnabled`, `antFeCEnabled`, or `antSplitSpeedCadenceEnabled` in `gymnasticon.json`. FE-C is telemetry-only and never changes resistance.
-- ANT+ manufacturer/product common pages identify the power meter and FE-C trainer to watches and head units.
+- ANT+ manufacturer/product common pages are sent with placeholder identity values (`manufacturerId 0xFFFF`, model `1`, serial `1`), configurable in 3.5.0+ via `AntServer` options.
 - Heart-rate output is now independent from external BLE sensor scanning: the BLE Heart Rate Service and ANT+ HRM are available by default whenever heart rate comes from the bike console or a strap/watch. `heartRateSource` (`auto`, `bike`, or `sensor`) chooses precedence; `auto` prefers a fresh BLE strap/watch reading and falls back to console heart rate.
 - README documents `speedFallback` JSON and CLI options plus the new ANT+ profiles.
 
 ### Fixed
 - Explicit `--speed-*` CLI flags now override a `speedFallback` object in `gymnasticon.json` instead of being silently replaced by it.
-- Keiser match diagnostics no longer log on every advertisement, and a console reporting the factory-default equipment ID `0` logs a one-time hint when multiple consoles may be nearby.
+- Keiser match diagnostics no longer log on every advertisement; a console reporting the factory-default equipment ID `0` logs a hint (made once-per-process in 3.5.0).
 
 ## [3.2.1] - 2026-12-21
 ### Changed
@@ -42,7 +60,7 @@
 - Single-radio link tuning: central links request a 30-50 ms connection interval instead of noble's 7.5-15 ms, the advertised peripheral link asks the receiver for the same interval and a 4 s supervision timeout, and link parameters, parameter-update answers and disconnect reasons are logged as `[ble-link]` lines.
 
 ### Fixed
-- The manual installer (`deploy/install.sh`) downloads Node.js from the official nodejs.org archives and verifies it against SHASUMS256.txt, because NodeSource's Node 14 setup script installs a stale signing key on current Raspberry Pi OS images.
+- The manual installer (`deploy/install.sh`) downloads Node.js from the official nodejs.org archives (unofficial-builds for armv6l, which does not have official builds) and verifies it against SHASUMS256.txt, because NodeSource's Node 14 setup script installs a stale signing key on current Raspberry Pi OS images.
 - Advertise the sensor with a Complete Local Name (and in the advertisement itself when it fits), so Garmin devices list it when pairing.
 - Pad the HCI socket filter from 14 to 16 bytes. Linux 6.9+ rejects the shorter filter, leaving noble stuck in state `unknown` with no devices found.
 - On a shared radio, bleno no longer adopts the bike's connection as its main link, so a watch disconnect still resumes advertising.
@@ -57,7 +75,7 @@
 ## [3.1.0] - 2026-12-16
 ### Fixed
 - Malformed ANT+ device ID types fall back to the default at startup. Valid numeric strings continue to preserve existing power pairings.
-- The Raspberry Pi image builder packages its source from a clean checkout.
+- The Raspberry Pi image builder packages the checked-out working tree into its source archive; commit all changes before building release images.
 - A partial `gymnasticon.json` is no longer ignored. A file missing the required `bike` or `serverName` used to be discarded entirely (except a few adapter/ANT+ keys read earlier), so settings such as `powerScale` silently did not apply. Missing required fields are now filled from the defaults and marked `(not in file; default)` in the startup log.
 - Speed and cadence shown by ANT+ and Bluetooth receivers no longer jump above and below the bike's displayed values (for example a steady 90 rpm read as alternating 60/120 rpm). The "last wheel/crank event" times are now the moments the last whole revolutions were completed instead of the time the bike's stats message arrived, so whole-revolution rounding and Bluetooth delivery jitter no longer distort the computed values. Revolution counts (and therefore distance) are unchanged.
 - Revolution timing uses a monotonic clock instead of the wall clock, so the system clock being set after boot (common on a Pi with no real-time clock) can no longer add phantom distance or produce a speed spike. Event times also come from an internal timeline that only moves forward, so even a backwards timestamp from any source cannot freeze them.
@@ -202,7 +220,7 @@
   - IC8: added peripheral-disconnect handling so the app stops advertising stale power/cadence when the bike drops; `disconnect()` now resets crank state.
   - Health monitor: `stale` events are emitted only on the transition into staleness (with recovery on fresh data) instead of every interval, and a zero/negative interval no longer spins a tight loop.
 - **Sensor / protocol correctness**
-  - Fixed HCI-version parsing in adapter detection (hex `0x0b` and decimal codes) and the extended-scan threshold, so `NOBLE_EXTENDED_SCAN` is only enabled on Bluetooth 5.0+ radios.
+  - Removed the non-functional extended-scan threshold plumbing in 3.5.0; the pinned noble ignores `NOBLE_EXTENDED_SCAN`.
   - Keiser: no longer accepts arbitrary nameless BLE devices that merely share the ubiquitous `02 01` advertisement prefix.
   - Peloton: truncated telemetry frames no longer emit `NaN` power/cadence.
   - Power/speed estimators now guard against `NaN` inputs instead of propagating them.
