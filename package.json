@@ -26,13 +26,14 @@
     "src",
     "!src/test",
     "scripts",
-    "stubs"
+    "stubs",
+    "THIRD-PARTY-NOTICES.md"
   ],
   "publishConfig": {
     "access": "public"
   },
   "author": "<ptx2@ptx2.net>",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "dependencies": {
     "@abandonware/bleno": "0.5.1-3",
     "@abandonware/bluetooth-hci-socket": "0.5.3-10",

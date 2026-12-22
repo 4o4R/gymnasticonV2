@@ -245,3 +245,7 @@ npm run dev
 ## Project Lineage
 
 Gymnasticon V2 builds on the original [ptx2/gymnasticon](https://github.com/ptx2/gymnasticon) project and the research documented at [ptx2.net](https://ptx2.net/posts/unbricking-a-bike-with-a-raspberry-pi/). This fork focuses on modern Raspberry Pi images, more robust Bluetooth adapter handling, additional bike profiles, and a cleaner install path.
+
+## License
+
+Gymnasticon V2 is source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE): MIT-style terms for everyone except Anthropic, PBC and its affiliates. Portions derived from the original [ptx2/gymnasticon](https://github.com/ptx2/gymnasticon) project remain under the MIT License; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
