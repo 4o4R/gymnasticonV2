@@ -424,6 +424,70 @@ try {
   t.end();
 });
 
+test('actual App rebuild allocates a fresh patched bleno instance instead of a retired one', t => {
+  const result = spawnSync(process.execPath, ['--input-type=module'], {
+    encoding: 'utf8', timeout: 10000,
+    input: String.raw`
+import assert from 'assert';
+import {createRequire} from 'module';
+import {EventEmitter} from 'events';
+import path from 'path';
+const require = createRequire(path.join(process.cwd(), 'package.json'));
+let rawCount = 0;
+class Socket extends EventEmitter {
+  constructor() { super(); this.writes = []; this.stops = 0; }
+  bindRaw(id) { this.id = id; this.rawNumber = ++rawCount; return id; }
+  bindControl() { return 0; }
+  start() {} stop() { this.stops++; } isDevUp() { return true; } setFilter() {}
+  write(buffer) {
+    this.writes.push(Buffer.from(buffer));
+    if (!this.rawNumber || buffer[0] !== 1) return;
+    const opcode = buffer.readUInt16LE(1);
+    const complete = result => {
+      const params = Buffer.from([1, opcode & 255, opcode >> 8, 0, ...result]);
+      setImmediate(() => this.emit('data', Buffer.concat([Buffer.from([4, 14, params.length]), params])));
+    };
+    if (opcode === 0x1001) complete([7, 0, 0, 7, 15, 0, 0, 0]);
+    else if (opcode === 0x1009) complete([6, 5, 4, 3, 2, 1]);
+    else if (opcode === 0x2006) complete([]);
+    else if (opcode === 0x200a && (buffer[4] === 0 || this.rawNumber > 1)) complete([]);
+  }
+}
+const native = require.resolve('@abandonware/bluetooth-hci-socket');
+require.cache[native] = {id: native, filename: native, loaded: true, exports: Socket};
+const {App} = await import('./src/app/app.js');
+const noble = new EventEmitter(); noble.state = 'poweredOn';
+const app = new App({noble, antEnabled: false, heartRateEnabled: false,
+  bike: 'bot', bikeAdapter: 'hci0', serverAdapter: 'hci1', serverAdapters: ['hci1'],
+  healthMonitor: {on() {}, stop() {}}, speedSensorEnabled: false, cadenceSensorEnabled: false});
+app.logger = {log() {}, warn() {}, error() {}};
+try {
+  await app.initializeBleServers();
+  const oldServer = app.server.entries[0].server;
+  await app.resetBleServers();
+  assert.strictEqual(oldServer.retired, true);
+  assert.strictEqual(oldServer.bleno.__gymnasticonStopped, true);
+  await app.initializeBleServers();
+  const newServer = app.server.entries[0].server;
+  assert.notStrictEqual(newServer, oldServer, 'server binding is fresh');
+  assert.notStrictEqual(newServer.bleno, oldServer.bleno, 'retired bleno singleton is never reused');
+  assert.notStrictEqual(newServer.bleno._bindings, oldServer.bleno._bindings, 'fresh HCI bindings are allocated');
+  assert.strictEqual(newServer.bleno._bindings._hci.__gymnasticonMainHandlePatched, true, 'main-handle patch applied');
+  assert.strictEqual(newServer.bleno._bindings._gap.__gymnasticonCompleteNamePatched, true, 'complete-name patch applied');
+  assert.ok(newServer.bleno.__gymnasticonAdvertising, 'advertising guard applied');
+  await app.ensureServerStarted('rebuild-check');
+  assert.strictEqual(newServer.state, 'started');
+  assert.strictEqual(app.serverStarted, true);
+  await app.stop();
+} finally {
+  await app.cleanup();
+}
+`,
+  });
+  t.equal(result.status, 0, result.stderr || result.stdout || 'fresh patched bleno rebuild passed');
+  t.end();
+});
+
 test('output recovery coalesces retries and shutdown cancels a pending factory', async t => {
   const old = createServer(createFakeBleno());
   let finishOpen;

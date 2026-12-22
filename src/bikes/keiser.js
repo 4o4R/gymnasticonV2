@@ -371,6 +371,7 @@ export class KeiserBikeClient extends EventEmitter {
     this.state = 'disconnected';
     this.now = typeof options.now === 'function' ? options.now : monotonicSeconds;
     this.logger = options.logger || console;
+    this.quietDiscovery = Boolean(options.quietDiscovery);
     this.bikeDisconnectTimeout = normalizeBikeDisconnectTimeout(
       options.bikeDisconnectTimeout ?? options.disconnectTimeout
     );
@@ -416,6 +417,12 @@ export class KeiserBikeClient extends EventEmitter {
     return this.lastDiagnostics ? {...this.lastDiagnostics} : null;
   }
 
+  logDiscovery(...args) {
+    if (!this.quietDiscovery) {
+      console.log(...args);
+    }
+  }
+
   /**
    * Bike behaves like a BLE beacon. Simulate connect by looking up MAC address
    * scanning and filtering subsequent announcements from this address.
@@ -441,9 +448,9 @@ export class KeiserBikeClient extends EventEmitter {
         this.targetAddress ? `address=${this.targetAddress}` : null,
         this.targetEquipmentId !== null ? `equipmentId=${this.targetEquipmentId}` : null,
       ].filter(Boolean).join(', ');
-      console.log(`[keiser] Starting Keiser bike scan (timeout: ${scanTimeoutMs}ms, ${selector})...`);
+      this.logDiscovery(`[keiser] Starting Keiser bike scan (timeout: ${scanTimeoutMs}ms, ${selector})...`);
     } else {
-      console.log(`[keiser] Starting Keiser bike scan (timeout: ${scanTimeoutMs}ms)...`);
+      this.logDiscovery(`[keiser] Starting Keiser bike scan (timeout: ${scanTimeoutMs}ms)...`);
     }
     debuglog(`Starting Keiser bike scan with timeout ${scanTimeoutMs}ms`);
 
@@ -468,8 +475,8 @@ export class KeiserBikeClient extends EventEmitter {
       }
 
       if (!peripheral) {
-        console.log('[keiser] ERROR: Bike not found (scan failed or interrupted)');
-        console.log('[keiser] Check: Is M3i powered on? Is it in BLE range? Does console show "M3i" or "M3"?');
+        this.logDiscovery('[keiser] ERROR: Bike not found (scan failed or interrupted)');
+        this.logDiscovery('[keiser] Check: Is M3i powered on? Is it in BLE range? Does console show "M3i" or "M3"?');
         debuglog('Keiser bike not found after scan timeout - bike may not be powered on or in range');
         throw new Error('Unable to find Keiser bike - check bike power and BLE signal');
       }

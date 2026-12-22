@@ -498,12 +498,6 @@ export const main = async () => {
             // Bleno is used to advertise to and connect with fitness apps
             process.env.BLENO_HCI_DEVICE_ID = blenoAdapterId;
         }
-
-        // Set maximum number of simultaneous connections if not already set
-        // This allows multiple apps to connect at once (e.g., Zwift + heart rate app)
-        if (!process.env.BLENO_MAX_CONNECTIONS) {
-            process.env.BLENO_MAX_CONNECTIONS = '3';
-        }
     }
 
     // Teaching note: multi-role is only needed when one adapter handles both

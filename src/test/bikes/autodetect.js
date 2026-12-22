@@ -106,6 +106,38 @@ test('autodetect ignores Keiser review packets and still falls back to the defau
   t.end();
 });
 
+test('quietDiscovery suppresses repeated autodetect scan noise', async (t) => {
+  const noble = new EventEmitter();
+  noble.startScanningAsync = async () => {};
+  noble.stopScanningAsync = async () => {};
+
+  const logs = [];
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  console.log = (...args) => { logs.push(args.join(' ')); };
+  console.warn = (...args) => { logs.push(args.join(' ')); };
+  try {
+    const pending = createBikeClient(
+      {bike: 'autodetect', defaultBike: 'keiser', bikeConnectTimeout: 0.003, pelotonPath: undefined, quietDiscovery: true},
+      noble
+    );
+    setTimeout(() => {
+      noble.emit('discover', {
+        address: 'aa:bb:cc:dd:ee:04',
+        advertisement: {localName: 'RandomThing'},
+      });
+    }, 0);
+    const client = await pending;
+    t.ok(client instanceof KeiserBikeClient, 'still falls back to the default Keiser client');
+    t.equal(client.quietDiscovery, true, 'quiet flag is forwarded to the fallback client');
+    t.deepEqual(logs, [], 'autodetect emits no repeated scan lines');
+  } finally {
+    console.log = originalLog;
+    console.warn = originalWarn;
+  }
+  t.end();
+});
+
 test('autodetect warns when the radio sees no advertisements at all', async (t) => {
   const noble = new EventEmitter();
   noble.startScanningAsync = async () => {};

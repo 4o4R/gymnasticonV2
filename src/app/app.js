@@ -57,6 +57,8 @@ const ADAPTER_PROBE_MIN_INTERVAL_MS = 15000; // How often idle maintenance re-de
 const ADAPTER_PROBE_RIDE_INTERVAL_MS = 60000; // Throttle the synchronous sysfs/hciconfig/lsusb probe while a ride is live.
 const SERVER_RETRY_MIN_INTERVAL_MS = 15000; // Floor between automatic attempts to restore a missing BLE output.
 const ANT_PRESENCE_PROBE_INTERVAL_MS = 10000; // Throttle mid-ride ANT+ USB stick presence checks.
+const BIKE_WAIT_LOG_INTERVAL_MS = 10 * 60 * 1000; // Repeat idle bike-wait summaries at most every 10 minutes.
+const DISCOVERY_WATCHDOG_MARGIN_MS = 5000; // Give autodetect fallback a margin for event-loop stalls after its scan window.
 const DEFAULT_BIKE_CONNECT_TIMEOUT_SECONDS = 30; // Safe fallback when bikeConnectTimeout is 0/negative/invalid.
 const HEART_RATE_STALE_SECONDS = 10; // External BLE heart-rate readings older than this fall back to console heart rate in auto mode.
 const EXTERNAL_SENSOR_STALE_SECONDS = 5; // Optional BLE speed/cadence readings older than this are ignored.
@@ -215,6 +217,9 @@ export class App {
       this.maintainConnections().catch(error => this.logger.warn(`Connection recovery failed: ${error.message}`));
     });
     this.maintenanceOperation = null;
+    this.bikeScanAttempts = 0;
+    this.bikeWaitLogged = false;
+    this.lastBikeWaitLogAt = 0;
     this.hrStartOperation = null;
     this.hrRetryAt = 0;
     this.hrRetryDelayMs = 5000;
@@ -325,7 +330,6 @@ export class App {
     // so convert "hci0" style names before setting them.
     this.setBikeAdapter(this.opts.bikeAdapter, 'startup');
     this.setServerAdapter(this.opts.serverAdapter, 'startup');
-    process.env['BLENO_MAX_CONNECTIONS'] = '3';
 
     // Teaching note: multi-role is only required when one adapter must both
     // scan and advertise. With two adapters, leaving this unset avoids older
@@ -462,7 +466,10 @@ export class App {
             includeHeartRate: this.heartRateBleOutputEnabled,
           });
         };
-        const server = await createServer(entries.length > 0);
+        // Always start from a fresh bleno module instance. The require-cached
+        // bleno export is a singleton whose HCI socket is stopped when the old
+        // binding is retired, so a rebuild must never be handed that instance.
+        const server = await createServer(true);
         entries.push({adapter, server, createServer});
       }
     } catch (error) {
@@ -507,6 +514,43 @@ export class App {
     }
   }
 
+  hasConnectedCentral() {
+    const entries = this.server?.activeEntries || this.server?.entries || [];
+    return entries.some(({server}) => (server?.connectionCount || 0) > 0);
+  }
+
+  currentServerAdaptersPresent() {
+    const entries = this.server?.activeEntries || this.server?.entries || [];
+    const current = entries
+      .map(({adapter}) => normalizeAdapterName(adapter) || adapter)
+      .filter(Boolean);
+    if (!current.length) {
+      return true;
+    }
+    let detected;
+    try {
+      const detect = typeof this.opts.detectAdapters === 'function' ? this.opts.detectAdapters : detectAdapters;
+      const result = detect();
+      detected = Array.isArray(result?.adapters) ? result.adapters : (Array.isArray(result) ? result : null);
+    } catch (_error) {
+      return true; // Cannot prove the live adapter vanished; keep the receiver attached.
+    }
+    if (!detected) {
+      return true;
+    }
+    const present = new Set(detected.map(adapter => normalizeAdapterName(adapter) || String(adapter)));
+    return current.every(adapter => present.has(adapter));
+  }
+
+  shouldDeferServerRebuild() {
+    return Boolean(
+      this.serverStarted &&
+      this.pendingServerRebuild &&
+      this.hasConnectedCentral() &&
+      this.currentServerAdaptersPresent()
+    );
+  }
+
   /**
    * @param {string} reason - short reason for logs.
    * @returns {Promise<void>}
@@ -518,6 +562,10 @@ export class App {
       return; // Teaching note: skip work when advertising is already live.
     }
     if (this.pendingServerRebuild) {
+      if (this.shouldDeferServerRebuild()) {
+        this.logger.log('[gym-app] deferring BLE output rebuild while a central is connected');
+        return;
+      }
       // Adapter roles or service selection changed while an output was live;
       // the entries still point at the old configuration, so replace them.
       this.pendingServerRebuild = false;
@@ -703,6 +751,32 @@ export class App {
     }
   }
 
+  isBikeWaitingError(error) {
+    if (!error || error.code === 'BLE_CONNECTION_CLEANUP_FAILED') {
+      return false;
+    }
+    const message = String(error.message || error);
+    return /unable to find .*bike/i.test(message) || /bike (?:discovery|connect) watchdog expired/i.test(message);
+  }
+
+  logBikeWaiting(error, retryDelayMs) {
+    this.bikeScanAttempts += 1;
+    const now = Date.now();
+    if (!this.bikeWaitLogged) {
+      this.bikeWaitLogged = true;
+      this.lastBikeWaitLogAt = now;
+      this.logger.log(
+        `waiting for the bike: ${error.message || error}; retrying in ${retryDelayMs / 1000}s (adjust with --connection-retry-delay)`
+      );
+      return;
+    }
+    if (now - this.lastBikeWaitLogAt >= BIKE_WAIT_LOG_INTERVAL_MS) {
+      this.lastBikeWaitLogAt = now;
+      const scans = this.bikeScanAttempts;
+      this.logger.log(`waiting for the bike (${scans} scan attempt${scans === 1 ? '' : 's'} since the last connection)`);
+    }
+  }
+
   async maintainAntOutput() {
     if (!this.antEnabled || !this.antStick || !this.antServer) return;
     const now = Date.now();
@@ -774,9 +848,21 @@ export class App {
               this.nextServerRetryAt = Date.now() + SERVER_RETRY_MIN_INTERVAL_MS;
             }
           }
+          if (this.serverStarted && this.pendingServerRebuild && !this.shouldDeferServerRebuild()) {
+            const rebuildReason = this.hasConnectedCentral() ? 'adapter-missing' : 'central-disconnected';
+            this.logger.log(`[gym-app] applying queued BLE output rebuild (${rebuildReason})`);
+            this.pendingServerRebuild = false;
+            await this.resetBleServers();
+            try {
+              await this.ensureServerStarted(`queued-rebuild-${rebuildReason}`);
+            } catch (error) {
+              this.logger.warn(`[gym-app] queued BLE output rebuild failed; retrying: ${error.message}`);
+              this.nextServerRetryAt = Date.now() + SERVER_RETRY_MIN_INTERVAL_MS;
+            }
+          }
           // A healthy live output stays connected across adapter role changes
-          // (for example a new dongle appearing mid-ride). pendingServerRebuild
-          // remains queued until the next time advertising starts.
+          // while a central is connected; maintenance applies the queued rebuild
+          // after the central disconnects or the live adapter disappears.
         } else if (Date.now() >= this.nextServerRetryAt) {
           // Every output failed during the ride; restore one without waiting
           // for another bike cycle.
@@ -889,9 +975,10 @@ export class App {
       // opens the newly chosen adapters.
       await this.resetBleServers();
     } else if (rolesChanged) {
-      // Keep the current output live; the next start rebuilds from the new roles.
+      // Rebuild once a connected central disconnects (or the live adapter
+      // disappears); otherwise the next advertising start consumes the queue.
       this.pendingServerRebuild = true;
-      this.logger.log('[gym-app] new adapter roles apply the next time advertising starts');
+      this.logger.log('[gym-app] new adapter roles queued for BLE output rebuild');
     }
     return true;
   }
@@ -1466,7 +1553,10 @@ export class App {
       while (this.keepRunning) { // Keep looping until shutdown or we successfully complete the full startup sequence.
         try {
           this.clearRestartRequest();
-          this.logger.log('connecting to bike...'); // Show progress on the console so headless installs still provide feedback.
+          const quietDiscovery = this.bikeWaitLogged;
+          if (!quietDiscovery) {
+            this.logger.log('connecting to bike...'); // Show progress on the console so headless installs still provide feedback.
+          }
           // Free the radio from optional sensor scans before bike discovery.
           await this.releaseScanOwnership('bike-connect');
           if (!this.keepRunning) break;
@@ -1476,7 +1566,13 @@ export class App {
           // before returning a fallback, which still needs time to connect.
           this.bikeConnectInProgress = true;
           try {
-            this.bike = await this.raceConnectWatchdog(this.createBikeClient({...this.opts, scanCoordinator: this.scanCoordinator}, this.noble), {discovery: true});
+            this.bike = await this.raceConnectWatchdog(
+              this.createBikeClient(
+                {...this.opts, scanCoordinator: this.scanCoordinator, quietDiscovery},
+                this.noble
+              ),
+              {discovery: true}
+            );
             this.updateHeartRateOutputForBike();
             // Teaching note: using bound handlers allows us to remove listeners when we reconnect.
             this.bike.on('disconnect', this.onBikeDisconnectBound); // Restart the app when the bike disconnects unexpectedly.
@@ -1495,6 +1591,9 @@ export class App {
             this.bikeConnectInProgress = false;
           }
           this.bikeConnected = true;
+          this.bikeScanAttempts = 0;
+          this.bikeWaitLogged = false;
+          this.lastBikeWaitLogAt = 0;
           this.receiverGraceActive = false;
           this.receiverGrace.cancel();
           this.logger.log(`bike connected ${this.bike.address}`); // Log the MAC so users can confirm which console paired.
@@ -1519,7 +1618,12 @@ export class App {
           // connection and stop advertising until we reconnect.
           await this.stopBikeConnection({ stopServer: true });
         } catch (e) {
-          this.logger.error(e); // Surface the failure reason so users can photograph the console for debugging.
+          const waiting = this.isBikeWaitingError(e);
+          if (waiting) {
+            this.logBikeWaiting(e, retryDelayMs);
+          } else {
+            this.logger.error(e); // Surface unexpected failures so users can photograph the console for debugging.
+          }
           this.clearRestartRequest(); // Retry errors already trigger a new connection attempt; discard stale pre-wait restart requests from the failed cycle.
           // Teaching note: stop advertising on errors so we only broadcast when
           // a bike is actually connected.
@@ -1528,7 +1632,9 @@ export class App {
           if (resetRadio && this.keepRunning) {
             await this.reinitializeNoble('unconfirmed-connection-cancellation');
           }
-          this.logger.log(`retrying connection in ${retryDelayMs / 1000}s (adjust with --connection-retry-delay)`); // Give a friendly heads-up that retries are automatic.
+          if (!waiting) {
+            this.logger.log(`retrying connection in ${retryDelayMs / 1000}s (adjust with --connection-retry-delay)`); // Give a friendly heads-up that retries are automatic.
+          }
           if (!this.keepRunning) {
             break;
           }
@@ -1574,7 +1680,7 @@ export class App {
       this.startupCancellations.add(cancel);
       const baseMs = this.bikeConnectTimeoutSeconds * 1000;
       if (discovery) {
-        timer = setTimeout(onTimeout, baseMs + 1000);
+        timer = setTimeout(onTimeout, baseMs + DISCOVERY_WATCHDOG_MARGIN_MS);
       } else if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
         timer = setTimeout(onTimeout, timeoutMs);
       } else {

@@ -467,6 +467,67 @@ test('App.onBikeDisconnect() stops optional speed/cadence sensor discovery', asy
   }
 });
 
+test('App.run() logs waiting for the bike once and throttles repeated idle failures', async (t) => {
+  const logs = [];
+  const errors = [];
+  const quietFlags = [];
+  let attempts = 0;
+  let now = 1700000000000;
+  const realDateNow = Date.now;
+  const app = createTestApp();
+  try {
+    Date.now = () => now;
+    app.createBikeClient = async (options) => {
+      quietFlags.push(Boolean(options.quietDiscovery));
+      attempts += 1;
+      const bike = new EventEmitter();
+      bike.address = 'AA:BB:CC:DD:EE:FF';
+      bike.connect = async () => {
+        throw new Error('Unable to find Keiser bike - check bike power and BLE signal');
+      };
+      bike.disconnect = async () => {};
+      return bike;
+    };
+    app.sleep = async () => {
+      if (attempts === 1) {
+        now += 1000;
+      } else if (attempts === 2) {
+        now += 10 * 60 * 1000;
+      } else {
+        app.keepRunning = false;
+      }
+    };
+    app.minimumRetryDelayMs = 0;
+    app.opts.connectionRetryDelay = 25;
+    app.logger = {
+      log: (...args) => logs.push(args.join(' ')),
+      warn: (...args) => logs.push(`warn:${args.join(' ')}`),
+      error: (...args) => errors.push(args.join(' ')),
+    };
+    app.attachNobleDiagnostics = () => {};
+    app.ensureBluetoothPoweredOn = async () => {};
+
+    await app.run();
+
+    t.equal(attempts, 3, 'idle bike discovery keeps retrying');
+    t.deepEqual(quietFlags, [false, true, true], 'repeat discovery cycles are quiet');
+    t.equal(errors.length, 0, 'expected bike-wait failures do not log error stacks');
+    const waitingLines = logs.filter(line => line.includes('waiting for the bike'));
+    t.equal(waitingLines.length, 2, 'first failure and 10-minute summary are logged');
+    t.ok(waitingLines[0].includes('Unable to find Keiser bike'), 'first failure keeps the diagnostic reason');
+    t.ok(waitingLines[1].includes('3 scan attempts'), 'repeat summary includes the scan count');
+    t.equal(logs.filter(line => line.includes('connecting to bike...')).length, 1, 'connection banner is not repeated while waiting');
+    t.equal(logs.filter(line => line.includes('retrying connection in')).length, 0, 'retry delay line is not repeated while waiting');
+  } finally {
+    Date.now = realDateNow;
+    app.keepRunning = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
 test('App.run() retries cold-start bike discovery until a bike appears, then starts advertising', async (t) => {
   const logs = [];
   const sleepCalls = [];
@@ -2138,6 +2199,34 @@ test('App.raceConnectWatchdog() accepts an extended connect budget', async (t) =
   t.end();
 });
 
+test('App.raceConnectWatchdog() leaves a 5s margin over the autodetect scan window', async (t) => {
+  const clock = sinon.useFakeTimers();
+  const app = createTestApp({bikeConnectTimeout: 1});
+  try {
+    let settled = null;
+    const pending = app.raceConnectWatchdog(new Promise(() => {}), {discovery: true}).then(
+      () => null,
+      error => {
+        settled = error;
+        return error;
+      }
+    );
+    clock.tick(1000 + 4999);
+    await Promise.resolve();
+    t.equal(settled, null, 'watchdog waits beyond the old 1s margin');
+    clock.tick(2);
+    await Promise.resolve();
+    await Promise.resolve();
+    const error = await pending;
+    t.match(error?.message, /bike discovery watchdog expired/, 'watchdog still fires after the 5s margin');
+  } finally {
+    clock.restore();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
 test('App.publishTelemetry includes speed, distance and elapsed time for FE-C', (t) => {
   let clock = 50;
   let captured = null;
@@ -2311,7 +2400,7 @@ test('App pauses report zero then hold receivers for the reconnect grace', async
   t.end();
 });
 
-test('App.maintainConnections() keeps a healthy live output when roles change mid-ride', async (t) => {
+test('App.maintainConnections() defers a queued rebuild for a connected central, then applies it after disconnect', async (t) => {
   const app = createTestApp({
     heartRateEnabled: false,
     detectAdapters: () => ({adapters: ['hci0']}),
@@ -2324,7 +2413,7 @@ test('App.maintainConnections() keeps a healthy live output when roles change mi
   app.serverStarted = true;
   app.pendingServerRebuild = true;
   app.server = {
-    entries: [{server: {state: 'started'}}],
+    entries: [{adapter: 'hci0', server: {state: 'started', connectionCount: 1}}],
     degraded: false,
     recover: async () => {
       recoverCalls += 1;
@@ -2341,10 +2430,16 @@ test('App.maintainConnections() keeps a healthy live output when roles change mi
   };
   try {
     await app.maintainConnections();
-    t.equal(resets, 0, 'healthy live output is not dropped for a newly added adapter');
+    t.equal(resets, 0, 'connected central keeps the live output during a queued rebuild');
     t.equal(recoverCalls, 0, 'healthy server does not need recovery');
-    t.equal(starts, 0, 'output is not restarted immediately');
-    t.equal(app.pendingServerRebuild, true, 'new roles remain queued for the next advertising start');
+    t.equal(starts, 0, 'output is not restarted while the central is connected');
+    t.equal(app.pendingServerRebuild, true, 'queued rebuild remains pending while the central is connected');
+
+    app.server.entries[0].server.connectionCount = 0;
+    await app.maintainConnections();
+    t.equal(resets, 1, 'queued rebuild applies once the central disconnects');
+    t.equal(starts, 1, 'new roles advertise after the queued rebuild');
+    t.equal(app.pendingServerRebuild, false, 'queued rebuild is consumed');
 
     let initialized = 0;
     let started = 0;
@@ -2363,11 +2458,88 @@ test('App.maintainConnections() keeps a healthy live output when roles change mi
         stop: async () => {},
       };
     };
+    app.pendingServerRebuild = true;
     await app.ensureServerStarted('next-ride');
-    t.equal(resets, 1, 'next advertising start resets the stale bindings');
+    t.equal(resets, 2, 'next advertising start resets the stale bindings');
     t.equal(initialized, 1, 'next advertising start opens the new roles');
     t.equal(started, 1, 'next advertising start broadcasts on the new roles');
     t.equal(app.pendingServerRebuild, false, 'queued rebuild consumed at next start');
+  } finally {
+    app.bikeConnected = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.startServerOnce() defers a queued rebuild for a connected central', async (t) => {
+  const app = createTestApp({
+    heartRateEnabled: false,
+    detectAdapters: () => ({adapters: ['hci0']}),
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  let resets = 0;
+  app.bikeConnected = true;
+  app.serverStarted = true;
+  app.pendingServerRebuild = true;
+  app.server = {
+    entries: [{adapter: 'hci0', server: {state: 'started', connectionCount: 1}}],
+    degraded: false,
+    stop: async () => {},
+  };
+  app.resetBleServers = async () => {
+    resets += 1;
+    app.serverStarted = false;
+  };
+  app.initializeBleServers = async () => {};
+  try {
+    await app.ensureServerStarted('ride-reconnect');
+    t.equal(resets, 0, 'rebuild is deferred while the central stays connected');
+    t.equal(app.pendingServerRebuild, true, 'rebuild stays queued for later');
+  } finally {
+    app.bikeConnected = false;
+    app.serverStartOperation = null;
+    app.serverStarted = false;
+    app.pendingServerRebuild = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.maintainConnections() rebuilds immediately when the live BLE adapter disappears', async (t) => {
+  const app = createTestApp({
+    heartRateEnabled: false,
+    detectAdapters: () => ({adapters: ['hci1']}),
+  });
+  const logs = [];
+  app.logger = {log: (...args) => logs.push(args.join(' ')), warn() {}, error() {}};
+  let resets = 0;
+  let starts = 0;
+  app.bikeConnected = true;
+  app.serverStarted = true;
+  app.pendingServerRebuild = true;
+  app.server = {
+    entries: [{adapter: 'hci0', server: {state: 'started', connectionCount: 1}}],
+    degraded: false,
+    stop: async () => {},
+  };
+  app.resetBleServers = async () => {
+    resets += 1;
+    app.serverStarted = false;
+  };
+  app.ensureServerStarted = async () => {
+    starts += 1;
+    app.serverStarted = true;
+  };
+  try {
+    await app.maintainConnections();
+    t.equal(resets, 1, 'rebuild runs immediately when the server adapter vanished');
+    t.equal(starts, 1, 'advertising starts on the replacement adapter set');
+    t.equal(app.pendingServerRebuild, false, 'queued rebuild is consumed');
+    t.ok(logs.some(line => line.includes('applying queued BLE output rebuild (adapter-missing)')), 'rebuild reason logged');
   } finally {
     app.bikeConnected = false;
     app.maintenanceInterval.cancel();

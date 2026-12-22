@@ -69,6 +69,7 @@ function createKeiserBikeClient(options, noble, peripheral) { // Factory for Kei
     equipmentId: options.keiserEquipmentId,
     scanCoordinator: options.scanCoordinator,
     bikeDisconnectTimeout: options.bikeDisconnectTimeout,
+    quietDiscovery: options.quietDiscovery,
     peripheral,
   });
 }
@@ -131,24 +132,28 @@ export function getBikeTypes() { // Expose the supported bike type keys so the C
 
 export function createBikeClient(options, noble) { // Main factory selector used by the App.
   const type = options.bike;
-  console.log('[gym-cli] createBikeClient called with bike:', type);
+  const quiet = Boolean(options?.quietDiscovery);
+  if (!quiet) console.log('[gym-cli] createBikeClient called with bike:', type);
   const factory = factories[type];
   if (!factory) { // Guard against typos or unsupported bike types.
     throw new Error(`Unknown bike type: ${type}`);
   }
-  if (type !== 'autodetect') {
+  if (type !== 'autodetect' && !quiet) {
     console.log('[gym-cli] Fixed bike mode selected:', type);
   }
   return factory(options, noble);
 }
 
 async function autodetectBikeClient(options, noble) { // Attempt to identify the connected bike automatically.
-  console.log('[gym-cli] Autodetect mode selected; scanning for supported bikes...');
+  const quiet = Boolean(options?.quietDiscovery);
+  const logDiscovery = (...args) => { if (!quiet) console.log(...args); };
+  const warnDiscovery = (...args) => { if (!quiet) console.warn(...args); };
+  logDiscovery('[gym-cli] Autodetect mode selected; scanning for supported bikes...');
   const fsApi = options.fs || fs;
   if (options.pelotonPath && fsApi.existsSync(options.pelotonPath)) {
     const usb = classifyUsbSerialDevice(options.pelotonPath, {fs: fsApi, ttyClassDir: options.ttyClassDir});
     if (usb.ant) {
-      console.log(`[gym-cli] Ignoring ${options.pelotonPath}: ANT+ stick ${usb.vendor}:${usb.product}, not a Peloton console`);
+      logDiscovery(`[gym-cli] Ignoring ${options.pelotonPath}: ANT+ stick ${usb.vendor}:${usb.product}, not a Peloton console`);
     } else {
       console.log('[gym-cli] Peloton USB detected at', options.pelotonPath);
       return createPelotonBikeClient(options, noble);
@@ -159,7 +164,7 @@ async function autodetectBikeClient(options, noble) { // Attempt to identify the
   // fresh autodetect scan would find nothing and fall back to another profile.
   // The FTMS client owns the sleep/wake wait; route straight back to it.
   if (isIdleRestPending()) {
-    console.log('[gym-cli] Reconnecting to the FTMS bike released while idle');
+    logDiscovery('[gym-cli] Reconnecting to the FTMS bike released while idle');
     return createFtmsBikeClient(options, noble);
   }
 
@@ -204,7 +209,7 @@ async function autodetectBikeClient(options, noble) { // Attempt to identify the
   const configuredFallback = options.defaultBike || 'keiser'; // Nothing matched—fall back to the configured default (Keiser by default).
   let fallback = configuredFallback;
   if (fallback === 'autodetect') {
-    console.warn('[gym-cli] defaultBike cannot be "autodetect"; falling back to keiser');
+    warnDiscovery('[gym-cli] defaultBike cannot be "autodetect"; falling back to keiser');
     fallback = 'keiser';
   }
   const fallbackFactory = factories[fallback];
@@ -216,12 +221,12 @@ async function autodetectBikeClient(options, noble) { // Attempt to identify the
   // when the bike is turned off or already paired to a phone/watch/tablet.
   // Spell out what the scan actually saw and what to check before the retry.
   const seenNamesLabel = seenNames.slice(0, 8).join(', ') || 'none';
-  console.log(`[gym-cli] ⚠ No supported bike found after ${scanTimeoutMs / 1000}s of scanning (${seenCount} BLE device(s) seen: ${seenNamesLabel})`);
+  logDiscovery(`[gym-cli] ⚠ No supported bike found after ${scanTimeoutMs / 1000}s of scanning (${seenCount} BLE device(s) seen: ${seenNamesLabel})`);
   if (seenCount === 0) {
-    console.log('[gym-cli]   • The radio saw no advertisements at all. This is a radio/scan issue, not a detection issue — a fixed bike type would see the same. Verify the radio works: run "sudo timeout 10 hcitool lescan"; if it lists nothing, restart Bluetooth (sudo systemctl restart bluetooth) or reset the adapter (sudo hciconfig hci0 down && sudo hciconfig hci0 up). Also confirm the bike is powered on, pedaled once, and not connected to a phone/watch/tablet.');
+    logDiscovery('[gym-cli]   • The radio saw no advertisements at all. This is a radio/scan issue, not a detection issue — a fixed bike type would see the same. Verify the radio works: run "sudo timeout 10 hcitool lescan"; if it lists nothing, restart Bluetooth (sudo systemctl restart bluetooth) or reset the adapter (sudo hciconfig hci0 down && sudo hciconfig hci0 up). Also confirm the bike is powered on, pedaled once, and not connected to a phone/watch/tablet.');
   } else {
-    console.log('[gym-cli]   • Devices were seen, but none matched a supported bike profile. If your bike advertises under an unexpected name, set "bike" to its type in /etc/gymnasticon.json.');
+    logDiscovery('[gym-cli]   • Devices were seen, but none matched a supported bike profile. If your bike advertises under an unexpected name, set "bike" to its type in /etc/gymnasticon.json.');
   }
-  console.log(`[gym-cli] Autodetect falling back to default bike: ${fallback}`);
+  logDiscovery(`[gym-cli] Autodetect falling back to default bike: ${fallback}`);
   return fallbackFactory(options, noble);
 }
