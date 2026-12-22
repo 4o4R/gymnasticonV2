@@ -1,6 +1,6 @@
 {
   "name": "@4o4r/gymnasticon",
-  "version": "3.5.0",
+  "version": "3.5.1",
   "description": "Bridges supported indoor bikes to BLE and ANT+ fitness apps and devices.",
   "engines": {
     "node": ">=14.21.3 <15"
@@ -52,7 +52,8 @@
   "devDependencies": {
     "eslint": "6.8.0",
     "@sinonjs/fake-timers": "6.0.1",
-    "node-addon-api": "3.1.0"
+    "node-addon-api": "3.1.0",
+    "tape": "5.0.0"
   },
   "overrides": {
     "@abandonware/bluetooth-hci-socket": "0.5.3-10"

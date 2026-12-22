@@ -1,5 +1,9 @@
 # Changelog
 
+## [3.5.1] - 2026-12-22
+### Fixed
+- Restored `tape` as a devDependency and lockfile entry. The test harness imports it, so removing it as an unused production dependency broke `npm ci` in CI (`Cannot find module 'tape'`). All runtime dependencies are unchanged.
+
 ## [3.5.0] - 2026-12-22
 ### Added
 - JSON configuration is validated against a schema before reaching the app. Invalid types/ranges/enums, unknown keys, `null`/array files, UTF-8 BOMs, and trailing commas now produce clear `[gym-config]` warnings and per-key fallbacks instead of crashing/restarting, silently disabling timers, or concatenating strings into wattage. `--config` works again alongside `--config-path`, and `"antAuto": false` in JSON is honored.
@@ -17,7 +21,7 @@
 - App/radio: maintenance runs between rides; timed-out `disconnectPeripheral` can retry; stale-link handles are scoped per adapter; explicit `serverAdapters` stays sticky; HR client/self-exclusion rebuild survives noble fallback; failed advertising at ride start is retried without dropping the bike; keep-alive pings reset during real rides; `bikeConnectTimeout: 0` uses a safe finite default; speed estimator returns 0 at 0 cadence and validates bounds; adapter names are strictly validated and passed via `execFileSync` (no shell); hotplug probing is throttled to 60 s mid-ride; pause/grace timing (up to 120 s by default) is documented accurately.
 - Installer re-runs reuse an existing checkout and keep the service unit if an update fails; uses `--production` (npm 6 on Node 14 ignores `--omit=dev`); installs `usbutils`; removes passwordless console autologin and avoids restarting getty; image stage fixes serial-console sed, rootfs firmware source, Wi-Fi PSK/SSID encoding for special characters, and wrapper error handling. Images ship with no default password, no autologin and SSH disabled by default.
 - BLE HR clamps to 0–255 instead of wrapping (`300` no longer becomes `44`); CSC Feature starts as `0x0003` (wheel+crank). Cycling Power clamps power and crank encoding is tested. Stats logging is throttled at info level, per-sample at debug.
-- Removed dead code and false-confidence files (`src/bikes/base.js`, `src/util/platform.js`, `src/util/metrics.js`, `verify-fixes.js`, `src/test/multi-sensor-integration.mjs`, Keiser `startScanWithFallback`, extended-scan plumbing, dead advertising payload builder), removed unused `tape` production dependency, and made `npm run lint` cover `.mjs`.
+- Removed dead code and false-confidence files (`src/bikes/base.js`, `src/util/platform.js`, `src/util/metrics.js`, `verify-fixes.js`, `src/test/multi-sensor-integration.mjs`, Keiser `startScanWithFallback`, extended-scan plumbing, dead advertising payload builder), moved `tape` from production to dev dependencies, and made `npm run lint` cover `.mjs`.
 - Corrected inaccurate CHANGELOG/README claims (bootfs is read-only after first boot, ANT+ stick is output-only, `heartRateDevice` opt-in, sensor retry behavior, image SSH credentials, and previous release notes).
 
 ## [3.4.0] - 2026-12-22
