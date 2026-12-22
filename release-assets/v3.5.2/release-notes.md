@@ -10,6 +10,6 @@ Gymnasticon v3.5.2 is the corrected v3.5 release. It includes the full v3.5.0 au
 - **SSH boot ordering fixed.** The bootfs SSH opt-in service queues `systemctl stop/restart ssh` with `--no-block`, avoiding the systemd ordering deadlock while still applying the bootfs password/key before SSH starts.
 - **Full v3.5.0 feature set included.** External CSC sensors work against noble's real API; FTMS flags/data mapping is spec-correct; ANT+ periods/FE-C/HRM pages and IDs are corrected with the `gd-ant-plus` checksum patch; config JSON is schema-validated; Keiser/Peloton/Flywheel/Bot fixes; installer/image security and Wi-Fi/firmware fixes; dead code removed; power smoothing documented.
 - **Verification.** 2,605 assertions pass on Node 22 and Node 14.21.3, ESLint is clean, and 19 deployment + 8 capability checks pass. Node.js **14.21.3** remains the supported Pi runtime.
-- **Raspberry Pi images.** Modern and legacy SD-card images are being rebuilt from this corrected source and will be attached to this release. This release includes the source package (`4o4r-gymnasticon-3.5.2.tgz`) and checksum.
+- **Raspberry Pi images included.** Download `Gymnasticon-modern-v3.5.2.img.xz` for Pi Zero 2 W / Pi 3 / Pi 4 / Pi 400 / CM (Bookworm) or `Gymnasticon-legacy-v3.5.2.img.xz` for Pi Zero / Zero W (Buster, with a USB BLE dongle). SHA256 checksum files are provided for both images and the source package (`4o4r-gymnasticon-3.5.2.tgz`).
 
 [Changes since v3.4.0](https://github.com/4o4R/gymnasticonV2/compare/v3.4.0...v3.5.2)
