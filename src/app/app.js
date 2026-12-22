@@ -696,7 +696,11 @@ export class App {
     const operation = (async () => {
       // A dongle that enumerated after boot changes which radios should be
       // used, so re-detect before deciding whether an output needs repair.
-      await this.refreshRadioRoles({reason: 'maintenance'});
+      // Skip while a start is in flight so maintenance cannot reset the
+      // bindings that startServerOnce() is currently opening.
+      if (!this.serverStartOperation) {
+        await this.refreshRadioRoles({reason: 'maintenance'});
+      }
       if (!this.keepRunning) return;
       if (this.pendingNobleReinit && !this.bikeConnected && !this.bike && !this.bikeConnectInProgress) {
         // The configured bike radio vanished and was replaced; rebind noble so
@@ -705,19 +709,8 @@ export class App {
         await this.reinitializeNoble('adapter-hotplug');
         if (!this.keepRunning) return;
       }
-      if (this.bikeConnected && !this.serverStopOperation) {
-        if (this.pendingServerRebuild) {
-          // Adapter roles changed while the ride is live. Rebuild the output on
-          // the newly selected radios instead of retrying the vanished adapter.
-          this.pendingServerRebuild = false;
-          await this.resetBleServers();
-          try {
-            await this.ensureServerStarted('adapter-roles-changed');
-          } catch (error) {
-            this.nextServerRetryAt = Date.now() + SERVER_RETRY_MIN_INTERVAL_MS;
-            this.logger.warn(`[gym-app] BLE advertising rebuild failed; will retry: ${error.message}`);
-          }
-        } else if (this.serverStarted) {
+      if (this.bikeConnected && !this.serverStopOperation && !this.serverStartOperation) {
+        if (this.serverStarted) {
           const entries = this.server?.entries || [];
           const needsRepair = Boolean(this.server?.degraded) || entries.some(({server}) =>
             server?.retired || server?.needsRecovery ||
@@ -728,10 +721,14 @@ export class App {
               : false;
             if (recovered === false) {
               this.logger.warn('[gym-app] BLE advertising has no healthy adapter; rebuilding output');
+              this.pendingServerRebuild = false;
               await this.resetBleServers();
               this.nextServerRetryAt = Date.now() + SERVER_RETRY_MIN_INTERVAL_MS;
             }
           }
+          // A healthy live output stays connected across adapter role changes
+          // (for example a new dongle appearing mid-ride). pendingServerRebuild
+          // remains queued until the next time advertising starts.
         } else if (Date.now() >= this.nextServerRetryAt) {
           // Every output failed during the ride; restore one without waiting
           // for another bike cycle.
@@ -2081,8 +2078,8 @@ export class App {
         this.logger.error('failed to open ANT+ stick');
         return;
       }
-      this.logger.log('[gym-app] ANT+ stick detected; BLE adapter selection does not affect ANT+ USB transport');
       this.antStickClosed = false;
+      this.logger.log('[gym-app] ANT+ stick detected; BLE adapter selection does not affect ANT+ USB transport');
       const hasEventEmitter = typeof this.antStick.on === 'function';
       // Teaching note: gd-ant-plus fires the 'startup' event only after its
       // init handshake (reset -> capabilities -> network key) completes. If

@@ -712,6 +712,34 @@ test('App.stopAnt() cancels a start queued behind a pending stick close', async 
   t.end();
 });
 
+test('App.stopAnt() closes a reopened stick before its startup event fires', (t) => {
+  const app = createTestApp();
+  let opens = 0;
+  let closes = 0;
+  app.antEnabled = true;
+  app.logger = {log() {}, warn() {}, error() {}};
+  app.antStick = {
+    is_present: () => true,
+    open: () => { opens += 1; return true; },
+    on() {},
+    close: () => { closes += 1; },
+  };
+  app.antServer = {isRunning: false, start() {}, stop() {}};
+  try {
+    app.startAnt();
+    app.stopAnt();
+    t.equal(closes, 1, 'first open is closed');
+    app.startAnt();
+    t.equal(opens, 2, 'stick reopens');
+    t.equal(app.antStickClosed, false, 'successful open marks the stick open before startup');
+    app.stopAnt();
+    t.equal(closes, 2, 'reopened stick is closed even when startup has not fired');
+  } finally {
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
 test('App.logRadioMap() reports bike/advertise/hr/ant assignments in one line', (t) => {
   const app = createTestApp();
   const logs = [];
@@ -1899,7 +1927,7 @@ test('App pauses report zero then hold receivers for the reconnect grace', async
   t.end();
 });
 
-test('App.maintainConnections() rebuilds a live output when pendingServerRebuild is set', async (t) => {
+test('App.maintainConnections() keeps a healthy live output when roles change mid-ride', async (t) => {
   const app = createTestApp({
     heartRateEnabled: false,
     detectAdapters: () => ({adapters: ['hci0']}),
@@ -1907,24 +1935,91 @@ test('App.maintainConnections() rebuilds a live output when pendingServerRebuild
   app.logger = {log() {}, warn() {}, error() {}};
   let resets = 0;
   let starts = 0;
+  let recoverCalls = 0;
   app.bikeConnected = true;
   app.serverStarted = true;
   app.pendingServerRebuild = true;
+  app.server = {
+    entries: [{server: {state: 'started'}}],
+    degraded: false,
+    recover: async () => {
+      recoverCalls += 1;
+      return true;
+    },
+  };
   app.resetBleServers = async () => {
     resets += 1;
     app.serverStarted = false;
   };
-  app.ensureServerStarted = async (reason) => {
+  app.ensureServerStarted = async () => {
     starts += 1;
-    t.equal(reason, 'adapter-roles-changed', 'rebuild reason identifies the role change');
     app.serverStarted = true;
   };
   try {
     await app.maintainConnections();
-    t.equal(resets, 1, 'stale BLE output reset before rebuilding');
-    t.equal(starts, 1, 'output restarted on the new roles');
-    t.equal(app.pendingServerRebuild, false, 'rebuild request consumed');
+    t.equal(resets, 0, 'healthy live output is not dropped for a newly added adapter');
+    t.equal(recoverCalls, 0, 'healthy server does not need recovery');
+    t.equal(starts, 0, 'output is not restarted immediately');
+    t.equal(app.pendingServerRebuild, true, 'new roles remain queued for the next advertising start');
+
+    let initialized = 0;
+    let started = 0;
+    app.ensureServerStarted = App.prototype.ensureServerStarted.bind(app);
+    app.server = {entries: [], stop: async () => {}};
+    app.resetBleServers = async () => {
+      resets += 1;
+      app.server = null;
+      app.serverStarted = false;
+    };
+    app.initializeBleServers = async () => {
+      initialized += 1;
+      app.server = {
+        entries: [],
+        start: async () => { started += 1; },
+        stop: async () => {},
+      };
+    };
+    await app.ensureServerStarted('next-ride');
+    t.equal(resets, 1, 'next advertising start resets the stale bindings');
+    t.equal(initialized, 1, 'next advertising start opens the new roles');
+    t.equal(started, 1, 'next advertising start broadcasts on the new roles');
+    t.equal(app.pendingServerRebuild, false, 'queued rebuild consumed at next start');
   } finally {
+    app.bikeConnected = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.maintainConnections() skips BLE work while advertising start is in flight', async (t) => {
+  let probes = 0;
+  const app = createTestApp({
+    heartRateEnabled: false,
+    detectAdapters: () => {
+      probes += 1;
+      return {adapters: ['hci0']};
+    },
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  let resolves = 0;
+  let starts = 0;
+  let resolveStart;
+  app.bikeConnected = true;
+  app.serverStarted = false;
+  app.pendingServerRebuild = true;
+  app.serverStartOperation = new Promise(resolve => { resolveStart = resolve; });
+  app.resetBleServers = async () => { resolves += 1; };
+  app.ensureServerStarted = async () => { starts += 1; };
+  try {
+    await app.maintainConnections();
+    t.equal(probes, 0, 'adapter role refresh skipped while start is in flight');
+    t.equal(resolves, 0, 'bindings are not reset concurrently with startup');
+    t.equal(starts, 0, 'no second start attempt is made');
+  } finally {
+    resolveStart();
+    app.serverStartOperation = null;
     app.bikeConnected = false;
     app.maintenanceInterval.cancel();
     await app.stop().catch(() => {});
@@ -1944,6 +2039,7 @@ test('App.maintainConnections() resets output and schedules retry when recover f
   let starts = 0;
   app.bikeConnected = true;
   app.serverStarted = true;
+  app.pendingServerRebuild = true;
   app.server = {
     degraded: true,
     entries: [{server: {state: 'started', retired: true}}],
@@ -1967,6 +2063,7 @@ test('App.maintainConnections() resets output and schedules retry when recover f
     t.equal(recoverCalls, 1, 'degraded output attempted recovery');
     t.equal(resets, 1, 'failed recovery resets the broken output');
     t.equal(starts, 0, 'same tick does not immediately retry');
+    t.equal(app.pendingServerRebuild, false, 'rebuild request consumed by reset');
     t.equal(app.serverStarted, false, 'output remains stopped until retry floor');
     t.ok(app.nextServerRetryAt > Date.now(), 'retry floor recorded');
 

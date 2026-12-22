@@ -5,15 +5,55 @@ const antModule = loadDependency('gd-ant-plus', '../stubs/gd-ant-plus.cjs', impo
 const DefaultAnt = toDefaultExport(antModule);
 const FORWARDED_EVENTS = ['read', 'error', 'startup', 'shutdown'];
 const CLOSE_FALLBACK_MS = 2000;
+const stickListeners = new WeakMap();
+
+function attachStickListeners(dynamic, stick) {
+  const handlers = new Map();
+  for (const event of FORWARDED_EVENTS) {
+    if (typeof stick.on !== 'function') {
+      continue;
+    }
+    const handler = (...args) => {
+      if (dynamic.stick !== stick) {
+        return;
+      }
+      if (event === 'shutdown' && dynamic.finishClose) {
+        // gd-ant-plus removes the device from USBDriver.deviceInUse just
+        // after emitting shutdown; release the next open after that stack.
+        setImmediate(dynamic.finishClose);
+      }
+      dynamic.emit(event, ...args);
+    };
+    stick.on(event, handler);
+    handlers.set(event, handler);
+  }
+  stickListeners.set(stick, handlers);
+}
+
+function detachStickListeners(stick) {
+  const handlers = stickListeners.get(stick);
+  if (!handlers) {
+    return;
+  }
+  if (typeof stick.removeListener === 'function') {
+    for (const [event, handler] of handlers) {
+      stick.removeListener(event, handler);
+    }
+  }
+  stickListeners.delete(stick);
+}
 
 class DynamicAntStick extends EventEmitter {
-  constructor(Ant = DefaultAnt) {
+  constructor(Ant = DefaultAnt, options = {}) {
     super();
     this.Ant = Ant;
     this.stick = null;
     this.opened = false;
     this.closing = null;
     this.finishClose = null;
+    this.closeFallbackMs = Number.isFinite(options.closeFallbackMs) && options.closeFallbackMs >= 0
+      ? options.closeFallbackMs
+      : CLOSE_FALLBACK_MS;
   }
 
   probe(StickClass) {
@@ -53,29 +93,24 @@ class DynamicAntStick extends EventEmitter {
       return false;
     }
     this.stick = stick;
-    for (const event of FORWARDED_EVENTS) {
-      if (typeof stick.on === 'function') {
-        stick.on(event, (...args) => {
-          if (event === 'shutdown' && this.finishClose) {
-            // gd-ant-plus removes the device from USBDriver.deviceInUse just
-            // after emitting shutdown; release the next open after that stack.
-            setImmediate(this.finishClose);
-          }
-          this.emit(event, ...args);
-        });
-      }
-    }
+    attachStickListeners(this, stick);
     let opened;
     try {
       opened = stick.open();
     } catch (error) {
-      this.stick = null;
+      detachStickListeners(stick);
+      if (this.stick === stick) {
+        this.stick = null;
+      }
       this.opened = false;
       this.emit('error', error);
       return false;
     }
     if (opened === false) {
-      this.stick = null;
+      detachStickListeners(stick);
+      if (this.stick === stick) {
+        this.stick = null;
+      }
       this.opened = false;
       return false;
     }
@@ -103,6 +138,7 @@ class DynamicAntStick extends EventEmitter {
     let resolveClose;
     let settled = false;
     let timer = null;
+    let finishClose = null;
     const done = new Promise(resolve => {
       resolveClose = resolve;
     });
@@ -115,7 +151,10 @@ class DynamicAntStick extends EventEmitter {
         clearTimeout(timer);
         timer = null;
       }
-      this.finishClose = null;
+      detachStickListeners(stick);
+      if (this.finishClose === finishClose) {
+        this.finishClose = null;
+      }
       if (this.stick === stick) {
         this.stick = null;
       }
@@ -124,7 +163,8 @@ class DynamicAntStick extends EventEmitter {
       }
       resolveClose(released);
     };
-    this.finishClose = () => finish(true);
+    finishClose = () => finish(true);
+    this.finishClose = finishClose;
     this.closing = done;
     if (typeof stick.on !== 'function') {
       try {
@@ -136,7 +176,7 @@ class DynamicAntStick extends EventEmitter {
       finish(true);
       return done;
     }
-    timer = setTimeout(() => finish(false), CLOSE_FALLBACK_MS);
+    timer = setTimeout(() => finish(false), this.closeFallbackMs);
     if (typeof timer.unref === 'function') {
       timer.unref();
     }
@@ -150,7 +190,7 @@ class DynamicAntStick extends EventEmitter {
 }
 
 export function createAntStick(options = {}) {
-  return new DynamicAntStick(options.Ant || DefaultAnt);
+  return new DynamicAntStick(options.Ant || DefaultAnt, options);
 }
 
 export {DynamicAntStick};

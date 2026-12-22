@@ -116,11 +116,18 @@ test('DynamicAntStick prefers a late-appearing GarminStick3 and waits for shutdo
   t.equal(selected.closeCalls, 1, 'underlying close called once');
   t.equal(log.released, true, 'await close includes post-shutdown unblock');
   t.equal(dynamic.stick, null, 'released stick reference is cleared');
+  for (const event of ['read', 'error', 'startup', 'shutdown']) {
+    t.equal(selected.listenerCount(event), 0, `close detaches the underlying ${event} listener`);
+  }
   t.end();
 });
 
 test('DynamicAntStick contains a synchronous open failure', t => {
-  class FailingStick {
+  class FailingStick extends EventEmitter {
+    constructor() {
+      super();
+      FailingStick.last = this;
+    }
     is_present() { return true; }
     open() { throw new Error('USB busy'); }
   }
@@ -130,6 +137,66 @@ test('DynamicAntStick contains a synchronous open failure', t => {
   t.equal(dynamic.open(), false, 'open reports failure');
   t.equal(errors.length, 1, 'open error is emitted for the server to recover');
   t.equal(dynamic.stick, null, 'failed stick is not retained');
+  for (const event of ['read', 'error', 'startup', 'shutdown']) {
+    t.equal(FailingStick.last.listenerCount(event), 0, `failed open detaches the ${event} listener`);
+  }
+
+  class RefusingStick extends EventEmitter {
+    constructor() {
+      super();
+      RefusingStick.last = this;
+    }
+    is_present() { return true; }
+    open() { return false; }
+  }
+  const refusing = new DynamicAntStick({GarminStick3: RefusingStick});
+  t.equal(refusing.open(), false, 'open can refuse without throwing');
+  for (const event of ['read', 'error', 'startup', 'shutdown']) {
+    t.equal(RefusingStick.last.listenerCount(event), 0, `refused open detaches the ${event} listener`);
+  }
+  t.end();
+});
+
+test('DynamicAntStick detaches timed-out closes so an old stick cannot finish a new one', async t => {
+  const sticks = [];
+  class ManualStick extends EventEmitter {
+    constructor() {
+      super();
+      this.closeCalls = 0;
+      sticks.push(this);
+    }
+    is_present() { return true; }
+    open() { return true; }
+    close() { this.closeCalls += 1; }
+  }
+  const dynamic = new DynamicAntStick({GarminStick3: ManualStick}, {closeFallbackMs: 10});
+  t.equal(dynamic.open(), true, 'first stick opens');
+  const oldStick = sticks[0];
+  const oldClosing = dynamic.close();
+  const oldResult = await oldClosing;
+  t.equal(oldResult, false, 'close fallback resolves false when shutdown never arrives');
+  t.equal(oldStick.closeCalls, 1, 'old close was issued');
+  t.equal(oldStick.listenerCount('shutdown'), 0, 'timed-out close detaches the old shutdown listener');
+  t.equal(dynamic.stick, null, 'timed-out stick reference is cleared');
+
+  t.equal(dynamic.open(), true, 'a new stick opens after the fallback');
+  dynamic.closeFallbackMs = 1000;
+  const newStick = sticks[1];
+  t.ok(newStick && newStick !== oldStick, 'a distinct stick was selected');
+  const events = [];
+  dynamic.on('shutdown', () => events.push('shutdown'));
+  let newResolved = false;
+  const newClosing = dynamic.close().then(result => {
+    newResolved = true;
+    return result;
+  });
+  oldStick.emit('shutdown');
+  await new Promise(resolve => setImmediate(resolve));
+  t.equal(newResolved, false, 'late shutdown from the old stick cannot resolve the new close');
+  t.equal(events.length, 0, 'late old-stick events are not forwarded');
+  newStick.emit('shutdown');
+  t.equal(await newClosing, true, 'new stick shutdown resolves its own close');
+  t.equal(events.length, 1, 'new stick shutdown is forwarded');
   t.end();
 });
 
