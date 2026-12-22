@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [3.5.6] - 2026-12-22
 ### Changed
 - Heart-rate auto mode is now identical on one or two Bluetooth adapters: no BLE Heart Rate service and no BLE heart-rate scan unless configured. Console heart rate (Keiser/FTMS chest strap) still reaches ANT+ automatically. Two-adapter users who relied on the automatic BLE strap/watch relay should set `"heartRateEnabled": true` or `"heartRateDevice": "<name>"`. This prevents a 0 bpm BLE HR sensor (issue #21 on two-adapter setups), duplicate ANT+ HR sensors when a watch already broadcasts, and the bridge taking a strap's Bluetooth connection.
 
