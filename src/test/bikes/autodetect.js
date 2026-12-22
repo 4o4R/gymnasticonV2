@@ -70,6 +70,42 @@ test('autodetect reports what the radio saw and falls back with actionable feedb
   t.end();
 });
 
+test('autodetect ignores Keiser review packets and still falls back to the default bike', async (t) => {
+  const noble = new EventEmitter();
+  noble.startScanningAsync = async () => {};
+  noble.stopScanningAsync = async () => {};
+
+  const logs = [];
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  console.log = (...args) => { logs.push(args.join(' ')); };
+  console.warn = (...args) => { logs.push(args.join(' ')); };
+  const reviewFrame = Buffer.from('0201063000383803460573000D00042701000A', 'hex');
+  reviewFrame.writeUInt8(255, 4); // Main Review data type.
+
+  try {
+    const pending = createBikeClient(
+      {bike: 'autodetect', defaultBike: 'keiser', bikeConnectTimeout: 0.003, pelotonPath: undefined},
+      noble
+    );
+    setTimeout(() => {
+      noble.emit('discover', {
+        address: 'aa:bb:cc:dd:ee:03',
+        advertisement: {localName: 'M3i', manufacturerData: reviewFrame},
+      });
+    }, 0);
+    const client = await pending;
+    t.ok(client instanceof KeiserBikeClient, 'falls back to the default Keiser client');
+    const text = logs.join('\n');
+    t.ok(text.includes('No supported bike found'), 'review-mode advertisement is not selected as a supported bike');
+    t.ok(text.includes('default bike: keiser'), 'default bike fallback is announced');
+  } finally {
+    console.log = originalLog;
+    console.warn = originalWarn;
+  }
+  t.end();
+});
+
 test('autodetect warns when the radio sees no advertisements at all', async (t) => {
   const noble = new EventEmitter();
   noble.startScanningAsync = async () => {};

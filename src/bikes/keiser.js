@@ -45,6 +45,26 @@ function isKnownKeiserDataType(dataType) {
     dataType === 255;
 }
 
+function isRealtimeKeiserDataType(dataType) {
+  // https://dev.keiser.com/mseries/direct/#data-type
+  // 0 = Main Real Time, 128-227 = interval Real Time. Review types are 1-99
+  // (interval Review) and 255 (Main Review).
+  return dataType === 0 || (dataType >= 128 && dataType <= 227);
+}
+
+function isRealtimeKeiserPayload(data) {
+  return Buffer.isBuffer(data) &&
+    data.length > KEISER_VALUE_IDX_REALTIME &&
+    isRealtimeKeiserDataType(data.readUInt8(KEISER_VALUE_IDX_REALTIME));
+}
+
+function isNonRealtimeKeiserPayload(data) {
+  return Buffer.isBuffer(data) &&
+    data.length > KEISER_VALUE_IDX_REALTIME &&
+    isKnownKeiserDataType(data.readUInt8(KEISER_VALUE_IDX_REALTIME)) &&
+    !isRealtimeKeiserDataType(data.readUInt8(KEISER_VALUE_IDX_REALTIME));
+}
+
 function isValidKeiserData(data) {
   if (!Buffer.isBuffer(data)) {
     return false;
@@ -165,9 +185,14 @@ export function matchesKeiserName(peripheral) {
   const hasManufacturerData = Buffer.isBuffer(advertisement.manufacturerData) &&
     advertisement.manufacturerData.length > 0;
 
+  if (isNonRealtimeKeiserPayload(payload)) {
+    debuglog(`Device rejected: review-mode Keiser payload type=${payload.readUInt8(KEISER_VALUE_IDX_REALTIME)}`);
+    return false;
+  }
+
   // A structurally valid full Keiser telemetry payload identifies the console
   // even after it stops advertising its local name.
-  if (payload && payload.length >= KEISER_VALUE_IDX_POWER + 2) {
+  if (payload && payload.length >= KEISER_VALUE_IDX_POWER + 2 && isRealtimeKeiserPayload(payload)) {
     debuglog(`Matched by Keiser payload: "${name || '(no name)'}"`);
     return true;
   }
@@ -204,6 +229,10 @@ export function createKeiserPeripheralFilter(targetAddress, targetEquipmentId) {
   const target = normalizeAddress(targetAddress);
   const equipmentId = normalizeEquipmentId(targetEquipmentId);
   return (peripheral) => {
+    const payload = extractKeiserPayload(peripheral?.advertisement);
+    if (isNonRealtimeKeiserPayload(payload)) {
+      return false;
+    }
     if (equipmentId !== null) {
       if (equipmentIdFromAdvertisement(peripheral?.advertisement) === equipmentId) {
         return true;
@@ -903,8 +932,8 @@ export function parse(data) {
   }
   const realtime = data.readUInt8(KEISER_VALUE_IDX_REALTIME);
   // Teaching note: the vendor documents real-time data-type as 0 or 128..227;
-  // 228..254 are other (non real-time) message types.
-  if (realtime === 0 || (realtime >= 128 && realtime <= 227)) {
+  // 1-99 and 255 are review-mode averages and carry no live telemetry.
+  if (isRealtimeKeiserDataType(realtime)) {
     // Realtime data received
     const power = data.readUInt16LE(KEISER_VALUE_IDX_POWER);
     const cadence = Math.round(data.readUInt16LE(KEISER_VALUE_IDX_CADENCE) / 10);

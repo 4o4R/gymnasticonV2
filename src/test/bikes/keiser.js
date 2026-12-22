@@ -179,9 +179,80 @@ test('parse() accepts the documented realtime data-type range 128..227', t => {
 });
 
 test('parse() rejects data-types outside the realtime range', t => {
-  t.plan(2);
+  // https://dev.keiser.com/mseries/direct/#data-type
+  // 255 = Main Review, 1-99 = interval Review, 100-127/228-254 undefined.
+  t.plan(5);
   t.throws(() => parse(frameWithDataType(228)), /unable to parse message/, '228 is not realtime data');
   t.throws(() => parse(frameWithDataType(254)), /unable to parse message/, '254 is not realtime data');
+  t.throws(() => parse(frameWithDataType(255)), /unable to parse message/, '255 is main review data');
+  t.throws(() => parse(frameWithDataType(1)), /unable to parse message/, '1 is interval review data');
+  t.throws(() => parse(frameWithDataType(99)), /unable to parse message/, '99 is interval review data');
+});
+
+test('Keiser discovery accepts only realtime data types and rejects review packets', t => {
+  const reviewTypes = [255, 1, 99];
+  const realtimeTypes = [0, 128, 227];
+  for (const type of reviewTypes) {
+    const console = adWithFrame(frameWithDataType(type), 'c0:ff:ee:00:00:01');
+    t.notOk(createKeiserPeripheralFilter()(console), `default filter rejects review data type ${type}`);
+    t.notOk(createKeiserPeripheralFilter('c0:ff:ee:00:00:01')(console), `pinned MAC filter rejects review data type ${type}`);
+    t.notOk(
+      createKeiserPeripheralFilter(undefined, DOCUMENTED_EQUIPMENT_ID)(console),
+      `equipment ID filter rejects review data type ${type}`,
+    );
+    t.notOk(matchesKeiserName(console), `autodetect matcher rejects review data type ${type}`);
+  }
+  for (const type of realtimeTypes) {
+    const console = adWithFrame(frameWithDataType(type), 'c0:ff:ee:00:00:01');
+    t.ok(createKeiserPeripheralFilter()(console), `default filter accepts realtime data type ${type}`);
+    t.ok(createKeiserPeripheralFilter('c0:ff:ee:00:00:01')(console), `pinned MAC filter accepts realtime data type ${type}`);
+    t.ok(
+      createKeiserPeripheralFilter(undefined, DOCUMENTED_EQUIPMENT_ID)(console),
+      `equipment ID filter accepts realtime data type ${type}`,
+    );
+    t.ok(matchesKeiserName(console), `autodetect matcher accepts realtime data type ${type}`);
+  }
+  t.end();
+});
+
+test('Keiser identity matching keeps accepting documented review data types', t => {
+  const address = 'c0:ff:ee:00:00:01';
+  const client = new KeiserBikeClient(undefined, {address, equipmentId: DOCUMENTED_EQUIPMENT_ID});
+  client.peripheral = fakeConsole({address});
+  client.peripheralAddress = address;
+  client.peripheralEquipmentId = DOCUMENTED_EQUIPMENT_ID;
+  for (const type of [255, 1, 99]) {
+    const review = adWithFrame(frameWithDataType(type), address);
+    t.ok(client.isMatchingPeripheral(review), `identity matching accepts review data type ${type}`);
+  }
+  t.end();
+});
+
+test('KeiserBikeClient ignores review-mode packets while connected', async t => {
+  const address = 'c0:ff:ee:00:00:01';
+  const first = fakeConsole({address});
+  const noble = new EventEmitter();
+  noble.state = 'poweredOn';
+  let scanCount = 0;
+  noble.startScanningAsync = async () => {
+    if (++scanCount === 1) setImmediate(() => noble.emit('discover', first));
+  };
+  noble.stopScanning = () => {};
+  const client = new KeiserBikeClient(noble, {address, equipmentId: DOCUMENTED_EQUIPMENT_ID});
+  await client.connect();
+  let received = 0;
+  client.on('stats', () => received++);
+  for (const type of [255, 1, 99]) {
+    t.doesNotThrow(
+      () => client.onReceive(adWithFrame(frameWithDataType(type), address)),
+      `review data type ${type} is handled quietly`,
+    );
+    t.equal(received, 0, `review data type ${type} emits no stats`);
+  }
+  client.onReceive(first);
+  t.equal(received, 1, 'realtime packets still emit stats after review packets');
+  await client.disconnect();
+  t.end();
 });
 
 test('createKeiserPeripheralFilter() accepts only the configured console address', t => {
