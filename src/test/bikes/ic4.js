@@ -112,18 +112,59 @@ test('Ic4BikeClient.connect() establishes a connection without passing noble opt
   t.end();
 });
 
-test('IC4 publishes split FTMS notifications as one record and clears fragments on disconnect', t => {
+test('IC4 publishes each self-contained FTMS notification immediately', t => {
   const client = new Ic4BikeClient(undefined);
   const stats = [];
   client.on('stats', value => stats.push(value));
+  // flags 0x0045 = speed absent (bit0), cadence (bit2), instantaneous power (bit6).
   client.onReceive(Buffer.from('4500a000c800', 'hex'));
-  t.equal(stats.length, 0, 'partial power/cadence does not reach the app');
+  t.equal(stats.length, 1, 'speed-absent frame reaches the app immediately');
+  t.equal(stats[0].power, 200, 'power decoded');
+  t.equal(stats[0].cadence, 80, 'cadence decoded');
+  t.equal(stats[0].speed, undefined, 'absent speed is not invented');
+
+  // flags 0x0000 = instantaneous speed only.
   client.onReceive(Buffer.from('0000100e', 'hex'));
-  t.deepEqual(stats[0], {power: 200, cadence: 80, speed: 10}, 'the complete record preserves all metrics');
-  client.onReceive(Buffer.from('4500a000c800', 'hex'));
-  client.onDisconnect();
-  client.onReceive(Buffer.from('0000100e', 'hex'));
-  t.equal(stats[1].power, undefined, 'a previous connection cannot contribute power');
+  t.equal(stats.length, 2, 'speed-only frame emits its own record');
+  t.ok(Math.abs(stats[1].speed - 10) < 1e-9, 'speed decoded');
+  t.equal(stats[1].power, undefined, 'power does not leak from the previous frame');
+  t.equal(stats[1].cadence, undefined, 'cadence does not leak from the previous frame');
+  t.end();
+});
+
+test('IC4 falls back to subscribeAsync when the manual CCCD write is unavailable or fails', async t => {
+  const missing = createIc4Harness({descriptorMissing: true});
+  const missingClient = new Ic4BikeClient(missing.noble, matchesIc4OrSchwinn290);
+  await missingClient.connect();
+  t.equal(missing.indoorBikeData.subscribed, true, 'missing descriptor falls back to subscribeAsync');
+  await missingClient.disconnect();
+
+  const failingWrite = createIc4Harness({descriptorWriteFails: true});
+  const failingClient = new Ic4BikeClient(failingWrite.noble, matchesIc4OrSchwinn290);
+  await failingClient.connect();
+  t.equal(failingWrite.indoorBikeData.subscribed, true, 'failed manual write falls back to subscribeAsync');
+  await failingClient.disconnect();
+  t.end();
+});
+
+test('IC4 connect rejects when notifications cannot be enabled', async t => {
+  const harness = createIc4Harness({descriptorMissing: true, subscribeFails: true});
+  const client = new Ic4BikeClient(harness.noble, matchesIc4OrSchwinn290);
+  try {
+    await client.connect();
+    t.fail('connect should fail when no notification path works');
+  } catch (error) {
+    t.match(error.message, /Unable to enable IC4 notifications/, 'reports the clear reason');
+  }
+  t.end();
+});
+
+test('IC4 scans without requiring the FTMS service UUID in the advertisement', async t => {
+  const harness = createIc4Harness();
+  const client = new Ic4BikeClient(harness.noble, matchesIc4OrSchwinn290);
+  await client.connect();
+  t.equal(harness.noble.scannedUuids, null, 'configured consoles advertise without the service UUID');
+  await client.disconnect();
   t.end();
 });
 
@@ -166,10 +207,11 @@ function createFakePeripheral({completes = true} = {}) {
 /**
  * Minimal noble + FTMS bike stand-in for Ic4BikeClient.connect().
  */
-function createIc4Harness() {
+function createIc4Harness({descriptorMissing = false, descriptorWriteFails = false, subscribeFails = false} = {}) {
   const noble = new EventEmitter();
   noble.state = 'poweredOn';
-  noble.startScanningAsync = async () => {};
+  noble.scannedUuids = undefined;
+  noble.startScanningAsync = async (uuids) => { noble.scannedUuids = uuids; };
   noble.stopScanningAsync = async () => {};
   noble.stopScanning = () => {};
 
@@ -179,8 +221,19 @@ function createIc4Harness() {
   const indoorBikeData = new EventEmitter();
   indoorBikeData.uuid = '2ad2';
   indoorBikeData.descriptors = [];
+  indoorBikeData.subscribed = false;
+  indoorBikeData.subscribeAsync = async () => {
+    if (subscribeFails) throw new Error('subscribe failed');
+    indoorBikeData.subscribed = true;
+  };
   indoorBikeData.discoverDescriptorsAsync = async () => {
-    indoorBikeData.descriptors.push({uuid: '2902', writeValueAsync: async () => {}});
+    if (descriptorMissing) return;
+    indoorBikeData.descriptors.push({
+      uuid: '2902',
+      writeValueAsync: async () => {
+        if (descriptorWriteFails) throw new Error('manual CCCD write failed');
+      },
+    });
   };
   peripheral.discoverSomeServicesAndCharacteristicsAsync = async () => ({characteristics: [indoorBikeData]});
 

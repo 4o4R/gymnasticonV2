@@ -1,15 +1,15 @@
 /**
  * Generic Cadence Sensor Client
  *
- * Connects to any Bluetooth LE device advertising the legacy
- * Gymnasticon cadence service (UUID 0x181b) and emits cadence data.
+ * Connects to any Bluetooth LE device advertising the standard
+ * Cycling Speed and Cadence service (UUID 0x1816) and emits cadence data.
  *
- * Works with: devices exposing the legacy Gymnasticon cadence profile (0x181b/0x2a51)
+ * Works with: devices exposing the standard CSC profile (0x1816/0x2a5b)
  *
  * Data flow:
- * Device broadcasts legacy Gymnasticon cadence service (0x181b)
- *   → Cycling Cadence Measurement characteristic (0x2a51)
- *   → Contains: crank revolution count + event time
+ * Device broadcasts CSC service (0x1816)
+ *   → CSC Measurement characteristic (0x2a5b)
+ *   → Flags + optional wheel revolution data + crank revolution data
  *   → App calculates cadence from: crankRevolutions / timeInterval
  */
 
@@ -19,6 +19,10 @@ import {disconnectPeripheral} from '../util/noble-wrapper.js';
 
 const EVENT_TIME_MAX = 0x10000;
 const CRANK_REV_MAX = 0x10000;
+const EVENT_TIME_UNIT_SECONDS = 1 / 1024;
+const DEFAULT_SERVICE_UUID = '1816';  // Standard Cycling Speed and Cadence service
+const DEFAULT_CHARACTERISTIC_UUID = '2a5b';  // CSC Measurement
+const WHEEL_DATA_BYTES = 6;  // uint32 revolutions + uint16 event time
 const DEFAULT_CONNECT_TIMEOUT_SECONDS = 8;
 const DEFAULT_RETRY_DELAY_MS = 60000;
 const DEFAULT_MAX_RETRY_DELAY_MS = 300000;
@@ -47,14 +51,14 @@ export class CadenceSensorClient extends EventEmitter {
 
     // Search parameters
     this.deviceName = options.deviceName;  // Optional: filter by name (e.g., "Wahoo Cadence")
-    this.serviceUuid = '181b';  // Legacy Gymnasticon cadence service
-    this.characteristicUuid = '2a51';  // Legacy cadence measurement
+    this.serviceUuid = String(options.serviceUuid || DEFAULT_SERVICE_UUID).toLowerCase();
+    this.characteristicUuid = String(options.characteristicUuid || DEFAULT_CHARACTERISTIC_UUID).toLowerCase();
 
     // Connection parameters
     this.connectTimeout = Number.isFinite(options.connectTimeout)
       ? options.connectTimeout
       : DEFAULT_CONNECT_TIMEOUT_SECONDS;  // seconds
-    this.statTimeout = options.statTimeout || 5000;  // milliseconds between expected updates
+    this.statTimeout = Number.isFinite(options.statTimeout) ? options.statTimeout : 5000;  // milliseconds between expected updates
     this.maxConnectRetries = Number.isFinite(options.maxConnectRetries) ? options.maxConnectRetries : Infinity;
     this.retryDelay = Number.isFinite(options.retryDelay) ? options.retryDelay : DEFAULT_RETRY_DELAY_MS;  // ms before retry
     this.maxRetryDelay = Number.isFinite(options.maxRetryDelay) ? options.maxRetryDelay : DEFAULT_MAX_RETRY_DELAY_MS;
@@ -245,37 +249,48 @@ export class CadenceSensorClient extends EventEmitter {
   }
 
   /**
-   * Parse cadence measurement data from characteristic notification.
-   * Format (legacy Gymnasticon):
+   * Parse CSC Measurement data from characteristic notification.
+   * Format (standard Cycling Speed and Cadence 0x2a5b):
    *   Byte 0: Flags
-   *   Bytes 1-2: Cumulative Crank Revolutions (uint16, LE)
-   *   Bytes 3-4: Last Crank Event Time (uint16, LE, in 1/1024 second units)
+   *     bit 0: wheel revolution data present (6 bytes that must be skipped)
+   *     bit 1: crank revolution data present
+   *   If wheel flag set:
+   *     Bytes 1-4: Cumulative Wheel Revolutions (uint32, LE)
+   *     Bytes 5-6: Last Wheel Event Time (uint16, LE, in 1/1024 second units)
+   *   If crank flag set (after wheel data, offset 7 or 1):
+   *     uint16 LE cumulative crank revolutions + uint16 LE last crank event time
    */
   onCadenceData(data) {
     try {
-      if (data.length < 5) {
-        this.logger.warn(`[CadenceSensorClient] Ignoring short cadence data: ${data.length} bytes`);
+      if (!data || data.length < 1) {
+        this.logger.warn('[CadenceSensorClient] Ignoring empty cadence data');
         return;
       }
 
       const flags = data[0];
-      const hasCrankRevolutions = Boolean((flags & 0x02) || (flags & 0x01));
+      const hasWheelRevolutions = !!(flags & 0x01);
+      const hasCrankRevolutions = !!(flags & 0x02);
 
       if (!hasCrankRevolutions) {
         this.logger.warn('[CadenceSensorClient] Cadence data has no crank revolution count');
         return;
       }
 
-      const newCrankRevolutions = data.readUInt16LE(1);
-      const eventTime = data.readUInt16LE(3);  // In 1/1024 second units
+      const crankOffset = hasWheelRevolutions ? 1 + WHEEL_DATA_BYTES : 1;
+      if (data.length < crankOffset + 4) {
+        this.logger.warn(`[CadenceSensorClient] Ignoring truncated crank data: ${data.length} bytes`);
+        return;
+      }
+
+      const newCrankRevolutions = data.readUInt16LE(crankOffset);
+      const eventTime = data.readUInt16LE(crankOffset + 2);
 
       // Calculate time since last event (handle wraparound)
-      const timeUnit = 1 / 1024;  // seconds per unit
       const hasPrevious = this.lastEventTime !== null;
       const timeDelta = hasPrevious
         ? counterDelta(eventTime, this.lastEventTime, EVENT_TIME_MAX)
         : 0;
-      const timeSinceLastEvent = timeDelta * timeUnit;
+      const timeSinceLastEvent = timeDelta * EVENT_TIME_UNIT_SECONDS;
 
       // Calculate revolutions since last event
       const revolutionsSinceLastEvent = hasPrevious

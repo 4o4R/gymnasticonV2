@@ -67,9 +67,10 @@ export class Ic4BikeClient extends EventEmitter {
     this.state = 'connecting';
     const preDiscovered = this.preDiscoveredPeripheral;
     this.preDiscoveredPeripheral = null;
+    // Many consoles omit FTMS from their advertisement; rely on the name/address filter instead.
     const peripheral = preDiscovered && this.filter(preDiscovered)
       ? preDiscovered
-      : await scan(this.noble, [FTMS_SERVICE_UUID], this.filter, scanOptions);
+      : await scan(this.noble, null, this.filter, scanOptions);
     if (this.connectionAttempt !== attempt) throw new Error('IC4 connection cancelled');
     this.peripheral = peripheral;
     if (!this.peripheral) {
@@ -94,7 +95,7 @@ export class Ic4BikeClient extends EventEmitter {
     this.indoorBikeData = indoorBikeData;
 
     // subscribe to receive data
-    this.indoorBikeData.on('read', this.onReceive);
+    this.indoorBikeData.on('data', this.onReceive);
 
     // Workaround for enabling notifications on the IC4 bike.
     //
@@ -116,12 +117,39 @@ export class Ic4BikeClient extends EventEmitter {
     // => ATT Write Request           # set value to 1 (0100 uint16le)
     //
     //await this.indoorBikeData.subscribeAsync(); // doesn't work
-    await this.indoorBikeData.discoverDescriptorsAsync();
-    const cccd = this.indoorBikeData.descriptors.find(d => d.uuid == '2902');
-    await cccd.writeValueAsync(Buffer.from([1,0])); // 0100 <- enable notifications
+    await this.enableNotifications();
     if (this.connectionAttempt !== attempt) throw new Error('IC4 connection cancelled');
 
     this.state = 'connected';
+  }
+
+  async enableNotifications() {
+    let written = false;
+    let primaryError;
+    try {
+      await this.indoorBikeData.discoverDescriptorsAsync();
+      const cccd = (this.indoorBikeData.descriptors || []).find(d => String(d.uuid).toLowerCase() === '2902');
+      if (cccd) {
+        await cccd.writeValueAsync(Buffer.from([1, 0])); // 0100 <- enable notifications
+        written = true;
+      }
+    } catch (error) {
+      primaryError = error;
+      debuglog('IC4 CCCD workaround failed; falling back to subscribeAsync', error);
+    }
+    if (written) {
+      return;
+    }
+    if (typeof this.indoorBikeData.subscribeAsync === 'function') {
+      try {
+        await this.indoorBikeData.subscribeAsync();
+        return;
+      } catch (error) {
+        primaryError = error;
+      }
+    }
+    const detail = primaryError?.message || 'no CCCD descriptor and subscribeAsync failed';
+    throw new Error(`Unable to enable IC4 notifications: ${detail}`);
   }
 
   /**
@@ -203,6 +231,10 @@ export class Ic4BikeClient extends EventEmitter {
       this.peripheral.off('disconnect', this.onDisconnect);
       address = this.peripheral.address;
       this.peripheral = null;
+    }
+    if (this.indoorBikeData) {
+      this.indoorBikeData.off('data', this.onReceive);
+      this.indoorBikeData = null;
     }
 
     /**

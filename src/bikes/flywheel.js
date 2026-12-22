@@ -1,7 +1,9 @@
 import util from 'util';
+import fs from 'fs';
 import {EventEmitter} from 'events';
 import {execFile} from 'child_process';
 const execFileAsync = util.promisify(execFile);
+const HCITOOL_TIMEOUT_MS = 3000;
 import {scan} from '../util/ble-scan.js';
 import {macAddress} from '../util/mac-address.js';
 import {createDropoutFilter} from '../util/dropout-filter.js';
@@ -49,6 +51,7 @@ export class FlywheelBikeClient extends EventEmitter {
     // Teaching note: noble's connect() has no timeout argument (see
     // connectWithTimeout), so the budget is owned here.
     this.connectTimeoutMs = Number.isFinite(options.connectTimeoutMs) ? options.connectTimeoutMs : CONNECT_TIMEOUT_MS;
+    this.logger = options.logger || console;
     this.state = 'disconnected';
     // Autodetect already matched a peripheral; reuse it instead of scanning again.
     this.preDiscoveredPeripheral = options.peripheral || null;
@@ -113,7 +116,13 @@ export class FlywheelBikeClient extends EventEmitter {
         LE_SUPERVISION_TIMEOUT
       );
     } catch (err) {
-      debuglog('failed to update Flywheel connection parameters (continuing anyway)', err);
+      const message = `[flywheel] Connection-parameter workaround failed; the bike may disconnect after ~30 seconds: ${err?.message || err}`;
+      debuglog(message);
+      if (typeof this.logger?.warn === 'function') {
+        this.logger.warn(message);
+      } else {
+        console.warn(message);
+      }
     }
     this.peripheral.on('disconnect', this.onDisconnect);
 
@@ -285,18 +294,22 @@ export function parse(data) {
  */
 async function updateConnectionParameters(peripheral, minInterval, maxInterval, latency, supervisionTimeout) {
   const noble = peripheral._noble;
-  if (noble._bindings._hci) {
-    const handle = noble._bindings._handles[peripheral.uuid];
-    //this.noble._bindings._hci.connUpdateLe(handle, minInterval, maxInterval, latency, supervisionTimeout);
-    const cmd = '/usr/bin/hcitool'
-    const args = [
-      'lecup',
-      '--handle', `${handle}`,
-      '--min', `${Math.floor(minInterval/1.25)}`,
-      '--max', `${Math.floor(maxInterval/1.25)}`,
-      '--latency', '0',
-      '--timeout', `${Math.floor(supervisionTimeout/10)}`,
-    ]
-    await execFileAsync(cmd, args);
+  if (!noble?._bindings?._hci) {
+    debuglog('noble HCI bindings unavailable; skipping connection-parameter workaround');
+    return;
   }
+  const handle = noble._bindings._handles?.[peripheral.uuid];
+  if (handle === undefined) {
+    throw new Error('Bluetooth connection handle not found for Flywheel link');
+  }
+  const cmd = fs.existsSync('/usr/bin/hcitool') ? '/usr/bin/hcitool' : 'hcitool';
+  const args = [
+    'lecup',
+    '--handle', `${handle}`,
+    '--min', `${Math.floor(minInterval/1.25)}`,
+    '--max', `${Math.floor(maxInterval/1.25)}`,
+    '--latency', '0',
+    '--timeout', `${Math.floor(supervisionTimeout/10)}`,
+  ];
+  await execFileAsync(cmd, args, {timeout: HCITOOL_TIMEOUT_MS});
 }

@@ -11,9 +11,11 @@ test('Ic8BikeClient.matchesAdvertisement() recognizes C6/IC8 bikes by name', (t)
   t.end();
 });
 
-test('Ic8BikeClient.matchesAdvertisement() matches by fitness service when the name is missing', (t) => {
-  t.ok(Ic8BikeClient.matchesAdvertisement({advertisement: {serviceUuids: ['1826']}}), 'matches FTMS service UUID without a name');
-  t.ok(Ic8BikeClient.matchesAdvertisement({advertisement: {serviceUuids: ['1816']}}), 'matches CSC service UUID without a name');
+test('Ic8BikeClient.matchesAdvertisement() needs both CSC and FTMS UUIDs when the name is missing', (t) => {
+  t.notOk(Ic8BikeClient.matchesAdvertisement({advertisement: {serviceUuids: ['1826']}}), 'FTMS alone is not an IC8');
+  t.notOk(Ic8BikeClient.matchesAdvertisement({advertisement: {serviceUuids: ['1816']}}), 'standalone CSC is not an IC8');
+  t.ok(Ic8BikeClient.matchesAdvertisement({advertisement: {serviceUuids: ['1816', '1826']}}), 'CSC + FTMS together identifies a nameless C6/IC8');
+  t.ok(Ic8BikeClient.matchesAdvertisement({advertisement: {serviceUuids: ['00001816-0000-1000-8000-00805f9b34fb', '00001826-0000-1000-8000-00805f9b34fb']}}), 'matches full 128-bit service UUID form');
   t.notOk(Ic8BikeClient.matchesAdvertisement({advertisement: {serviceUuids: ['fe9f']}}), 'rejects unrelated service UUIDs');
   t.notOk(Ic8BikeClient.matchesAdvertisement({advertisement: {}}), 'rejects an empty advertisement');
   t.end();

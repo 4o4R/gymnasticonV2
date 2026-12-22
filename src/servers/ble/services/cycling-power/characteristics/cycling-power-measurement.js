@@ -26,7 +26,10 @@ export class CyclingPowerMeasurementCharacteristic extends Characteristic {
     let flags = 0;
 
     const value = Buffer.alloc(8);
-    value.writeInt16LE(power, 2);
+    const safePower = Number.isFinite(power)
+      ? Math.max(-32768, Math.min(32767, Math.round(power)))
+      : 0;
+    value.writeInt16LE(safePower, 2);
     let offset = 4;
 
     // include crank data if provided

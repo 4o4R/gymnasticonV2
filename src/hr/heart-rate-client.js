@@ -1,11 +1,12 @@
 import {EventEmitter} from 'events';
-import {createNameFilter} from '../util/ble-scan.js';
 import {ScanCoordinator, createScanTag} from '../util/scan-coordinator.js';
 import {BluetoothConnectionManager} from '../util/connection-manager.js';
 import {disconnectPeripheral} from '../util/noble-wrapper.js';
 
 const HEART_RATE_SERVICE = '180d';
 const HEART_RATE_CHARACTERISTIC = '2a37';
+const DEFAULT_FAILURE_BACKOFF_MS = 60000;
+const DEFAULT_STALE_TIMEOUT_MS = 15000;
 
 export class HeartRateClient extends EventEmitter {
   constructor(noble, options = {}) {
@@ -25,6 +26,20 @@ export class HeartRateClient extends EventEmitter {
     // our own timeout and starving the other clients.
     this.scanCoordinator = options.scanCoordinator || new ScanCoordinator(noble, {logger: options.logger});
     this.scanTag = options.scanTag || createScanTag('heart-rate');
+
+    // Failed GATT setups are remembered per address so discovery does not
+    // immediately re-select the same unusable device in a tight loop.
+    this.failureBackoffMs = Number.isFinite(options.failureBackoffMs)
+      ? options.failureBackoffMs
+      : DEFAULT_FAILURE_BACKOFF_MS;
+    this.now = typeof options.now === 'function' ? options.now : () => Date.now();
+    this.failureBackoffs = new Map();
+
+    // Drop a silent connected sensor that stops notifying heart rate.
+    this.staleTimeoutMs = Number.isFinite(options.staleTimeoutMs)
+      ? options.staleTimeoutMs
+      : DEFAULT_STALE_TIMEOUT_MS;
+    this.staleTimer = null;
 
     // Build the discovery filter once so every candidate device can be evaluated quickly.
     this.filter = this.buildFilter();
@@ -52,12 +67,23 @@ export class HeartRateClient extends EventEmitter {
   }
 
   buildFilter() {
-    const nameFilter = this.deviceName ? createNameFilter(this.deviceName) : null;
     return (peripheral) => {
-      const nameMatches = nameFilter ? nameFilter(peripheral) : false;
-      const advertisesService = this.advertisesHrService(peripheral);
-      return nameMatches || advertisesService;
+      if (this.isInFailureBackoff(peripheral)) {
+        return false;
+      }
+      if (this.deviceName) {
+        return this.matchesDeviceName(peripheral);
+      }
+      return this.advertisesHrService(peripheral);
     };
+  }
+
+  matchesDeviceName(peripheral) {
+    if (!this.deviceName) {
+      return false;
+    }
+    const localName = peripheral?.advertisement?.localName || '';
+    return localName.toLowerCase().includes(String(this.deviceName).toLowerCase());
   }
 
   advertisesHrService(peripheral) {
@@ -66,6 +92,87 @@ export class HeartRateClient extends EventEmitter {
         (uuid) => uuid?.toLowerCase() === this.serviceUuid
       )
     );
+  }
+
+  failureKey(peripheral) {
+    return peripheral?.address || peripheral?.id || peripheral?.uuid || null;
+  }
+
+  isInFailureBackoff(peripheral) {
+    const key = this.failureKey(peripheral);
+    if (!key) {
+      return false;
+    }
+    const until = this.failureBackoffs.get(key);
+    if (until === undefined) {
+      return false;
+    }
+    if (this.now() < until) {
+      return true;
+    }
+    this.failureBackoffs.delete(key);
+    return false;
+  }
+
+  recordFailure(peripheral) {
+    const key = this.failureKey(peripheral);
+    if (!key || !Number.isFinite(this.failureBackoffMs) || this.failureBackoffMs <= 0) {
+      return;
+    }
+    this.failureBackoffs.set(key, this.now() + this.failureBackoffMs);
+  }
+
+  clearFailure(peripheral) {
+    const key = this.failureKey(peripheral);
+    if (key) {
+      this.failureBackoffs.delete(key);
+    }
+  }
+
+  armStaleTimer() {
+    this.clearStaleTimer();
+    if (!Number.isFinite(this.staleTimeoutMs) || this.staleTimeoutMs <= 0) {
+      return;
+    }
+    this.staleTimer = setTimeout(() => {
+      this.staleTimer = null;
+      this.onStaleTimeout();
+    }, this.staleTimeoutMs);
+    if (typeof this.staleTimer.unref === 'function') {
+      this.staleTimer.unref();
+    }
+  }
+
+  clearStaleTimer() {
+    if (this.staleTimer) {
+      clearTimeout(this.staleTimer);
+      this.staleTimer = null;
+    }
+  }
+
+  onStaleTimeout() {
+    if (this.stopped || !this.connected) {
+      return;
+    }
+    const address = this.peripheral?.address;
+    const attempt = this.attempt;
+    const finish = () => {
+      if (this.stopped) {
+        return;
+      }
+      this.finishPeripheralLoss(address);
+    };
+    if (attempt) {
+      // A stale link is still physically connected; release it before scanning
+      // so discovery does not race an already-connected peripheral.
+      this.abandonConnection(attempt)
+        .catch((error) => {
+          console.warn(`HeartRateClient stale disconnect failed: ${error?.message || error}`);
+        })
+        .then(finish);
+    } else {
+      finish();
+    }
   }
 
   attachDiscoverListener() {
@@ -184,11 +291,16 @@ export class HeartRateClient extends EventEmitter {
       await step(this.characteristic.subscribeAsync());
       this.connected = true;
       this.connecting = false;
+      this.clearFailure(peripheral);
+      this.armStaleTimer();
       this.emit('connect', {address: peripheral.address});
     } catch (error) {
       // Teaching note: a failed GATT setup must release the physical link.
       // Dropping the reference alone left the peripheral connected with no
       // client listening, which blocks every later connect attempt.
+      if (!this.stopped && attempt.generation === this.generation) {
+        this.recordFailure(peripheral);
+      }
       await this.abandonConnection(attempt);
       if (this.stopped || attempt.generation !== this.generation) {
         return;
@@ -232,6 +344,9 @@ export class HeartRateClient extends EventEmitter {
       ? data.readUInt16LE(1) // Little-endian 16-bit heart rate.
       : data.readUInt8(1); // 8-bit heart rate.
     this.emit('heartRate', heartRate);
+    if (!this.stopped) {
+      this.armStaleTimer();
+    }
   }
 
   onPeripheralDisconnect() {
@@ -243,7 +358,15 @@ export class HeartRateClient extends EventEmitter {
       return;
     }
     const address = this.peripheral?.address;
+    this.finishPeripheralLoss(address);
+  }
+
+  finishPeripheralLoss(address) {
+    this.clearStaleTimer();
     this.cleanupConnectionState();
+    if (this.stopped) {
+      return;
+    }
     this.emit('disconnect', {address});
     this.restartScan().catch((err) => {
       console.warn('HeartRateClient reconnect failed', err);
@@ -259,6 +382,7 @@ export class HeartRateClient extends EventEmitter {
   }
 
   cleanupConnectionState() {
+    this.clearStaleTimer();
     this.connected = false;
     this.connecting = false;
     if (this.characteristic) {
@@ -277,6 +401,7 @@ export class HeartRateClient extends EventEmitter {
     this.stopped = true;
     this.generation += 1;
     this.detachDiscoverListener();
+    this.clearStaleTimer();
     const attempt = this.attempt;
     attempt?.cancel?.(new Error('Heart-rate connection stopped'));
     await this.stopSharedScan();

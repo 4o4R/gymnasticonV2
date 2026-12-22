@@ -35,24 +35,42 @@ export class PelotonBikeClient extends EventEmitter {
   /**
    * Create a PelotonBikeClient instance.
    * @param {string} path - device path to usb serial device
+   * @param {object} [options]
+   * @param {number} [options.statsTimeout=1] - seconds before one silent metric resets to zero
+   * @param {function} [options.SerialPort] - injectable SerialPort constructor (tests)
+   * @param {function} [options.Delimiter] - injectable delimiter parser constructor (tests)
+   * @param {function} [options.now] - millisecond clock (tests)
    */
-  constructor(path) {
+  constructor(path, options = {}) {
     super();
     this.path = path;
+    this.SerialPort = options.SerialPort || SerialPort;
+    this.Delimiter = options.Delimiter || Delimiter;
+    this.now = typeof options.now === 'function' ? options.now : () => Date.now();
+    this.statsTimeoutSeconds = Number.isFinite(options.statsTimeout) && options.statsTimeout > 0
+      ? options.statsTimeout
+      : STATS_TIMEOUT;
     this.state = 'disconnected';
+    this.connectionAttempt = null;
 
     this.onStatsUpdate = this.onStatsUpdate.bind(this);
     this.onSerialMessage = this.onSerialMessage.bind(this);
     this.onSerialClose = this.onSerialClose.bind(this);
+    this.onSerialError = this.onSerialError.bind(this);
+    this.onPowerTimeout = this.onPowerTimeout.bind(this);
+    this.onCadenceTimeout = this.onCadenceTimeout.bind(this);
     this.pollMetric = this.pollMetric.bind(this);
 
     // initial stats
     this.power = 0;
     this.cadence = 0;
+    this.resistance = undefined;
 
-    // reset stats to 0 when the user leaves the ride screen or turns the bike off
-    this.statsTimeout = new Timer(STATS_TIMEOUT, {repeats: false});
-    this.statsTimeout.on('timeout', this.onStatsTimeout.bind(this));
+    // Reset each metric independently when its replies stop.
+    this.powerTimeout = new Timer(this.statsTimeoutSeconds, {repeats: false});
+    this.powerTimeout.on('timeout', this.onPowerTimeout);
+    this.cadenceTimeout = new Timer(this.statsTimeoutSeconds, {repeats: false});
+    this.cadenceTimeout.on('timeout', this.onCadenceTimeout);
 
     // Let's collect interval handles for cancellation
     this.intervalHandles = new Map();
@@ -69,23 +87,67 @@ export class PelotonBikeClient extends EventEmitter {
   }
 
   async connect() {
-    if (this.state === 'connected') {
+    if (this.state === 'connected' || this.state === 'connecting') {
       throw new Error('Already connected');
     }
 
-    this._port = new SerialPort(this.path, {baudRate: 19200, autoOpen: false});
-    const open = util.promisify(this._port.open.bind(this._port));
-    await open();
+    const attempt = {cancelled: false};
+    this.connectionAttempt = attempt;
+    this.state = 'connecting';
+    const port = new this.SerialPort(this.path, {baudRate: 19200, autoOpen: false});
+    this._port = port;
+    port.on('error', this.onSerialError);
+    const open = util.promisify(port.open.bind(port));
+    try {
+      await open();
+    } catch (error) {
+      if (this._port === port) {
+        this._port = null;
+        this.state = 'disconnected';
+        this.connectionAttempt = null;
+      }
+      port.removeListener('error', this.onSerialError);
+      throw error;
+    }
+    if (attempt.cancelled || this.connectionAttempt !== attempt) {
+      await this.closePort(port);
+      if (this._port === port) this._port = null;
+      this.state = 'disconnected';
+      throw new Error('Peloton connection cancelled');
+    }
     tracelog("Serial Opened");
-    this._port.on('close', this.onSerialClose);
-    this._parser = this._port.pipe(new Delimiter({ delimiter: PACKET_DELIMITER }));
-    this._parser.on('data', this.onSerialMessage);
+    port.on('close', this.onSerialClose);
+    this._parser = port.pipe(new this.Delimiter({ delimiter: PACKET_DELIMITER }));
+    if (this._parser && typeof this._parser.on === 'function') {
+      this._parser.on('data', this.onSerialMessage);
+      this._parser.on('error', this.onSerialError);
+    }
 
     this.state = 'connected';
 
     // Begin sending polling requests to the Peloton bike
-    this.intervalHandles['poll'] = setInterval(this.pollMetric, POLL_RATE, this._port);
+    this.intervalHandles['poll'] = setInterval(this.pollMetric, POLL_RATE, port);
     tracelog("Serial Connected");
+  }
+
+  async closePort(port) {
+    if (!port) return;
+    port.removeListener('close', this.onSerialClose);
+    port.removeListener('error', this.onSerialError);
+    try {
+      await new Promise((resolve) => port.close(resolve));
+    } catch (err) {
+      debuglog('error closing Peloton serial port', err.message);
+    }
+  }
+
+  stopTimers() {
+    if (this.intervalHandles['poll']) {
+      clearInterval(this.intervalHandles['poll']);
+      delete this.intervalHandles['poll'];
+    }
+    this.powerTimeout.cancel();
+    this.cadenceTimeout.cancel();
   }
 
   /**
@@ -96,23 +158,33 @@ export class PelotonBikeClient extends EventEmitter {
     if (this.state === 'disconnected' || this.state === 'disconnecting') {
       return;
     }
+    const wasConnected = this.state === 'connected';
+    const attempt = this.connectionAttempt;
+    this.connectionAttempt = null;
+    if (attempt) attempt.cancelled = true;
     this.state = 'disconnecting';
-    if (this.intervalHandles['poll']) {
-      clearInterval(this.intervalHandles['poll']);
-      delete this.intervalHandles['poll'];
-    }
+    this.stopTimers();
     const address = this.address;
-    if (this._port) {
-      this._port.removeListener('close', this.onSerialClose);
-      try {
-        await new Promise((resolve) => this._port.close(resolve));
-      } catch (err) {
-        debuglog('error closing Peloton serial port', err.message);
+    const port = this._port;
+    this._port = null;
+    const parser = this._parser;
+    this._parser = null;
+    if (parser) {
+      parser.removeListener('data', this.onSerialMessage);
+      parser.removeListener('error', this.onSerialError);
+    }
+    if (port) {
+      if (typeof port.isOpen !== 'boolean' || port.isOpen) {
+        await this.closePort(port);
+      } else {
+        port.removeListener('close', this.onSerialClose);
+        port.removeListener('error', this.onSerialError);
       }
-      this._port = null;
     }
     this.state = 'disconnected';
-    this.emit('disconnect', {address});
+    if (wasConnected) {
+      this.emit('disconnect', {address});
+    }
   }
 
   /**
@@ -120,7 +192,7 @@ export class PelotonBikeClient extends EventEmitter {
    * @returns {string} mac address
    */
   get address() {
-    return this._port.path;
+    return this._port?.path || this.path;
   }
 
   /**
@@ -139,7 +211,7 @@ export class PelotonBikeClient extends EventEmitter {
 
   formatCSCMeasurement(cadence) {
     const safeCadence = Number.isFinite(cadence) ? Math.max(0, cadence) : 0;
-    const nowMs = Date.now();
+    const nowMs = this.now();
 
     // Initialize the reference timestamp the very first time we are called so
     // that subsequent updates can compute a meaningful delta.
@@ -173,40 +245,103 @@ export class PelotonBikeClient extends EventEmitter {
   }
   onSerialMessage(data) {
     tracelog("RECV: ", data);
-    switch(data[1]) {
-      case 65: // Cadence
-        this.cadence = decodePeloton(data, data[2], false);
+    if (!Buffer.isBuffer(data) || data.length < 3) {
+      debuglog('Ignoring short Peloton frame', data?.length ?? 0);
+      return;
+    }
+    const type = data[1];
+    const byteCount = data[2];
+    if (!Number.isInteger(byteCount) || byteCount <= 0 || data.length < 3 + byteCount) {
+      debuglog('Ignoring truncated Peloton frame', type, byteCount, data.length);
+      return;
+    }
+    switch(type) {
+      case 65: { // Cadence
+        const cadence = decodePeloton(data, byteCount, false);
+        if (!Number.isFinite(cadence) || cadence < 0) {
+          debuglog('Ignoring invalid Peloton cadence frame');
+          return;
+        }
+        this.cadence = cadence;
+        this.cadenceTimeout.reset();
         this.onStatsUpdate();
-        this.statsTimeout.reset();
         return;
-      case 68: // Power
-        this.power = decodePeloton(data, data[2], true);
+      }
+      case 68: { // Power
+        const power = decodePeloton(data, byteCount, true);
+        if (!Number.isFinite(power) || power < 0) {
+          debuglog('Ignoring invalid Peloton power frame');
+          return;
+        }
+        this.power = power;
+        this.powerTimeout.reset();
         this.onStatsUpdate();
-        this.statsTimeout.reset();
         return;
-      case 74: // Resistance
-        return; // While we can parse this, we don't do anything with it.
+      }
+      case 74: { // Resistance
+        const resistance = decodePeloton(data, byteCount, false);
+        if (Number.isFinite(resistance)) {
+          this.resistance = resistance;
+          debuglog('Peloton resistance', resistance);
+        }
+        return;
+      }
       default:
-        debuglog("Unrecognized Message Type: ", data[1]);
+        debuglog("Unrecognized Message Type: ", type);
         return;
       }
   }
 
-  onSerialClose() {
+  onSerialFailure(reason, error) {
+    if (this.state === 'disconnected' || this.state === 'disconnecting') {
+      return;
+    }
+    const address = this.address;
+    debuglog(`Peloton serial ${reason}; reconnecting`, error?.message || '');
+    const port = this._port;
+    this._port = null;
+    const parser = this._parser;
+    this._parser = null;
+    this.connectionAttempt = null;
+    this.state = 'disconnecting';
+    this.stopTimers();
+    if (parser) {
+      parser.removeListener('data', this.onSerialMessage);
+      parser.removeListener('error', this.onSerialError);
+    }
+    this.closePort(port).catch(() => {});
     this.state = 'disconnected';
-    this.emit('disconnect', {address: this.address});
-    clearInterval(this.intervalHandles['poll']);
-    tracelog("Serial Closed");
+    this.emit('disconnect', {address});
   }
 
-  onStatsTimeout() {
-    this.power = 0;
-    this.cadence = 0;
-    tracelog("StatsTimeout exceeded");
-    this.onStatsUpdate();
+  onSerialError(error) {
+    this.onSerialFailure('error', error);
+  }
+
+  onSerialClose() {
+    this.onSerialFailure('closed');
+  }
+
+  onPowerTimeout() {
+    if (this.power !== 0) {
+      this.power = 0;
+      tracelog('Power timeout exceeded');
+      this.onStatsUpdate();
+    }
+  }
+
+  onCadenceTimeout() {
+    if (this.cadence !== 0) {
+      this.cadence = 0;
+      tracelog('Cadence timeout exceeded');
+      this.onStatsUpdate();
+    }
   }
 
   pollMetric(port) {
+    if (this.state !== 'connected' || !port) {
+      return;
+    }
     let metric = Object.keys(MEASUREMENTS_HEX_ENUM)[this.nextMetric];
 
     // Teaching note: never throw inside the serial write callback - an
@@ -215,13 +350,13 @@ export class PelotonBikeClient extends EventEmitter {
     port.write(MEASUREMENTS_HEX_ENUM[metric], (err) => {
       if (err) {
         debuglog('error requesting', metric, err.message);
-        this.disconnect();
+        this.onSerialFailure('write', err);
       }
     });
     port.drain((err) => {
       if (err) {
         debuglog('error draining serial port', err.message);
-        this.disconnect();
+        this.onSerialFailure('drain', err);
       }
     });
 

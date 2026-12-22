@@ -1,15 +1,15 @@
 /**
  * Generic Speed Sensor Client
  *
- * Connects to any Bluetooth LE device advertising the legacy
- * Gymnasticon speed service (UUID 0x181a) and emits speed data.
+ * Connects to any Bluetooth LE device advertising the standard
+ * Cycling Speed and Cadence service (UUID 0x1816) and emits speed data.
  *
- * Works with: devices exposing the legacy Gymnasticon speed profile (0x181a/0x2a50)
+ * Works with: devices exposing the standard CSC profile (0x1816/0x2a5b)
  *
  * Data flow:
- * Device broadcasts legacy Gymnasticon speed service (0x181a)
- *   → Speed Measurement characteristic (0x2a50)
- *   → Contains: wheel revolution count + event time
+ * Device broadcasts CSC service (0x1816)
+ *   → CSC Measurement characteristic (0x2a5b)
+ *   → Flags + optional wheel revolution data + optional crank revolution data
  *   → App calculates speed from: wheelRevolutions * wheelCircumference / timeInterval
  */
 
@@ -19,6 +19,10 @@ import {disconnectPeripheral} from '../util/noble-wrapper.js';
 
 const EVENT_TIME_MAX = 0x10000;
 const WHEEL_REV_MAX = 0x100000000;
+const EVENT_TIME_UNIT_SECONDS = 1 / 1024;
+const DEFAULT_WHEEL_CIRCUMFERENCE_M = 2.1;
+const DEFAULT_SERVICE_UUID = '1816';  // Standard Cycling Speed and Cadence service
+const DEFAULT_CHARACTERISTIC_UUID = '2a5b';  // CSC Measurement
 const DEFAULT_CONNECT_TIMEOUT_SECONDS = 8;
 const DEFAULT_RETRY_DELAY_MS = 60000;
 const DEFAULT_MAX_RETRY_DELAY_MS = 300000;
@@ -47,14 +51,17 @@ export class SpeedSensorClient extends EventEmitter {
 
     // Search parameters
     this.deviceName = options.deviceName;  // Optional: filter by name (e.g., "Wahoo Speed")
-    this.serviceUuid = '181a';  // Legacy Gymnasticon speed service
-    this.characteristicUuid = '2a50';  // Legacy speed measurement
+    this.serviceUuid = String(options.serviceUuid || DEFAULT_SERVICE_UUID).toLowerCase();
+    this.characteristicUuid = String(options.characteristicUuid || DEFAULT_CHARACTERISTIC_UUID).toLowerCase();
+    this.wheelCircumferenceM = Number.isFinite(options.wheelCircumferenceM) && options.wheelCircumferenceM > 0
+      ? options.wheelCircumferenceM
+      : DEFAULT_WHEEL_CIRCUMFERENCE_M;
 
     // Connection parameters
     this.connectTimeout = Number.isFinite(options.connectTimeout)
       ? options.connectTimeout
       : DEFAULT_CONNECT_TIMEOUT_SECONDS;  // seconds
-    this.statTimeout = options.statTimeout || 5000;  // milliseconds between expected updates
+    this.statTimeout = Number.isFinite(options.statTimeout) ? options.statTimeout : 5000;  // milliseconds between expected updates
     this.maxConnectRetries = Number.isFinite(options.maxConnectRetries) ? options.maxConnectRetries : Infinity;
     this.retryDelay = Number.isFinite(options.retryDelay) ? options.retryDelay : DEFAULT_RETRY_DELAY_MS;  // ms before retry
     this.maxRetryDelay = Number.isFinite(options.maxRetryDelay) ? options.maxRetryDelay : DEFAULT_MAX_RETRY_DELAY_MS;
@@ -245,16 +252,21 @@ export class SpeedSensorClient extends EventEmitter {
   }
 
   /**
-   * Parse speed measurement data from characteristic notification.
-   * Format (legacy Gymnasticon):
+   * Parse CSC Measurement data from characteristic notification.
+   * Format (standard Cycling Speed and Cadence 0x2a5b):
    *   Byte 0: Flags
-   *   Bytes 1-4: Cumulative Wheel Revolutions (uint32, LE)
-   *   Bytes 5-6: Last Wheel Event Time (uint16, LE, in 1/2048 second units)
+   *     bit 0: wheel revolution data present
+   *     bit 1: crank revolution data present
+   *   If wheel flag set:
+   *     Bytes 1-4: Cumulative Wheel Revolutions (uint32, LE)
+   *     Bytes 5-6: Last Wheel Event Time (uint16, LE, in 1/1024 second units)
+   *   If crank flag set (after wheel data, offset 7 or 1):
+   *     uint16 LE cumulative crank revolutions + uint16 LE last crank event time
    */
   onSpeedData(data) {
     try {
-      if (data.length < 7) {
-        this.logger.warn(`[SpeedSensorClient] Ignoring short speed data: ${data.length} bytes`);
+      if (!data || data.length < 1) {
+        this.logger.warn('[SpeedSensorClient] Ignoring empty speed data');
         return;
       }
 
@@ -266,16 +278,21 @@ export class SpeedSensorClient extends EventEmitter {
         return;
       }
 
+      // Wheel data needs flags (1) + revolutions (4) + event time (2) = 7 bytes.
+      if (data.length < 7) {
+        this.logger.warn(`[SpeedSensorClient] Ignoring truncated wheel data: ${data.length} bytes`);
+        return;
+      }
+
       const newWheelRevolutions = data.readUInt32LE(1);
-      const eventTime = data.readUInt16LE(5);  // In 1/2048 second units
+      const eventTime = data.readUInt16LE(5);
 
       // Calculate time since last event (handle wraparound)
-      const timeUnit = 1 / 2048;  // seconds per unit
       const hasPrevious = this.lastEventTime !== null;
       const timeDelta = hasPrevious
         ? counterDelta(eventTime, this.lastEventTime, EVENT_TIME_MAX)
         : 0;
-      const timeSinceLastEvent = timeDelta * timeUnit;
+      const timeSinceLastEvent = timeDelta * EVENT_TIME_UNIT_SECONDS;
 
       // Calculate revolutions since last event
       const revolutionsSinceLastEvent = hasPrevious
@@ -285,6 +302,11 @@ export class SpeedSensorClient extends EventEmitter {
       this.wheelRevolutions = newWheelRevolutions;
       this.lastEventTime = eventTime;
 
+      // Calculate speed: m/s = revolutions * wheel circumference / time
+      const speedMps = hasPrevious && timeDelta > 0
+        ? (revolutionsSinceLastEvent * this.wheelCircumferenceM) / timeSinceLastEvent
+        : 0;
+
       // Restart watchdog timer (we're getting data)
       this.startStatTimer();
 
@@ -293,6 +315,7 @@ export class SpeedSensorClient extends EventEmitter {
         wheelRevolutions: this.wheelRevolutions,
         revolutionsSinceLastEvent,
         timeSinceLastEvent,  // seconds
+        speedMps,
         timestamp: Date.now(),
       });
 

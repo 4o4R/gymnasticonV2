@@ -140,7 +140,7 @@ test('App.integrateKinematics() keeps CSC event timestamps stable until revoluti
 });
 
 test('App.startOptionalSensors() delays and serializes optional speed/cadence discovery', async (t) => {
-  const app = createTestApp();
+  const app = createTestApp({speedSensorEnabled: true, cadenceSensorEnabled: true});
   const order = [];
   try {
     app.hrClient = null;
@@ -165,8 +165,14 @@ test('App.startOptionalSensors() delays and serializes optional speed/cadence di
   }
 });
 
-test('App.connectSpeedSensor()/connectCadenceSensor() use conservative optional sensor options', async (t) => {
-  const app = createTestApp();
+test('App optional BLE speed/cadence sensors are opt-in and use conservative scan options', async (t) => {
+  const defaults = createTestApp();
+  const app = createTestApp({
+    speedSensorEnabled: true,
+    speedSensorName: 'Wahoo Speed',
+    cadenceSensorEnabled: true,
+    cadenceSensorName: 'Wahoo Cadence',
+  });
   const constructed = [];
   class FakeSensorClient extends EventEmitter {
     constructor(noble, options) {
@@ -178,21 +184,28 @@ test('App.connectSpeedSensor()/connectCadenceSensor() use conservative optional 
   }
 
   try {
+    t.equal(defaults.speedSensorEnabled, false, 'speed sensor scanning is disabled by default');
+    t.equal(defaults.cadenceSensorEnabled, false, 'cadence sensor scanning is disabled by default');
+
     app.SpeedSensorClient = FakeSensorClient;
     app.CadenceSensorClient = FakeSensorClient;
 
     await app.connectSpeedSensor();
     await app.connectCadenceSensor();
 
-    t.equal(constructed.length, 2, 'both optional sensor clients are constructed');
+    t.equal(constructed.length, 2, 'both optional sensor clients are constructed when enabled');
     constructed.forEach(({noble, options}) => {
       t.equal(noble, app.noble, 'uses the bike noble instance for optional accessory scans');
       t.equal(options.connectTimeout, 8, 'uses the short optional accessory scan window');
       t.equal(options.retryDelay, 60000, 'starts no-sensor retries at one minute');
       t.equal(options.maxRetryDelay, 300000, 'caps no-sensor retry delay at five minutes');
     });
+    t.equal(constructed[0].options.deviceName, 'Wahoo Speed', 'speed sensor name filter is passed');
+    t.equal(constructed[0].options.wheelCircumferenceM, app.speedOptions.circumferenceM, 'speed sensor gets the configured circumference');
+    t.equal(constructed[1].options.deviceName, 'Wahoo Cadence', 'cadence sensor name filter is passed');
   } finally {
     await app.stopOptionalSensorDiscovery('test').catch(() => {});
+    destroyTestApp(defaults);
     destroyTestApp(app);
   }
 });
@@ -1161,6 +1174,48 @@ test('App merges console and BLE heart rate according to heartRateSource', (t) =
     app.heartRateSource = 'bike';
     app.onBikeStats({power: 150, cadence: 80, speed: 5, heartRate: 0});
     t.equal(latest(), 0, 'zero console heart rate clears the bike reading');
+  } finally {
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.onBikeStats() uses optional BLE CSC speed and cadence as fallbacks', (t) => {
+  let clock = 10;
+  const app = createTestApp({monotonicNow: () => clock});
+  app.antServer = {
+    isRunning: true,
+    updateMeasurement() {},
+    updateHeartRate() {},
+  };
+  try {
+    app.onSpeedSensorStats({wheelRevolutions: 10, revolutionsSinceLastEvent: 1, timeSinceLastEvent: 0.5, speedMps: 7});
+    app.onCadenceSensorStats({crankRevolutions: 5, revolutionsSinceLastEvent: 1, timeSinceLastEvent: 0.8, cadenceRpm: 75});
+
+    app.onBikeStats({power: 150, cadence: 0});
+    t.equal(app.currentCadence, 75, 'external cadence is used when the bike reports none');
+    t.ok(Math.abs(app.currentSpeed - 7) < 1e-9, 'external wheel speed is used when the bike reports none');
+
+    app.onBikeStats({power: 150, cadence: 80, speed: 5});
+    t.equal(app.currentCadence, 80, 'bike cadence wins when it is present');
+    t.ok(Math.abs(app.currentSpeed - 5) < 1e-9, 'native bike speed wins over the CSC sensor');
+
+    clock += 6; // external readings are now older than the 5 s fallback window
+    app.onBikeStats({power: 150, cadence: 0});
+    t.equal(app.currentCadence, 0, 'stale external cadence is ignored');
+    t.equal(app.currentSpeed, 0, 'stale external speed is ignored');
+  } finally {
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.raceConnectWatchdog() accepts an extended connect budget', async (t) => {
+  const app = createTestApp();
+  try {
+    const error = await app.raceConnectWatchdog(new Promise(() => {}), {timeoutMs: 15})
+      .then(() => null, err => err);
+    t.match(error?.message, /watchdog expired/, 'custom timeout expires the wait');
   } finally {
     destroyTestApp(app);
   }

@@ -31,10 +31,10 @@ function flush() {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
-function createPeripheral({characteristics = []} = {}) {
+function createPeripheral({characteristics = [], address = 'AA:BB:CC:DD:EE:FF', localName = 'HR Monitor', serviceUuids = ['180d']} = {}) {
   const peripheral = new EventEmitter();
-  peripheral.address = 'AA:BB:CC:DD:EE:FF';
-  peripheral.advertisement = {localName: 'HR Monitor', serviceUuids: ['180d']};
+  peripheral.address = address;
+  peripheral.advertisement = {localName, serviceUuids};
   peripheral.disconnectCalls = 0;
   peripheral.connectAsync = async () => {};
   peripheral.disconnectAsync = async () => {
@@ -222,7 +222,7 @@ test('HeartRateClient bounds a silent GATT peer and never waits on unsubscribe d
   t.equal(client.isScanning, true, 'a silent peer does not permanently disable discovery');
   const characteristic = createCharacteristic();
   characteristic.unsubscribeAsync = () => new Promise(() => {});
-  const good = createPeripheral({characteristics: [characteristic]});
+  const good = createPeripheral({characteristics: [characteristic], address: '11:22:33:44:55:66'});
   await client.onDiscover(good);
   t.equal(client.connected, true, 'a later peer can finish setup');
   await client.disconnect();
@@ -298,6 +298,61 @@ test('HeartRateClient accepts a peripheral discovered before the scan-start call
   t.equal(client.isScanning, false, 'connecting to a candidate ends scanning');
   t.equal(noble.scanning, false, 'the cancelled scan is stopped');
   t.equal(client.scanCoordinator.holderCount, 0, 'the connected client no longer holds discovery');
+  await client.disconnect();
+  t.end();
+});
+
+test('HeartRateClient name filter requires the configured device name', t => {
+  const noble = new FakeNoble();
+  const client = new HeartRateClient(noble, {
+    connectionManager: {connect: async () => {}},
+    scanCoordinator: new ScanCoordinator(noble, {logger: {warn() {}}}),
+    deviceName: 'Polar',
+  });
+  t.ok(client.filter(createPeripheral({localName: 'Polar H10'})), 'matches a named device');
+  t.notOk(client.filter(createPeripheral({localName: 'Other HR', serviceUuids: ['180d']})),
+    'does not accept a different HR advertiser when a name is required');
+  t.notOk(client.filter(createPeripheral({localName: 'Other HR', serviceUuids: []})), 'rejects non-matching names');
+  t.end();
+});
+
+test('HeartRateClient backs off a failed candidate before retrying it', async t => {
+  const noble = new FakeNoble();
+  let now = 1000;
+  const client = new HeartRateClient(noble, {
+    connectionManager: {connect: async () => {}},
+    scanCoordinator: new ScanCoordinator(noble, {logger: {warn() {}}}),
+    failureBackoffMs: 100,
+    now: () => now,
+  });
+  const bad = createPeripheral({address: 'AA:AA:AA:AA:AA:AA', characteristics: []});
+  await client.connect();
+  await client.onDiscover(bad);
+  t.notOk(client.filter(bad), 'failed address is skipped during the backoff window');
+  const other = createPeripheral({address: 'BB:BB:BB:BB:BB:BB', characteristics: []});
+  t.ok(client.filter(other), 'other devices are still discovered');
+  now += 101;
+  t.ok(client.filter(bad), 'the failed address is retried after the backoff window');
+  await client.disconnect();
+  t.end();
+});
+
+test('HeartRateClient drops a connected sensor that stops notifying', async t => {
+  const noble = new FakeNoble();
+  const client = new HeartRateClient(noble, {
+    connectionManager: {connect: async () => {}},
+    scanCoordinator: new ScanCoordinator(noble, {logger: {warn() {}}}),
+    staleTimeoutMs: 20,
+  });
+  const characteristic = createCharacteristic();
+  const peripheral = createPeripheral({characteristics: [characteristic]});
+  await client.connect();
+  await client.onDiscover(peripheral);
+  t.equal(client.connected, true, 'connected before the stale timeout');
+  await new Promise(resolve => setTimeout(resolve, 40));
+  t.equal(client.connected, false, 'silent sensor is disconnected');
+  t.equal(peripheral.disconnectCalls, 1, 'physical link released');
+  t.equal(client.isScanning, true, 'discovery restarts after the stale link is dropped');
   await client.disconnect();
   t.end();
 });

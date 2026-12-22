@@ -82,9 +82,54 @@ test('parseIndoorBikeData() omits speed when flag bit 0 reports it absent', t =>
 });
 
 test('parseIndoorBikeData() returns nothing but the fields the flags declare', t => {
-  // flags 0x0001 = "more data" set and no other field: an empty-but-valid frame.
+  // flags 0x0001 = bit0 set (speed absent) and no other field: an empty-but-valid frame.
   const parsed = parseIndoorBikeData(frame(0x0001));
   t.deepEqual(parsed, {}, 'no optional field is invented');
+  t.end();
+});
+
+test('parseIndoorBikeData() decodes all post-power tail fields', t => {
+  const data = frame(
+    0x7ffe,
+    u16(1800), u16(1700), u16(160), u16(150), u24(1234), u16(10),
+    s16(200), s16(190),
+    u16(500), u16(600), Buffer.from([12]), Buffer.from([145]), Buffer.from([85]),
+    u16(3600), u16(600)
+  );
+  const parsed = parseIndoorBikeData(data);
+  t.equal(parsed.power, 200, 'instantaneous power');
+  t.equal(parsed.cadence, 80, 'instantaneous cadence');
+  t.equal(parsed.totalEnergy, 500, 'total energy');
+  t.equal(parsed.energyPerHour, 600, 'energy per hour');
+  t.equal(parsed.energyPerMinute, 12, 'energy per minute');
+  t.equal(parsed.heartRate, 145, 'heart rate');
+  t.equal(parsed.metabolicEquivalent, 8.5, 'metabolic equivalent in 0.1 units');
+  t.equal(parsed.elapsedSeconds, 3600, 'elapsed time');
+  t.equal(parsed.remainingSeconds, 600, 'remaining time');
+  t.end();
+});
+
+test('parseIndoorBikeData() tolerates a truncated tail after average power', t => {
+  // flags 0x0b45 = speed absent (bit0), cadence (bit2), power (bit6),
+  // total energy (bit8), energy per hour (bit9), heart rate (bit11).
+  const full = frame(0x0b45, u16(150), s16(200), u16(500), u16(600), Buffer.from([140]));
+  const parsed = parseIndoorBikeData(full.subarray(0, 9));
+  t.equal(parsed.cadence, 75, 'cadence preserved');
+  t.equal(parsed.power, 200, 'power preserved');
+  t.equal(parsed.totalEnergy, 500, 'complete tail field decoded before the truncation');
+  t.equal(parsed.energyPerHour, undefined, 'truncated tail field is omitted');
+  t.equal(parsed.heartRate, undefined, 'later tail fields are omitted');
+  t.end();
+});
+
+test('parseIndoorBikeData() keeps strict validation through average power', t => {
+  // flags 0x01c5 = speed absent, cadence, power, average power, total energy.
+  // A frame truncated in average power still throws even though tail fields follow.
+  t.throws(
+    () => parseIndoorBikeData(frame(0x01c5, u16(150), s16(200))),
+    /unable to parse message/,
+    'average power truncation remains fatal'
+  );
   t.end();
 });
 
@@ -129,30 +174,38 @@ test('parseIndoorBikeData() rejects values that are not an Indoor Bike Data fram
   t.end();
 });
 
-test('IndoorBikeDataAssembler emits a complete record without losing earlier notification fields', t => {
+test('IndoorBikeDataAssembler emits every bit-0-set frame immediately', t => {
   const assembler = new IndoorBikeDataAssembler();
-  t.equal(assembler.push(frame(0x0045, u16(160), s16(200))), null, 'More Data defers publication');
-  t.deepEqual(assembler.push(frame(0x0021, s16(70))), null, 'an intermediate resistance fragment also waits');
+  t.deepEqual(assembler.push(frame(0x0045, u16(160), s16(200))), {
+    cadence: 80, power: 200,
+  }, 'speed-absent frame emits cadence/power immediately');
+  t.deepEqual(assembler.push(frame(0x0021, s16(70))), {
+    resistance: 70,
+  }, 'another bit-0-set frame emits its own fields');
   t.deepEqual(assembler.push(frame(0x0000, u16(3600))), {
-    cadence: 80, power: 200, resistance: 70, speed: 10,
-  }, 'the last notification completes one coherent measurement');
-  t.deepEqual(assembler.push(frame(0x0000, u16(1800))), {speed: 5}, 'a new record does not inherit optional fields');
+    speed: 10,
+  }, 'a frame with speed emits independently too');
   t.end();
 });
 
-test('IndoorBikeDataAssembler discards incomplete data after timeout, malformed input, and disconnect reset', t => {
-  let now = 0;
-  const assembler = new IndoorBikeDataAssembler({now: () => now});
-  const fragment = frame(0x0045, u16(160), s16(200));
-  const final = frame(0x0000, u16(3600));
-  assembler.push(fragment);
-  now = 2000;
-  t.deepEqual(assembler.push(final), {speed: 10}, 'expired fields cannot leak into a later record');
-  assembler.push(fragment);
-  t.throws(() => assembler.push(frame(0x0045)), /unable to parse message/, 'malformed fragment rejects safely');
-  t.deepEqual(assembler.push(final), {speed: 10}, 'malformed record has been discarded');
-  assembler.push(fragment);
+test('IndoorBikeDataAssembler does not merge fields across consecutive bit-0-set notifications', t => {
+  const assembler = new IndoorBikeDataAssembler();
+  t.deepEqual(assembler.push(frame(0x0045, u16(150), s16(100))), {
+    cadence: 75, power: 100,
+  }, 'first frame emits');
+  t.deepEqual(assembler.push(frame(0x0005, u16(180))), {
+    cadence: 90,
+  }, 'second frame omits power instead of inheriting it');
+  t.deepEqual(assembler.push(frame(0x0041, s16(120))), {
+    power: 120,
+  }, 'third frame omits cadence instead of inheriting it');
+  t.end();
+});
+
+test('IndoorBikeDataAssembler keeps reset()/constructor API and rejects each malformed record independently', t => {
+  const assembler = new IndoorBikeDataAssembler({now: () => 0, timeoutMs: 1});
+  t.throws(() => assembler.push(frame(0x0045)), /unable to parse message/, 'malformed record rejects safely');
   assembler.reset();
-  t.deepEqual(assembler.push(final), {speed: 10}, 'disconnect reset discards pending fields');
+  t.deepEqual(assembler.push(frame(0x0000, u16(1800))), {speed: 5}, 'valid record after reset emits normally');
   t.end();
 });

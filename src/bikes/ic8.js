@@ -1,9 +1,10 @@
 import {EventEmitter} from 'events'; // Base class so the client can emit measurement events.
 import {performance} from 'perf_hooks';
-import {scan} from '../util/ble-scan.js'; // Helper that performs BLE scans using noble.
+import {scan, createAddressFilter} from '../util/ble-scan.js'; // Helper that performs BLE scans using noble.
+import {macAddress} from '../util/mac-address.js';
 import {connectWithTimeout, disconnectPeripheral} from '../util/noble-wrapper.js';
 import {loadDependency, toDefaultExport} from '../util/optional-deps.js'; // Optional dependency loader so we can swap in stubs.
-import {estimatePower, Ewma} from '../util/power-estimator.js'; // Shared helpers for power estimation and smoothing.
+import {estimatePower} from '../util/power-estimator.js'; // Shared helper for power estimation.
 import {FTMS_SERVICE_UUID, INDOOR_BIKE_DATA_UUID, IndoorBikeDataAssembler} from './ftms-indoor-bike.js';
 
 const debugModule = loadDependency('debug', '../../stubs/debug.cjs', import.meta); // Debug logging helper.
@@ -27,27 +28,43 @@ function resolveNoble() {
 
 const CSC_SERVICE_UUID = '1816'; // Cycling Speed and Cadence service for cadence data.
 const CSC_MEASUREMENT_UUID = '2a5b'; // CSC Measurement characteristic.
+const WHEEL_CIRCUMFERENCE_DEFAULT_M = 2.1; // 28" wheel circumference used for CSC speed fallback.
+
+function normalizeUuid(uuid) { // Accept both 16-bit and full Bluetooth SIG base UUIDs.
+  const text = String(uuid).toLowerCase();
+  const match = text.match(/^0000([0-9a-f]{4})-0000-1000-8000-00805f9b34fb$/);
+  return match ? match[1] : text;
+}
 
 export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 client that estimates power from cadence + resistance.
-  constructor({ noble, log = console, config = {}, now = () => performance.now(), peripheral = null } = {}) {
+  constructor({ noble, log = console, config = {}, now = () => performance.now(), peripheral = null, address = null } = {}) {
     super();
     this.noble = noble || resolveNoble(); // Accept the shared noble instance from the App when provided; otherwise fall back to the lazy loader above.
     this.log = log; // Logger interface (console by default).
     this.config = config; // Optional calibration config for power estimation.
     this.now = now;
+    this.address = address ?? config.ic8Address ?? null;
+    this.matchesPeripheral = this.address
+      ? createAddressFilter(macAddress(this.address))
+      : Ic8BikeClient.matchesAdvertisement;
     // Autodetect already matched a peripheral; reuse it instead of scanning again.
     this.preDiscoveredPeripheral = peripheral;
     this.indoorBikeDataAssembler = new IndoorBikeDataAssembler({now});
+    this.lastCrank = undefined;
     this.lastCrankChangeAt = null;
     this.crankIntervalMs = 0;
+    this.lastWheel = undefined;
+    this.lastWheelChangeAt = null;
+    this.wheelIntervalMs = 0;
+    this.wheelSpeed = undefined;
     this.device = null; // Active noble peripheral once connected.
     this.connectionAttempt = null;
     this.characteristics = []; // Track subscribed characteristics so disconnect() can detach listeners.
     this.state = { rpm: 0, resistance: 0, watts: 0, speed: undefined }; // Track the latest cadence/resistance/power/speed values.
     this.nativePower = undefined; // Latest instantaneous power reported natively over FTMS (undefined when the console omits it).
     this.nativeCadence = undefined; // Latest instantaneous cadence reported natively over FTMS.
+    this.ftmsSpeed = undefined; // Latest instantaneous speed reported natively over FTMS.
     this.nativeReceivedAt = null;
-    this.powerFilter = new Ewma(0.25); // Smooth power readings to reduce jitter for downstream apps.
     this.onPeripheralDisconnectBound = this.onPeripheralDisconnect.bind(this); // Keep a stable ref so we can remove the listener cleanly.
   }
 
@@ -57,16 +74,13 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
 
   static matchesAdvertisement(peripheral) { // Heuristic used during autodetect to identify IC8/C6 bikes.
     const name = (peripheral?.advertisement?.localName || '').toLowerCase();
-    if (name && (name.includes('ic8') || name.includes('c6') || name.includes('schwinn') || name.includes('bowflex'))) {
-      return true;
+    if (name) {
+      return name.includes('ic8') || name.includes('c6') || name.includes('schwinn') || name.includes('bowflex');
     }
-    // Some C6/IC8 consoles omit the local name from the advertisement; the
-    // CSC/FTMS service UUIDs are a reliable signature for these bikes.
-    const uuids = peripheral?.advertisement?.serviceUuids || [];
-    return uuids.some((uuid) => {
-      const normalized = String(uuid).toLowerCase();
-      return normalized === CSC_SERVICE_UUID || normalized === FTMS_SERVICE_UUID;
-    });
+    // Nameless consoles (and generic CSC/FTMS sensors) are only classified as
+    // IC8 when BOTH the CSC and FTMS services are advertised together.
+    const uuids = (peripheral?.advertisement?.serviceUuids || []).map(normalizeUuid);
+    return uuids.includes(CSC_SERVICE_UUID) && uuids.includes(FTMS_SERVICE_UUID);
   }
 
   async connect() { // Discover and subscribe to the bike's CSC notifications and optional resistance characteristic.
@@ -77,9 +91,10 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     this.log.info?.('Scanning for Schwinn IC8 / Bowflex C6');
     const preDiscovered = this.preDiscoveredPeripheral;
     this.preDiscoveredPeripheral = null;
-    const peripheral = preDiscovered && Ic8BikeClient.matchesAdvertisement(preDiscovered)
+    const serviceUuids = this.address ? null : [CSC_SERVICE_UUID, FTMS_SERVICE_UUID];
+    const peripheral = preDiscovered && this.matchesPeripheral(preDiscovered)
       ? preDiscovered
-      : await scan(this.noble, [CSC_SERVICE_UUID, FTMS_SERVICE_UUID], Ic8BikeClient.matchesAdvertisement, scanOptions);
+      : await scan(this.noble, serviceUuids, this.matchesPeripheral, scanOptions);
     if (this.connectionAttempt !== attempt) throw new Error('IC8 connection cancelled');
     if (!peripheral) {
       throw new Error('Unable to find Schwinn IC8 / Bowflex C6 bike');
@@ -102,42 +117,77 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     if (this.connectionAttempt !== attempt) throw new Error('IC8 connection cancelled');
     this.characteristics = characteristics;
 
-    const cscMeasurement = characteristics.find(ch => ch.uuid === CSC_MEASUREMENT_UUID);
-    const indoorBikeData = characteristics.find(ch => ch.uuid === INDOOR_BIKE_DATA_UUID);
+    const findCharacteristic = uuid => characteristics.find(ch => normalizeUuid(ch.uuid) === uuid);
+    const cscMeasurement = findCharacteristic(CSC_MEASUREMENT_UUID);
+    const indoorBikeData = findCharacteristic(INDOOR_BIKE_DATA_UUID);
     // Teaching note: a console that publishes power over FTMS must not depend on
-    // CSC, and a console that only publishes CSC must keep working. So CSC is
-    // now a fallback and we only fail when neither source exists.
+    // CSC, and a console that only publishes CSC must keep working. So each
+    // telemetry source is subscribed independently and we only fail when
+    // neither can be subscribed.
     if (!cscMeasurement && !indoorBikeData) {
       throw new Error('CSC Measurement characteristic not found');
     }
 
+    let cscSubscribed = false;
+    let ftmsSubscribed = false;
     if (cscMeasurement) {
-      await cscMeasurement.subscribeAsync();
-      cscMeasurement.on('data', data => this.onCscData(data));
+      try {
+        await cscMeasurement.subscribeAsync();
+        cscMeasurement.on('data', data => this.onCscData(data));
+        cscSubscribed = true;
+      } catch (error) {
+        debug('CSC Measurement subscribe failed', error);
+      }
     }
 
     if (indoorBikeData) {
       try {
         await indoorBikeData.subscribeAsync();
         indoorBikeData.on('data', buf => this.onIndoorBikeData(buf));
+        ftmsSubscribed = true;
       } catch (error) {
-        // A console can expose 0x2AD2 but refuse notifications; that is only
-        // fatal when CSC is not available as a fallback.
-        if (!cscMeasurement) {
-          throw error;
-        }
-        debug('FTMS Indoor Bike Data subscribe failed, falling back to CSC', error);
+        debug('FTMS Indoor Bike Data subscribe failed', error);
       }
     }
 
-    const resistanceChar = characteristics.find(ch => ch.uuid === 'fff2'); // Community-documented custom characteristic for resistance.
+    if (!cscSubscribed && !ftmsSubscribed) {
+      throw new Error('Unable to subscribe to any IC8 measurement characteristic');
+    }
+
+    const resistanceChar = findCharacteristic('fff2'); // Community-documented custom characteristic for resistance.
     if (resistanceChar) {
-      await resistanceChar.subscribeAsync();
-      resistanceChar.on('data', buf => this.onResistance(buf));
+      try {
+        await resistanceChar.subscribeAsync();
+        resistanceChar.on('data', buf => this.onResistance(buf));
+      } catch (error) {
+        debug('IC8 resistance characteristic subscribe failed', error);
+      }
     }
 
     if (this.connectionAttempt !== attempt) throw new Error('IC8 connection cancelled');
     this.emit('ready', { bike: Ic8BikeClient.label });
+  }
+
+  resetRuntimeState() { // Drop all per-connection state so a same-instance reconnect starts clean.
+    if (this.characteristics.length) {
+      for (const ch of this.characteristics) {
+        ch.removeAllListeners('data');
+      }
+      this.characteristics = [];
+    }
+    this.lastCrank = undefined;
+    this.lastCrankChangeAt = null;
+    this.crankIntervalMs = 0;
+    this.lastWheel = undefined;
+    this.lastWheelChangeAt = null;
+    this.wheelIntervalMs = 0;
+    this.wheelSpeed = undefined;
+    this.indoorBikeDataAssembler.reset();
+    this.nativePower = undefined;
+    this.nativeCadence = undefined;
+    this.ftmsSpeed = undefined;
+    this.nativeReceivedAt = null;
+    this.state = { rpm: 0, resistance: 0, watts: 0, speed: undefined };
   }
 
   async disconnect() { // Disconnect cleanly when the app shuts down.
@@ -148,12 +198,7 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
       attempt.emit('cancel');
     }
     try {
-      if (this.characteristics.length) {
-        for (const ch of this.characteristics) {
-          ch.removeAllListeners('data');
-        }
-        this.characteristics = [];
-      }
+      this.resetRuntimeState();
       if (this.device) {
         this.device.removeListener('disconnect', this.onPeripheralDisconnectBound);
         await disconnectPeripheral(this.device);
@@ -162,24 +207,19 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
       debug('error during IC8 disconnect', error);
     } finally {
       this.device = null;
-      this.lastCrank = undefined; // Reset stale crank state so a same-instance reconnect starts clean.
-      this.lastCrankChangeAt = null;
-      this.crankIntervalMs = 0;
-      this.indoorBikeDataAssembler.reset();
-      this.nativePower = undefined; // Drop native FTMS values so a reconnect cannot replay the last ride.
-      this.nativeCadence = undefined;
-      this.nativeReceivedAt = null;
-      this.state = { rpm: 0, resistance: 0, watts: 0, speed: undefined };
-      this.powerFilter.reset();
+      this.resetRuntimeState();
     }
   }
 
   onPeripheralDisconnect() { // Emit a disconnect event so the app stops advertising stale data.
     this.connectionAttempt = null;
-    this.indoorBikeDataAssembler.reset();
     this.log.warn?.('IC8 peripheral disconnected');
     const address = this.device?.address;
+    if (this.device) {
+      this.device.removeListener('disconnect', this.onPeripheralDisconnectBound);
+    }
     this.device = null;
+    this.resetRuntimeState();
     this.emit('disconnect', { address });
   }
 
@@ -187,7 +227,8 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     if (!buf || buf.length === 0) {
       return;
     }
-    const level = Math.max(0, Math.min(100, buf.readUInt8(0))); // Normalize the reported resistance level into 0..100 range.
+    const raw = buf.length >= 2 ? buf.readUInt16LE(0) : buf.readUInt8(0);
+    const level = Math.max(0, Math.min(100, raw)); // Normalize the reported resistance level into 0..100 range.
     this.state.resistance = level / 100; // Convert to 0..1 fraction for the estimator.
     this.publish();
   }
@@ -203,14 +244,11 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     }
     if (!parsed) return;
     this.nativeReceivedAt = this.now();
-    // Only a completed data record can replace native fields. Individual
-    // notifications can omit fields carried by another fragment of that record.
     this.nativeCadence = Number.isFinite(parsed.cadence) ? parsed.cadence : undefined;
     this.nativePower = Number.isFinite(parsed.power) ? parsed.power : undefined;
-    // Keep speed in step with the frames too: a frame without speed clears it so
-    // the app falls back to its cadence-based estimate instead of broadcasting
-    // the last speed forever.
-    this.state.speed = Number.isFinite(parsed.speed) ? parsed.speed : undefined;
+    // A frame without speed clears FTMS speed so the wheel fallback (or the
+    // app's cadence estimate) can take over instead of broadcasting stale speed.
+    this.ftmsSpeed = Number.isFinite(parsed.speed) ? parsed.speed : undefined;
     if (Number.isFinite(parsed.resistance)) {
       // Match the existing vendor-resistance path's 0..100 estimator input.
       this.state.resistance = Math.max(0, Math.min(100, parsed.resistance)) / 100;
@@ -226,9 +264,12 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     let offset = 1;
     // Teaching note: CSC field order is fixed by the flags. Wheel revolution
     // data (uint32 revolutions + uint16 timestamp) sits *before* the crank
-    // data, so a combined wheel+crank packet needs its six bytes skipped;
-    // decoding crank data from offset 1 turned a valid 60 rpm frame into 0.
+    // data, so a combined wheel+crank packet needs its six bytes skipped.
     if (flags & 0x01) { // Wheel revolution data present.
+      if (buf.length < offset + 6) {
+        debug('ignoring malformed CSC measurement frame', buf.length);
+        return;
+      }
       offset += 6;
     }
     if (flags & 0x02) { // Crank revolution data present.
@@ -238,11 +279,42 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
         debug('ignoring malformed CSC measurement frame', buf.length);
         return;
       }
+      offset += 4;
+    }
+    offset = 1;
+    if (flags & 0x01) { // Wheel revolution data present.
+      const wheelRevolutions = buf.readUInt32LE(offset);
+      const wheelTimestamp = buf.readUInt16LE(offset + 4);
+      this.updateWheelSpeed(wheelRevolutions, wheelTimestamp);
+      offset += 6;
+    }
+    if (flags & 0x02) { // Crank revolution data present.
       const crankRevolutions = buf.readUInt16LE(offset);
       const crankTimestamp = buf.readUInt16LE(offset + 2);
       this.updateCadence(crankRevolutions, crankTimestamp);
     }
     this.publish();
+  }
+
+  updateWheelSpeed(wheelRevolutions, wheelTimestamp) { // Derive speed from cumulative CSC wheel data.
+    if (!this.lastWheel) {
+      this.lastWheel = { revolutions: wheelRevolutions, timestamp: wheelTimestamp };
+      this.lastWheelChangeAt = this.now();
+      return;
+    }
+    let deltaRevs = wheelRevolutions - this.lastWheel.revolutions;
+    if (deltaRevs < 0) deltaRevs += 0x100000000; // Handle 32-bit wrap.
+    let deltaTime = wheelTimestamp - this.lastWheel.timestamp;
+    if (deltaTime < 0) deltaTime += 0x10000; // Handle 16-bit wrap.
+    this.lastWheel = { revolutions: wheelRevolutions, timestamp: wheelTimestamp };
+    if (deltaTime === 0 || deltaRevs === 0) {
+      return;
+    }
+    const seconds = deltaTime / 1024; // CSC timestamps use 1/1024 second resolution.
+    const circumference = this.config.wheelCircumferenceM ?? WHEEL_CIRCUMFERENCE_DEFAULT_M;
+    this.lastWheelChangeAt = this.now();
+    this.wheelIntervalMs = (seconds * 1000) / deltaRevs;
+    this.wheelSpeed = (deltaRevs * circumference) / seconds;
   }
 
   updateCadence(crankRevolutions, crankTimestamp) { // Derive RPM from cumulative crank data per CSC specification.
@@ -268,17 +340,35 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     this.state.rpm = Math.max(0, Math.round(rpm));
   }
 
-  publish() { // Emit smoothed power/cadence whenever either input changes.
-    if (this.nativeReceivedAt !== null && this.now() - this.nativeReceivedAt >= 10000) {
+  publish() { // Emit power/cadence whenever either input changes.
+    const now = this.now();
+    if (this.nativeReceivedAt !== null && now - this.nativeReceivedAt >= 10000) {
       this.nativePower = undefined;
       this.nativeCadence = undefined;
-      this.state.speed = undefined;
+      this.ftmsSpeed = undefined;
       this.nativeReceivedAt = null;
+    }
+    if (this.lastWheelChangeAt !== null) {
+      const wheelInactivityMs = Math.max(3000, this.wheelIntervalMs * 2);
+      if (now - this.lastWheelChangeAt >= wheelInactivityMs) {
+        this.wheelSpeed = undefined;
+        this.lastWheel = undefined;
+        this.lastWheelChangeAt = null;
+        this.wheelIntervalMs = 0;
+      }
+    }
+    // FTMS speed wins; CSC wheel speed is the fallback when the console omits it.
+    if (Number.isFinite(this.ftmsSpeed)) {
+      this.state.speed = this.ftmsSpeed;
+    } else if (Number.isFinite(this.wheelSpeed)) {
+      this.state.speed = this.wheelSpeed;
+    } else {
+      this.state.speed = undefined;
     }
     // Allow at least two revolutions at the last observed cadence so slow
     // pedaling does not look like a stop between notifications.
     const inactivityMs = Math.max(3000, this.crankIntervalMs * 2);
-    if (this.lastCrankChangeAt !== null && this.now() - this.lastCrankChangeAt >= inactivityMs) {
+    if (this.lastCrankChangeAt !== null && now - this.lastCrankChangeAt >= inactivityMs) {
       this.state.rpm = 0;
     }
     const { rpm, resistance } = this.state;
@@ -290,27 +380,22 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     // source is present. Without it, "no cadence" is the only stationary signal.
     const pedalling = cadence > 0 || (hasNativePower && this.nativePower > 0);
     if (!pedalling) {
-      // Teaching note: the EWMA would otherwise keep emitting the last smoothed
-      // wattage for many frames after the cranks stopped. Reset the smoother
-      // so a stationary bike reports 0 W immediately.
-      this.powerFilter.reset();
       this.state.watts = 0;
       this.emitStats(0, 0);
       return;
     }
     let watts;
     if (hasNativePower) {
-      // Power reported by the console itself; still smoothed for downstream apps.
-      watts = this.powerFilter.push(this.nativePower);
+      // Power reported by the console itself, forwarded without extra smoothing.
+      watts = this.nativePower;
     } else {
       // No native FTMS power: keep estimating from cadence + resistance.
-      const estimated = estimatePower(cadence, resistance, {
+      watts = estimatePower(cadence, resistance, {
         scale: this.config.powerScale ?? 1.0,
         offset: this.config.powerOffset ?? 0,
         minWatts: 0,
         maxWatts: 2000
       });
-      watts = this.powerFilter.push(estimated);
     }
     this.state.watts = watts;
     this.emitStats(watts, cadence);

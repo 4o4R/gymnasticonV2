@@ -1,10 +1,19 @@
+import {createAddressFilter} from '../util/ble-scan.js';
+import {macAddress} from '../util/mac-address.js';
 import {Ic4BikeClient} from './ic4.js'; // Reuse the established IC4 FTMS implementation for LifeFitness IC5 bikes.
 
-const IC5_PATTERNS = [/ic5/i, /life ?fitness/i]; // Known advertisement name fragments observed on LifeFitness IC5 consoles.
+// Known advertisement name patterns observed on LifeFitness IC5 consoles.
+// A bare "Life Fitness" prefix is too broad (it also matches treadmills and
+// other gym equipment), so require an IC5 or bike-specific token alongside it.
+const IC5_PATTERNS = [
+  /ic5/i,
+  /life\s*fitness.*\b(?:ic5|indoor\s*bike|bike)\b/i,
+  /\b(?:indoor\s*bike|bike)\b.*life\s*fitness/i,
+];
 
-function matchesPeripheral(peripheral) { // Helper that checks whether a discovered peripheral looks like an IC5.
+export function matchesIc5Name(peripheral) { // Checks whether a discovered peripheral looks like an IC5.
   const name = peripheral?.advertisement?.localName ?? ''; // Pull the advertised local name (may be undefined).
-  return IC5_PATTERNS.some(pattern => pattern.test(name)); // Treat the device as a match when any known fragment is present.
+  return IC5_PATTERNS.some(pattern => pattern.test(name)); // Treat the device as a match when any known pattern is present.
 }
 
 export class Ic5BikeClient extends Ic4BikeClient { // LifeFitness IC5 shares the FTMS Indoor Bike Data characteristic used by the Schwinn IC4.
@@ -17,7 +26,13 @@ export class Ic5BikeClient extends Ic4BikeClient { // LifeFitness IC5 shares the
   // recorded rides. Confirming power support needs real GATT captures from
   // those consoles.
   constructor(noble, options = {}) {
-    super(noble, matchesPeripheral, options); // Reuse the IC4 flow but supply a broader filter that matches IC5 advertising names.
+    const address = options.address ?? options.ic5Address;
+    const filter = typeof options.filter === 'function'
+      ? options.filter
+      : address
+        ? createAddressFilter(macAddress(address))
+        : matchesIc5Name;
+    super(noble, filter, options); // Reuse the IC4 flow with the IC5 name/address filter.
   }
 
   static get label() { // Provide a stable label so logs and UI can identify the bike profile.
@@ -25,6 +40,6 @@ export class Ic5BikeClient extends Ic4BikeClient { // LifeFitness IC5 shares the
   }
 
   static matchesAdvertisement(peripheral) { // Allow autodetect to spot IC5 devices before attempting to connect.
-    return matchesPeripheral(peripheral);
+    return matchesIc5Name(peripheral);
   }
 }

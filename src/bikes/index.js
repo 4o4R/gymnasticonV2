@@ -3,7 +3,7 @@ import {BikeAutoDetector} from './auto-detect.js'; // Helper that centralizes BL
 import {FlywheelBikeClient, FLYWHEEL_LOCALNAME} from './flywheel.js'; // Flywheel BLE profile.
 import {PelotonBikeClient} from './peloton.js'; // Peloton USB profile.
 import {Ic4BikeClient, matchesIc4OrSchwinn290} from './ic4.js'; // Schwinn IC4 profile.
-import {Ic5BikeClient} from './ic5.js'; // LifeFitness IC5 profile built atop the IC4 implementation.
+import {Ic5BikeClient, matchesIc5Name} from './ic5.js'; // LifeFitness IC5 profile built atop the IC4 implementation.
 import {KeiserBikeClient, matchesKeiserName} from './keiser.js'; // Keiser broadcast profile.
 import {BotBikeClient} from './bot.js'; // Simulation/bot mode profile.
 import {macAddress} from '../util/mac-address.js'; // MAC normalization helper used when targeting specific peripherals.
@@ -11,23 +11,12 @@ import {createNameFilter, createAddressFilter} from '../util/ble-scan.js'; // BL
 import {Ic8BikeClient} from './ic8.js'; // Schwinn IC8 / Bowflex C6 profile.
 import {FtmsBikeClient, matchesFtmsName, createFtmsFilter} from './ftms.js'; // Generic spec-compliant FTMS profile (e.g. iConsole+).
 
-const FTMS_SERVICE_UUID = '1826'; // Fitness Machine Service exposed by IC8 / Bowflex C6 bikes.
-const CSC_SERVICE_UUID = '1816'; // Cycling Speed and Cadence service exposed by IC8 / Bowflex C6 bikes.
-
-function advertisesFitnessService(peripheral) { // Match C6/IC8 bikes even when the local name is missing from the advertisement.
-  const uuids = peripheral?.advertisement?.serviceUuids || [];
-  return uuids.some((uuid) => {
-    const normalized = String(uuid).toLowerCase();
-    return normalized === FTMS_SERVICE_UUID || normalized === CSC_SERVICE_UUID;
-  });
-}
-
 const NAME_MATCHERS = { // Heuristics used during autodetect to match advertising names.
   flywheel: createNameFilter(FLYWHEEL_LOCALNAME), // Flywheel bikes advertise a fixed prefix.
   ic4: matchesIc4OrSchwinn290, // Schwinn IC4 advertises "IC Bike" but Schwinn 290 variants reuse the same FTMS payloads.
-  ic5: peripheral => /ic5|life ?fitness/i.test(peripheral?.advertisement?.localName ?? ''), // LifeFitness IC5 patterns.
-  ftms: matchesFtmsName, // Must precede ic8, whose matcher claims any FTMS advertiser.
-  ic8: peripheral => /ic8|c6|schwinn|bowflex/i.test(peripheral?.advertisement?.localName ?? '') || advertisesFitnessService(peripheral), // Schwinn IC8 / Bowflex C6 patterns (name or FTMS/CSC service).
+  ic5: matchesIc5Name, // LifeFitness IC5 patterns.
+  ftms: matchesFtmsName, // Must precede ic8, whose matcher also recognizes FTMS advertisers.
+  ic8: Ic8BikeClient.matchesAdvertisement, // Narrow Schwinn IC8 / Bowflex C6 name or CSC+FTMS signature.
   keiser: matchesKeiserName, // Keiser M series broadcasts names that start with "M3".
 };
 
@@ -42,16 +31,22 @@ function createPelotonBikeClient(options) { // Factory for Peloton bikes using U
   return new PelotonBikeClient(options.pelotonPath);
 }
 
-function createIc4BikeClient(_options, noble, peripheral) { // Factory for Schwinn IC4 bikes.
-  return new Ic4BikeClient(noble, matchesIc4OrSchwinn290, {peripheral}); // Match original IC Bike plus Schwinn 290 advert variations.
+function createIc4BikeClient(options, noble, peripheral) { // Factory for Schwinn IC4 bikes.
+  const filter = options.ic4Address
+    ? createAddressFilter(macAddress(options.ic4Address)) // Optional MAC pinning for IC4 consoles.
+    : matchesIc4OrSchwinn290; // Match original IC Bike plus Schwinn 290 advert variations.
+  return new Ic4BikeClient(noble, filter, {peripheral});
 }
 
-function createIc5BikeClient(_options, noble, peripheral) { // Factory for LifeFitness IC5 bikes (inherits FTMS logic from IC4).
-  return new Ic5BikeClient(noble, {peripheral}); // The subclass provides its own advertisement matcher.
+function createIc5BikeClient(options, noble, peripheral) { // Factory for LifeFitness IC5 bikes (inherits FTMS logic from IC4).
+  return new Ic5BikeClient(noble, {
+    peripheral,
+    filter: options.ic5Address ? createAddressFilter(macAddress(options.ic5Address)) : matchesIc5Name,
+  });
 }
 
-function createIc8BikeClient(_options, noble, peripheral) { // Factory for Schwinn IC8 / Bowflex C6 bikes.
-  return new Ic8BikeClient({noble, peripheral}); // Construct the dedicated IC8 client with the shared noble instance.
+function createIc8BikeClient(options, noble, peripheral) { // Factory for Schwinn IC8 / Bowflex C6 bikes.
+  return new Ic8BikeClient({noble, peripheral, address: options.ic8Address}); // Construct the dedicated IC8 client with the shared noble instance.
 }
 
 function createFtmsBikeClient(options, noble, peripheral) { // Factory for generic FTMS bikes, optionally pinned to a MAC address.
@@ -59,6 +54,7 @@ function createFtmsBikeClient(options, noble, peripheral) { // Factory for gener
     peripheral,
     idleTimeoutMs: (options.ftmsIdleTimeout ?? 0) * 1000,
     consoleSleepMs: (options.ftmsConsoleSleep ?? 0) * 1000,
+    scanCoordinator: options.scanCoordinator,
   });
 }
 

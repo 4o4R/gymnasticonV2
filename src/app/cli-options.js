@@ -61,6 +61,15 @@ export const options = {
     describe: '<0-200> optional Keiser equipment ID filter (survives MAC rotation)',
     type: 'number',
   },
+  'ic4-address': {
+    describe: '<macaddr> optional MAC filter for Schwinn IC4 / IC Bike / Schwinn 290',
+  },
+  'ic5-address': {
+    describe: '<macaddr> optional MAC filter for LifeFitness IC5',
+  },
+  'ic8-address': {
+    describe: '<macaddr> optional MAC filter for Schwinn IC8 / Bowflex C6',
+  },
   'ftms-address': {
     describe: '<macaddr> optional MAC filter for generic FTMS bikes',
   },
@@ -202,6 +211,24 @@ export const options = {
     type: 'string',
     choices: ['auto', 'bike', 'sensor'],
     default: defaults.heartRateSource,
+  },
+  'speed-sensor-enabled': {
+    describe: 'enable optional BLE Cycling Speed and Cadence wheel data (disabled by default)',
+    type: 'boolean',
+    default: defaults.speedSensorEnabled,
+  },
+  'speed-sensor-name': {
+    describe: '<name> optional name filter for the BLE speed/CSC sensor',
+    type: 'string',
+  },
+  'cadence-sensor-enabled': {
+    describe: 'enable optional BLE Cycling Speed and Cadence crank data (disabled by default)',
+    type: 'boolean',
+    default: defaults.cadenceSensorEnabled,
+  },
+  'cadence-sensor-name': {
+    describe: '<name> optional name filter for the BLE cadence/CSC sensor',
+    type: 'string',
   },
   'sensor-connect-timeout': {
     describe: '<seconds> optional external speed/cadence sensor scan window',

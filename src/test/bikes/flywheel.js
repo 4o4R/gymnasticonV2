@@ -34,6 +34,46 @@ test('FlywheelBikeClient.connect() connects without passing noble options', asyn
   t.end();
 });
 
+test('FlywheelBikeClient applies the power/cadence dropout filter on receive', async t => {
+  const {noble, tx} = createFlywheelHarness();
+  const client = new FlywheelBikeClient(noble, (p) => p.advertisement.localName === 'Flywheel 1');
+  const stats = [];
+  client.on('stats', value => stats.push(value));
+  await client.connect();
+
+  const active = Buffer.from('ff1f0c0122000000000000005a00000000000000000000000000000a000000016155', 'hex');
+  const zero = Buffer.from(active);
+  zero.writeUInt16BE(0, 3);
+  zero.writeUInt8(0, 12);
+
+  tx.emit('read', active);
+  tx.emit('read', zero);
+  t.equal(stats[1].power, 290, 'first zero power sample is masked');
+  t.equal(stats[1].cadence, 90, 'first zero cadence sample is masked');
+  tx.emit('read', zero);
+  t.equal(stats[2].power, 0, 'second consecutive zero is reported');
+  t.equal(stats[2].cadence, 0, 'second consecutive zero cadence is reported');
+
+  await client.disconnect();
+  t.end();
+});
+
+test('FlywheelBikeClient warns visibly when the connection-parameter workaround fails', async t => {
+  const {noble, peripheral} = createFlywheelHarness();
+  peripheral._noble = {_bindings: {_hci: {}, _handles: {}}};
+  const warnings = [];
+  const client = new FlywheelBikeClient(noble, (p) => p.advertisement.localName === 'Flywheel 1', {
+    logger: {info() {}, warn(message) { warnings.push(message); }, error() {}},
+  });
+
+  await client.connect();
+  t.ok(warnings.some(line => line.includes('Connection-parameter workaround failed')),
+    'a missing handle produces a visible warning instead of only debug output');
+  t.equal(client.state, 'connected', 'the connection still succeeds');
+  await client.disconnect();
+  t.end();
+});
+
 test('FlywheelBikeClient.connect() rejects with a clear timeout instead of a callback TypeError', async t => {
   const {noble, peripheral} = createFlywheelHarness({completes: false});
   const client = new FlywheelBikeClient(noble, (p) => p.advertisement.localName === 'Flywheel 1', {connectTimeoutMs: 25});

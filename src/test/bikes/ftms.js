@@ -158,7 +158,10 @@ test('FtmsBikeClient ignores a wall-clock jump (NTP sync after boot) when checki
 async function restScenario(t, {keepAdvertising}) {
   resetIdleRest();
   const noble = new EventEmitter();
-  noble.startScanningAsync = async () => {};
+  const scans = {starts: 0, stops: 0};
+  noble.startScanningAsync = async () => { scans.starts += 1; };
+  noble.stopScanningAsync = async () => { scans.stops += 1; };
+  noble.stopScanning = () => { scans.stops += 1; };
   const originalLog = console.log;
   const logs = [];
   console.log = (...a) => logs.push(a.join(' '));
@@ -173,7 +176,7 @@ async function restScenario(t, {keepAdvertising}) {
     const started = Date.now();
     await next.waitForConsoleSleep(new EventEmitter());
     clearInterval(advert);
-    return {elapsed: Date.now() - started, logs: logs.join('\n')};
+    return {elapsed: Date.now() - started, logs: logs.join('\n'), scans};
   } finally {
     console.log = originalLog;
     resetIdleRest();
@@ -183,9 +186,11 @@ async function restScenario(t, {keepAdvertising}) {
 test('after an idle release, reconnecting waits until the console stops advertising', async t => {
   let advertise = true;
   setTimeout(() => { advertise = false; }, 60);
-  const {elapsed, logs} = await restScenario(t, {keepAdvertising: () => advertise});
+  const {elapsed, logs, scans} = await restScenario(t, {keepAdvertising: () => advertise});
   t.ok(elapsed >= 60, 'kept waiting while the console was awake');
   t.ok(logs.includes('console is asleep'), 'resumes once the console sleeps');
+  t.ok(scans.starts >= 1, 'started the sleep-detection scan');
+  t.equal(scans.stops, scans.starts, 'stopped the scan it started when the wait finished');
   t.end();
 });
 
@@ -193,6 +198,47 @@ test('after an idle release, a console that stays awake past its sleep timeout m
   const {elapsed, logs} = await restScenario(t, {keepAdvertising: () => true});
   t.ok(elapsed >= 100, 'waited for the console sleep timeout');
   t.ok(logs.includes('someone is riding'), 'reconnects without waiting for sleep');
+  t.end();
+});
+
+test('FtmsBikeClient expires omitted fields after fieldStaleMs and keeps recent ones', t => {
+  let now = 0;
+  const client = new FtmsBikeClient(null, matchesFtmsName, {fieldStaleMs: 100, now: () => now});
+  const emitted = [];
+  client.on('stats', s => emitted.push(s));
+  const speedOnly = Buffer.from('0000da02', 'hex'); // flags 0, instantaneous speed only
+
+  client.onReceive(Buffer.from('4500a000c800', 'hex')); // no speed, cadence 80, power 200
+  t.equal(emitted[0].power, 200, 'power captured');
+  t.equal(emitted[0].cadence, 80, 'cadence captured');
+
+  now = 50;
+  client.onReceive(speedOnly);
+  t.equal(emitted[1].power, 200, 'recent omitted power is held briefly');
+  t.equal(emitted[1].cadence, 80, 'recent omitted cadence is held briefly');
+
+  now = 200;
+  client.onReceive(speedOnly);
+  t.equal(emitted[2].power, 0, 'stale omitted power expires to zero');
+  t.equal(emitted[2].cadence, 0, 'stale omitted cadence expires to zero');
+  t.end();
+});
+
+test('FtmsBikeClient.getConnectTimeoutMs extends the budget only while console sleep is pending', async t => {
+  resetIdleRest();
+  const opts = {idleTimeoutMs: 1, consoleSleepMs: 100, consoleQuietMs: 40};
+  const noble = new EventEmitter();
+  noble.startScanningAsync = async () => {};
+  const idle = idleTestClient(noble, opts);
+  const next = new FtmsBikeClient(noble, p => p.address === 'bike', opts);
+  try {
+    t.equal(next.getConnectTimeoutMs(30000), 30000, 'normal budget when no sleep wait is pending');
+    await new Promise(r => setTimeout(r, 5));
+    idle.onReceive(IDLE_FRAME);
+    t.equal(next.getConnectTimeoutMs(30000), 30000 + 100 + 40 + 5000, 'extended budget includes sleep and quiet windows');
+  } finally {
+    resetIdleRest();
+  }
   t.end();
 });
 

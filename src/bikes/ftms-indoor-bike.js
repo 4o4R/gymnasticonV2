@@ -18,6 +18,13 @@ const IBD_FLAG_TOTAL_DISTANCE = 0x0010;
 const IBD_FLAG_RESISTANCE_LEVEL = 0x0020;
 const IBD_FLAG_INSTANTANEOUS_POWER = 0x0040;
 const IBD_FLAG_AVERAGE_POWER = 0x0080;
+const IBD_FLAG_TOTAL_ENERGY = 0x0100;
+const IBD_FLAG_ENERGY_PER_HOUR = 0x0200;
+const IBD_FLAG_ENERGY_PER_MINUTE = 0x0400;
+const IBD_FLAG_HEART_RATE = 0x0800;
+const IBD_FLAG_METABOLIC_EQUIVALENT = 0x1000;
+const IBD_FLAG_ELAPSED_TIME = 0x2000;
+const IBD_FLAG_REMAINING_TIME = 0x4000;
 
 const PARSE_ERROR = 'unable to parse message';
 
@@ -29,6 +36,13 @@ const PARSE_ERROR = 'unable to parse message';
  * @returns {number} [message.cadence] - instantaneous cadence (rpm)
  * @returns {number} [message.speed] - instantaneous speed (m/s)
  * @returns {number} [message.resistance] - console resistance level (0..100 on IC8/C6)
+ * @returns {number} [message.totalEnergy] - total energy (kcal)
+ * @returns {number} [message.energyPerHour] - energy per hour (kcal/h)
+ * @returns {number} [message.energyPerMinute] - energy per minute (kcal/min)
+ * @returns {number} [message.heartRate] - heart rate (bpm)
+ * @returns {number} [message.metabolicEquivalent] - metabolic equivalent (0.1 units)
+ * @returns {number} [message.elapsedSeconds] - elapsed time (seconds)
+ * @returns {number} [message.remainingSeconds] - remaining time (seconds)
  */
 export function parseIndoorBikeData(data) {
   // Teaching note: this characteristic is variable-length. The 16-bit flag word
@@ -43,9 +57,10 @@ export function parseIndoorBikeData(data) {
   // consoles need: the first two bytes must exist, and every field the flags
   // declare up to the last one we report must have arrived in full.
   //
-  // We only walk as far as average power (bit 7). Fields after it (energy,
-  // heart rate, elapsed time, ...) never shift the offsets above, so a frame
-  // that stops early there is still usable.
+  // We validate up to average power (bit 7) strictly because existing
+  // callers/tests rely on that contract. Fields after it (energy, heart rate,
+  // elapsed time, ...) never shift the offsets above, so a frame that stops
+  // early there is still usable and those tail fields are decoded best-effort.
   if (!Buffer.isBuffer(data) || data.length < 2) {
     throw new Error(PARSE_ERROR);
   }
@@ -94,42 +109,71 @@ export function parseIndoorBikeData(data) {
     offset += 2;
   }
 
+  // Tail fields after average power are optional and best-effort: a frame
+  // truncated inside them keeps everything decoded so far instead of failing.
+  if (flags & IBD_FLAG_TOTAL_ENERGY) {
+    const value = readTailField(data, offset, 2);
+    if (value === undefined) return parsed;
+    parsed.totalEnergy = value;
+    offset += 2;
+  }
+  if (flags & IBD_FLAG_ENERGY_PER_HOUR) {
+    const value = readTailField(data, offset, 2);
+    if (value === undefined) return parsed;
+    parsed.energyPerHour = value;
+    offset += 2;
+  }
+  if (flags & IBD_FLAG_ENERGY_PER_MINUTE) {
+    const value = readTailField(data, offset, 1);
+    if (value === undefined) return parsed;
+    parsed.energyPerMinute = value;
+    offset += 1;
+  }
+  if (flags & IBD_FLAG_HEART_RATE) {
+    const value = readTailField(data, offset, 1);
+    if (value === undefined) return parsed;
+    parsed.heartRate = value;
+    offset += 1;
+  }
+  if (flags & IBD_FLAG_METABOLIC_EQUIVALENT) {
+    const value = readTailField(data, offset, 1);
+    if (value === undefined) return parsed;
+    parsed.metabolicEquivalent = value / 10;
+    offset += 1;
+  }
+  if (flags & IBD_FLAG_ELAPSED_TIME) {
+    const value = readTailField(data, offset, 2);
+    if (value === undefined) return parsed;
+    parsed.elapsedSeconds = value;
+    offset += 2;
+  }
+  if (flags & IBD_FLAG_REMAINING_TIME) {
+    const value = readTailField(data, offset, 2);
+    if (value === undefined) return parsed;
+    parsed.remainingSeconds = value;
+  }
+
   return parsed;
 }
 
-/** Assemble one FTMS data record, which may span several notifications. */
+/**
+ * Assemble one FTMS data record. Every notification is a complete record:
+ * flag bit 0 means instantaneous speed is absent, not that the record is
+ * fragmented. The class is retained for callers that construct/reset it.
+ */
 export class IndoorBikeDataAssembler {
   constructor({now = () => performance.now(), timeoutMs = 2000} = {}) {
+    // Retained for API compatibility; no cross-notification state is kept.
     this.now = now;
     this.timeoutMs = timeoutMs;
-    this.reset();
   }
 
   reset() {
-    this.pending = null;
-    this.startedAt = null;
+    // No pending fragments to discard.
   }
 
   push(data) {
-    let fields;
-    try {
-      fields = parseIndoorBikeData(data);
-    } catch (error) {
-      this.reset();
-      throw error;
-    }
-    const now = this.now();
-    if (this.pending && now - this.startedAt >= this.timeoutMs) {
-      this.reset();
-    }
-    const record = {...this.pending, ...fields};
-    if (data.readUInt16LE(0) & IBD_FLAG_MORE_DATA) {
-      if (!this.pending) this.startedAt = now;
-      this.pending = record;
-      return null;
-    }
-    this.reset();
-    return record;
+    return parseIndoorBikeData(data);
   }
 }
 
@@ -143,6 +187,20 @@ function readField(data, offset, size, signed = false) {
   // (they only filter "unable to parse message"), crashing the app.
   if (offset + size > data.length) {
     throw new Error(PARSE_ERROR);
+  }
+  return readUnsigned(data, offset, size, signed);
+}
+
+function readTailField(data, offset, size) {
+  if (offset + size > data.length) {
+    return undefined;
+  }
+  return readUnsigned(data, offset, size, false);
+}
+
+function readUnsigned(data, offset, size, signed) {
+  if (size === 1) {
+    return data.readUInt8(offset);
   }
   if (size === 3) {
     return data.readUIntLE(offset, 3);

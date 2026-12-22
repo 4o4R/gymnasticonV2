@@ -121,14 +121,83 @@ test('slow CSC pedaling gets two crank periods before being treated as stopped',
   t.end();
 });
 
-test('IC8 waits for the final FTMS notification before replacing native metrics', t => {
+test('IC8 publishes each self-contained FTMS notification immediately', t => {
   const client = createClient();
   const stats = [];
   client.on('stats', value => stats.push(value));
   client.onIndoorBikeData(Buffer.from('4500a000c800', 'hex'));
-  t.equal(stats.length, 0, 'incomplete power/cadence record is held');
+  t.equal(stats.length, 1, 'speed-absent notification emits immediately');
+  t.equal(stats[0].power, 200, 'power decoded');
+  t.equal(stats[0].cadence, 80, 'cadence decoded');
+  t.equal(stats[0].speed, undefined, 'absent speed is not invented');
+
   client.onIndoorBikeData(Buffer.from('0000100e', 'hex'));
-  t.deepEqual(stats[0], {power: 200, cadence: 80, speed: 10}, 'power and cadence survive the final speed notification');
+  t.equal(stats.length, 2, 'speed-only notification emits its own record');
+  t.ok(Math.abs(stats[1].speed - 10) < 1e-9, 'speed decoded');
+  t.end();
+});
+
+test('IC8 derives speed from CSC wheel data when FTMS speed is absent', t => {
+  let now = 0;
+  const client = new Ic8BikeClient({noble: {}, now: () => now});
+  const stats = [];
+  client.on('stats', value => stats.push(value));
+
+  client.onCscData(combinedPacket({wheelRevolutions: 10, wheelTime: 1024, crankRevolutions: 100, crankTimestamp: 1024}));
+  now = 1000;
+  client.onCscData(combinedPacket({wheelRevolutions: 12, wheelTime: 2048, crankRevolutions: 101, crankTimestamp: 2048}));
+  const latest = stats[stats.length - 1];
+  t.ok(Math.abs(latest.speed - 4.2) < 1e-9, 'two wheel revolutions in one second at 2.1 m circumference');
+
+  // FTMS speed is authoritative when present.
+  client.onIndoorBikeData(Buffer.from('0000100e', 'hex'));
+  t.ok(Math.abs(stats[stats.length - 1].speed - 10) < 1e-9, 'FTMS speed wins over CSC wheel speed');
+  t.end();
+});
+
+test('IC8 parses two-byte resistance payloads and falls back to one byte', t => {
+  const client = createClient();
+  client.onResistance(Buffer.from([0x64, 0x00]));
+  t.equal(client.state.resistance, 1, 'uint16LE 100 uses full resistance');
+  client.onResistance(Buffer.from([50]));
+  t.equal(client.state.resistance, 0.5, 'single-byte 50 uses half resistance');
+  t.end();
+});
+
+test('IC8 keeps other telemetry when optional services fail', async t => {
+  const harness = createBleHarness({csc: true, ftms: true, cscSubscribeFails: true});
+  const client = new Ic8BikeClient({noble: harness.noble, log: silentLog});
+  const stats = [];
+  client.on('stats', value => stats.push(value));
+
+  await client.connect();
+  harness.ftms.emit('data', indoorBikeFrame({cadenceRpm: 80, powerWatts: 200}));
+  t.equal(stats[stats.length - 1].power, 200, 'FTMS still works when CSC subscribe fails');
+  await client.disconnect();
+
+  const resistanceHarness = createBleHarness({csc: true, ftms: true, resistance: true, resistanceSubscribeFails: true});
+  const resistanceClient = new Ic8BikeClient({noble: resistanceHarness.noble, log: silentLog});
+  await resistanceClient.connect();
+  resistanceHarness.csc.emit('data', crankPacket({crankRevolutions: 100, crankTimestamp: 1024}));
+  resistanceHarness.csc.emit('data', crankPacket({crankRevolutions: 101, crankTimestamp: 2048}));
+  t.ok(resistanceClient.state.watts > 0, 'CSC still works when resistance subscribe fails');
+  await resistanceClient.disconnect();
+  t.end();
+});
+
+test('IC8 onPeripheralDisconnect resets runtime state like disconnect()', async t => {
+  const harness = createBleHarness({csc: true, ftms: true});
+  const client = new Ic8BikeClient({noble: harness.noble, log: silentLog});
+  let disconnected = 0;
+  client.on('disconnect', () => disconnected++);
+  await client.connect();
+  harness.ftms.emit('data', indoorBikeFrame({cadenceRpm: 80, powerWatts: 200}));
+  client.onPeripheralDisconnect();
+  t.equal(disconnected, 1, 'disconnect event emitted once');
+  t.equal(client.device, null, 'device reference cleared');
+  t.equal(client.state.watts, 0, 'state reset');
+  t.equal(client.nativePower, undefined, 'native power reset');
+  t.equal(client.characteristics.length, 0, 'listeners detached');
   t.end();
 });
 
@@ -346,17 +415,25 @@ function createCharacteristic(uuid, {subscribeFails = false} = {}) {
  * Minimal noble + peripheral stand-in so Ic8BikeClient.connect() can run
  * without touching a real BLE stack.
  */
-function createBleHarness({csc = true, ftms = true, resistance = false, ftmsSubscribeFails = false} = {}) {
+function createBleHarness({
+  csc = true,
+  ftms = true,
+  resistance = false,
+  ftmsSubscribeFails = false,
+  cscSubscribeFails = false,
+  resistanceSubscribeFails = false,
+} = {}) {
   const noble = new EventEmitter();
   noble.state = 'poweredOn';
-  noble.startScanningAsync = async () => {};
+  const harness = {noble, scannedUuids: undefined};
+  noble.startScanningAsync = async (uuids) => { harness.scannedUuids = uuids; };
   noble.stopScanningAsync = async () => {};
   noble.stopScanning = () => {};
 
   const characteristics = [];
   const handles = {};
   if (csc) {
-    handles.csc = createCharacteristic('2a5b');
+    handles.csc = createCharacteristic('2a5b', {subscribeFails: cscSubscribeFails});
     characteristics.push(handles.csc);
   }
   if (ftms) {
@@ -364,7 +441,7 @@ function createBleHarness({csc = true, ftms = true, resistance = false, ftmsSubs
     characteristics.push(handles.ftms);
   }
   if (resistance) {
-    handles.resistance = createCharacteristic('fff2');
+    handles.resistance = createCharacteristic('fff2', {subscribeFails: resistanceSubscribeFails});
     characteristics.push(handles.resistance);
   }
 
@@ -376,6 +453,22 @@ function createBleHarness({csc = true, ftms = true, resistance = false, ftmsSubs
   peripheral.discoverSomeServicesAndCharacteristicsAsync = async () => ({characteristics});
 
   setTimeout(() => noble.emit('discover', peripheral), 0);
-  return Object.assign({noble, peripheral, characteristics}, handles);
+  return Object.assign(harness, {peripheral, characteristics}, handles);
 }
+
+test('IC8 address pinning scans without service filters and rejects other addresses', async t => {
+  const harness = createBleHarness();
+  const client = new Ic8BikeClient({
+    noble: harness.noble,
+    address: 'AA:BB:CC:DD:EE:FF',
+    log: silentLog,
+  });
+  await client.connect();
+  t.equal(harness.scannedUuids, null, 'pinned address does not require advertised service UUIDs');
+  await client.disconnect();
+
+  const other = new Ic8BikeClient({noble: harness.noble, address: '11:22:33:44:55:66', log: silentLog});
+  t.equal(other.matchesPeripheral(harness.peripheral), false, 'a different address is rejected');
+  t.end();
+});
 

@@ -1,5 +1,6 @@
 import {EventEmitter} from 'events';
 import {scan, createAddressFilter, stopScanningSafely} from '../util/ble-scan.js';
+import {createScanTag} from '../util/scan-coordinator.js';
 import {macAddress} from '../util/mac-address.js';
 import {monotonicMs} from '../util/time.js';
 import {connectWithTimeout, disconnectPeripheral} from '../util/noble-wrapper.js';
@@ -54,22 +55,51 @@ export class FtmsBikeClient extends EventEmitter {
    * @param {number} [options.idleTimeoutMs] - release the bike after this long without power/cadence (0 disables)
    * @param {number} [options.consoleSleepMs] - how long the console stays awake on its own once released
    * @param {number} [options.consoleQuietMs] - no advertisements for this long = console asleep
+   * @param {number} [options.fieldStaleMs] - expire omitted power/cadence/heart-rate fields after this long
+   * @param {function} [options.now] - clock used for field staleness (defaults to monotonicMs)
+   * @param {object} [options.scanCoordinator] - optional shared scan coordinator for the sleep scan
    */
   constructor(noble, filter = matchesFtmsName, options = {}) {
     super();
-    const {peripheral = null, idleTimeoutMs = 0, consoleSleepMs = 0, consoleQuietMs = 30000} = options;
+    const {
+      peripheral = null,
+      idleTimeoutMs = 0,
+      consoleSleepMs = 0,
+      consoleQuietMs = 30000,
+      fieldStaleMs = 5000,
+      now = monotonicMs,
+      scanCoordinator = null,
+    } = options;
     this.noble = noble;
     this.filter = filter;
     this.preDiscoveredPeripheral = peripheral;
     this.idleTimeoutMs = idleTimeoutMs;
     this.consoleSleepMs = consoleSleepMs;
     this.consoleQuietMs = consoleQuietMs;
+    this.fieldStaleMs = fieldStaleMs;
+    this.now = now;
+    this.scanCoordinator = scanCoordinator;
+    this.sleepScanTag = createScanTag('ftms-sleep');
     this.state = 'disconnected';
     this.connectionAttempt = null;
     this.stats = {power: 0, cadence: 0};
+    this.fieldSeen = {};
     this.assembler = new IndoorBikeDataAssembler();
     this.onReceive = this.onReceive.bind(this);
     this.onDisconnect = this.onDisconnect.bind(this);
+  }
+
+  /**
+   * Extra time the App connect watchdog should allow when this client will
+   * wait for its console to sleep before scanning.
+   * @param {number} baseMs - the App's normal connect timeout.
+   * @returns {number} timeout budget in milliseconds.
+   */
+  getConnectTimeoutMs(baseMs) {
+    if (rest.since) {
+      return baseMs + this.consoleSleepMs + this.consoleQuietMs + 5000;
+    }
+    return baseMs;
   }
 
   static get label() {
@@ -102,6 +132,7 @@ export class FtmsBikeClient extends EventEmitter {
     if (rest.since) {
       await this.waitForConsoleSleep(attempt);
     }
+    this.throwIfCancelled(attempt);
     const preDiscovered = this.preDiscoveredPeripheral;
     this.preDiscoveredPeripheral = null;
     this.scanSeen = {devices: new Set(), events: 0};
@@ -157,16 +188,21 @@ export class FtmsBikeClient extends EventEmitter {
       rest.announced = true;
     }
     return new Promise(resolve => {
+      let settled = false;
+      let timer = null;
+      let scanAttempted = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        clearInterval(timer);
+        this.noble.removeListener('discover', onDiscover);
+        attempt.removeListener('cancel', finish);
+        Promise.resolve(this.stopSleepScan(scanAttempted)).then(resolve, resolve);
+      };
       const onDiscover = p => {
         if (this.filter(p)) {
           rest.lastSeen = monotonicMs();
         }
-      };
-      const finish = () => {
-        clearInterval(timer);
-        this.noble.removeListener('discover', onDiscover);
-        attempt.removeListener('cancel', finish);
-        resolve();
       };
       const check = () => {
         const now = monotonicMs();
@@ -181,11 +217,36 @@ export class FtmsBikeClient extends EventEmitter {
         resetIdleRest();
         finish();
       };
+      if (attempt.cancelled) {
+        finish();
+        return;
+      }
       this.noble.on('discover', onDiscover);
       attempt.once('cancel', finish);
-      const timer = setInterval(check, Math.min(1000, this.consoleQuietMs / 4));
-      Promise.resolve(this.noble.startScanningAsync?.([], true)).catch(() => {});
+      timer = setInterval(check, Math.min(1000, this.consoleQuietMs / 4));
+      scanAttempted = true;
+      this.startSleepScan();
     });
+  }
+
+  startSleepScan() {
+    if (this.scanCoordinator) {
+      Promise.resolve(this.scanCoordinator.acquire(this.sleepScanTag))
+        .catch(error => debuglog('failed to start idle-rest scan', error));
+      return;
+    }
+    Promise.resolve(this.noble.startScanningAsync?.([], true)).catch(() => {});
+  }
+
+  stopSleepScan(scanAttempted) {
+    if (this.scanCoordinator) {
+      return Promise.resolve(this.scanCoordinator.release(this.sleepScanTag))
+        .catch(error => debuglog('failed to stop idle-rest scan', error));
+    }
+    if (scanAttempted) {
+      return stopScanningSafely(this.noble);
+    }
+    return Promise.resolve();
   }
 
   throwIfCancelled(attempt) {
@@ -207,15 +268,49 @@ export class FtmsBikeClient extends EventEmitter {
       debuglog('ignoring indoor bike data', e.message);
       return;
     }
-    if (!record) return; // More Data: the console has not finished this measurement.
+    if (!record) return;
+    const now = this.now();
+    const stats = {...this.stats};
+    if (record.power !== undefined) {
+      stats.power = record.power;
+      this.fieldSeen.power = now;
+    } else if (this.fieldExpired('power', now)) {
+      stats.power = 0;
+      delete this.fieldSeen.power;
+    }
+    if (record.cadence !== undefined) {
+      stats.cadence = record.cadence;
+      this.fieldSeen.cadence = now;
+    } else if (this.fieldExpired('cadence', now)) {
+      stats.cadence = 0;
+      delete this.fieldSeen.cadence;
+    }
+    if (record.heartRate !== undefined) {
+      if (record.heartRate > 0) {
+        stats.heartRate = record.heartRate;
+        this.fieldSeen.heartRate = now;
+      } else {
+        delete stats.heartRate;
+        delete this.fieldSeen.heartRate;
+      }
+    } else if (this.fieldExpired('heartRate', now)) {
+      delete stats.heartRate;
+      delete this.fieldSeen.heartRate;
+    }
     // The parser omits speed when it reads 0, so the app falls back to its cadence-based estimate.
-    this.stats = {
-      power: record.power ?? this.stats.power,
-      cadence: record.cadence ?? this.stats.cadence,
-      ...(record.speed !== undefined ? {speed: record.speed} : {}),
-    };
+    if (record.speed !== undefined) {
+      stats.speed = record.speed;
+    } else {
+      delete stats.speed;
+    }
+    this.stats = stats;
     this.emit('stats', {...this.stats});
     this.checkIdle();
+  }
+
+  fieldExpired(field, now) {
+    const seen = this.fieldSeen[field];
+    return seen !== undefined && now - seen >= this.fieldStaleMs;
   }
 
   checkIdle() {
@@ -282,6 +377,7 @@ export class FtmsBikeClient extends EventEmitter {
       this.indoorBikeData = null;
     }
     this.stats = {power: 0, cadence: 0};
+    this.fieldSeen = {};
     this.emit('disconnect', {address});
   }
 }

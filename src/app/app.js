@@ -56,6 +56,8 @@ const MAX_INTEGRATION_SECONDS = 30; // Longest cadence/speed gap we integrate in
 const ADAPTER_PROBE_MIN_INTERVAL_MS = 15000; // How often hotplug re-detects radios, so a late USB dongle is picked up without spawning hciconfig constantly.
 const SERVER_RETRY_MIN_INTERVAL_MS = 15000; // Floor between automatic attempts to restore a missing BLE output.
 const HEART_RATE_STALE_SECONDS = 10; // External BLE heart-rate readings older than this fall back to console heart rate in auto mode.
+const EXTERNAL_SENSOR_STALE_SECONDS = 5; // Optional BLE speed/cadence readings older than this are ignored.
+const STATS_LOG_INTERVAL_SECONDS = 5; // Throttle per-sample stats lines so a Pi Zero journal is not flooded.
 
 function normalizeHeartRateSource(value) {
   const normalized = typeof value === 'string' ? value.trim().toLowerCase() : '';
@@ -238,17 +240,21 @@ export class App {
       }
     }
 
-    // Optional: Speed sensor (e.g., Wahoo Speed Sensor, any device with Cycling Speed Service 0x181a)
-    this.speedSensorEnabled = opts.speedSensorEnabled !== false;  // Enabled by default
+    // Optional BLE Cycling Speed and Cadence (CSC 0x1816 / 0x2a5b) wheel data.
+    // Opt-in so a single-radio Pi Zero does not scan for an accessory that is not present.
+    this.speedSensorEnabled = opts.speedSensorEnabled === true;
     this.speedSensor = null;
 
-    // Optional: Cadence sensor (e.g., Wahoo Cadence Sensor, any device with Cycling Cadence Service 0x181b)
-    this.cadenceSensorEnabled = opts.cadenceSensorEnabled !== false;  // Enabled by default
+    // Optional BLE CSC crank data (same standard CSC service/characteristic).
+    this.cadenceSensorEnabled = opts.cadenceSensorEnabled === true;
     this.cadenceSensor = null;
 
     // Track sensor connection state for health monitoring
     this.speedSensorConnected = false;
     this.cadenceSensorConnected = false;
+    this.externalSpeed = null; // {value (m/s), at (seconds)}
+    this.externalCadence = null; // {value (rpm), at (seconds)}
+    this.lastStatsLogAt = null;
 
     this.multiRoleInfo = isSingleAdapterMultiRoleCapable();
     this.serverAdapters = resolveServerAdapters(opts, this.multiRoleInfo);
@@ -1216,9 +1222,20 @@ export class App {
           // Teaching note: using bound handlers allows us to remove listeners when we reconnect.
           this.bike.on('disconnect', this.onBikeDisconnectBound); // Restart the app when the bike disconnects unexpectedly.
           this.bike.on('stats', this.onBikeStatsBound); // Stream bike telemetry into the BLE/ANT broadcasters.
-          this.connectTimeout.reset();
-          await this.raceConnectWatchdog(this.bike.connect()); // Begin scanning or connecting based on the specific bike implementation.
-          this.connectTimeout.cancel(); // Clear the watchdog because the connect phase finished successfully.
+          const configuredConnectSeconds = Number(this.opts.bikeConnectTimeout);
+          const baseConnectMs = (Number.isFinite(configuredConnectSeconds) && configuredConnectSeconds > 0
+            ? configuredConnectSeconds : 30) * 1000;
+          const connectBudgetMs = typeof this.bike.getConnectTimeoutMs === 'function'
+            ? this.bike.getConnectTimeoutMs(baseConnectMs)
+            : baseConnectMs;
+          if (connectBudgetMs > baseConnectMs) {
+            // A bike that waits for a sleeping console gets an extended budget.
+            await this.raceConnectWatchdog(this.bike.connect(), {timeoutMs: connectBudgetMs});
+          } else {
+            this.connectTimeout.reset();
+            await this.raceConnectWatchdog(this.bike.connect()); // Begin scanning or connecting based on the specific bike implementation.
+            this.connectTimeout.cancel(); // Clear the watchdog because the connect phase finished successfully.
+          }
           this.bikeConnected = true;
           this.receiverGraceActive = false;
           this.receiverGrace.cancel();
@@ -1277,7 +1294,7 @@ export class App {
    * @returns {Promise<*>} the step result, or a rejection on timeout or shutdown.
    * @private
    */
-  raceConnectWatchdog(promise, {discovery = false} = {}) {
+  raceConnectWatchdog(promise, {discovery = false, timeoutMs} = {}) {
     return new Promise((resolve, reject) => {
       let settled = false;
       let timer;
@@ -1301,6 +1318,8 @@ export class App {
         const configured = Number(this.opts.bikeConnectTimeout);
         const scanMs = configured > 0 && Number.isFinite(configured) ? configured * 1000 : 30000;
         timer = setTimeout(onTimeout, scanMs + 1000);
+      } else if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        timer = setTimeout(onTimeout, timeoutMs);
       } else {
         this.connectTimeout.once('timeout', onTimeout);
       }
@@ -1419,6 +1438,8 @@ export class App {
         logger: this.logger,
         connectionManager: this.connectionManager,
         scanCoordinator: this.scanCoordinator,
+        deviceName: this.opts.speedSensorName,
+        wheelCircumferenceM: this.speedOptions.circumferenceM,
         connectTimeout: this.opts.sensorConnectTimeout ?? sharedDefaults.sensorConnectTimeout,
         statTimeout: this.opts.sensorStatTimeout || 5000,
         retryDelay: this.opts.sensorRetryDelay ?? DEFAULT_SENSOR_RETRY_DELAY_MS,
@@ -1462,6 +1483,7 @@ export class App {
         logger: this.logger,
         connectionManager: this.connectionManager,
         scanCoordinator: this.scanCoordinator,
+        deviceName: this.opts.cadenceSensorName,
         connectTimeout: this.opts.sensorConnectTimeout ?? sharedDefaults.sensorConnectTimeout,
         statTimeout: this.opts.sensorStatTimeout || 5000,
         retryDelay: this.opts.sensorRetryDelay ?? DEFAULT_SENSOR_RETRY_DELAY_MS,
@@ -1681,29 +1703,29 @@ export class App {
   }
 
   /**
-   * Handle speed sensor data (from Wahoo Speed Sensor or equivalent).
-   * Format: { wheelRevolutions, revolutionsSinceLastEvent, timeSinceLastEvent, timestamp }
-   *
-   * For now: Just log it (metric blending not yet implemented).
-   * Future: Use to supplement or replace cadence-based speed estimation.
+   * Handle wheel speed data from an optional BLE CSC sensor.
+   * Format: { wheelRevolutions, revolutionsSinceLastEvent, timeSinceLastEvent, speedMps?, timestamp }
    */
   onSpeedSensorStats(stats) {
-    debuglog(`[SpeedSensor] stats: wheelRevolutions=${stats.wheelRevolutions} revsSinceLastEvent=${stats.revolutionsSinceLastEvent} timeSinceLastEvent=${stats.timeSinceLastEvent.toFixed(3)}s`);
-    // TODO: Implement metric blending to use sensor speed vs bike speed estimation
-    // For now, log and monitor that sensor is reporting cleanly
+    if (!stats) return;
+    const speed = Number.isFinite(stats.speedMps) ? Math.max(0, stats.speedMps) : null;
+    if (speed !== null) {
+      this.externalSpeed = {value: speed, at: this.monotonicNow()};
+    }
+    debuglog(`[SpeedSensor] stats: wheelRevolutions=${stats.wheelRevolutions} revsSinceLastEvent=${stats.revolutionsSinceLastEvent} timeSinceLastEvent=${Number(stats.timeSinceLastEvent || 0).toFixed(3)}s speed=${speed ?? 'n/a'}m/s`);
   }
 
   /**
-   * Handle cadence sensor data (from Wahoo Cadence Sensor or equivalent).
+   * Handle crank cadence data from an optional BLE CSC sensor.
    * Format: { crankRevolutions, revolutionsSinceLastEvent, timeSinceLastEvent, cadenceRpm, timestamp }
-   *
-   * For now: Just log it (metric blending not yet implemented).
-   * Future: Use to supplement or replace bike-reported cadence.
    */
   onCadenceSensorStats(stats) {
-    debuglog(`[CadenceSensor] stats: crankRevolutions=${stats.crankRevolutions} cadenceRpm=${stats.cadenceRpm} timeSinceLastEvent=${stats.timeSinceLastEvent.toFixed(3)}s`);
-    // TODO: Implement metric blending to use sensor cadence vs bike cadence
-    // For now, log and monitor that sensor is reporting cleanly
+    if (!stats) return;
+    const cadence = Number.isFinite(stats.cadenceRpm) ? Math.max(0, stats.cadenceRpm) : null;
+    if (cadence !== null) {
+      this.externalCadence = {value: cadence, at: this.monotonicNow()};
+    }
+    debuglog(`[CadenceSensor] stats: crankRevolutions=${stats.crankRevolutions} cadenceRpm=${cadence ?? 'n/a'} timeSinceLastEvent=${Number(stats.timeSinceLastEvent || 0).toFixed(3)}s`);
   }
 
   onHealthMetricStale(metricName) {
@@ -1715,10 +1737,18 @@ export class App {
 
   onBikeStats({ power, cadence, speed, heartRate }) {
     if (!this.keepRunning) return;
+    const now = this.monotonicNow();
     const scaledPower = power > 0 ? Math.max(0, Math.round(power * this.powerScale + this.powerOffset)) : 0; // Apply calibration and clamp to non-negative watts.
-    const safeCadence = Number.isFinite(cadence) ? Math.max(0, cadence) : 0; // Guard against undefined or negative cadence readings.
+    const bikeCadence = Number.isFinite(cadence) ? Math.max(0, cadence) : null;
+    const externalCadence = this.externalCadence &&
+      (now - this.externalCadence.at) <= EXTERNAL_SENSOR_STALE_SECONDS ? this.externalCadence.value : null;
+    const safeCadence = bikeCadence !== null && bikeCadence > 0
+      ? bikeCadence
+      : (externalCadence ?? bikeCadence ?? 0); // Use the optional CSC sensor when the bike omits cadence.
     const nativeSpeed = Number.isFinite(speed) ? Math.max(0, speed) : null; // Use bike-provided speed when available.
-    const inferredSpeed = nativeSpeed ?? estimateSpeedMps(safeCadence, this.speedOptions); // Fall back to our cadence-based estimator when speed is absent.
+    const externalSpeed = this.externalSpeed &&
+      (now - this.externalSpeed.at) <= EXTERNAL_SENSOR_STALE_SECONDS ? this.externalSpeed.value : null;
+    const inferredSpeed = nativeSpeed ?? externalSpeed ?? estimateSpeedMps(safeCadence, this.speedOptions); // Bike speed, then CSC wheel speed, then cadence estimate.
 
     const processed = this.metricsProcessor.process({
       power: scaledPower,
@@ -1726,7 +1756,13 @@ export class App {
       speed: inferredSpeed,
     });
 
-    this.logger.log(`received stats from bike [power=${processed.power}W cadence=${processed.cadence}rpm speed=${(processed.speed ?? inferredSpeed).toFixed(2)}m/s]`); // Log the normalized metrics for debugging.
+    const statsLine = `received stats from bike [power=${processed.power}W cadence=${processed.cadence}rpm speed=${(processed.speed ?? inferredSpeed).toFixed(2)}m/s]`;
+    if (this.lastStatsLogAt === null || now - this.lastStatsLogAt >= STATS_LOG_INTERVAL_SECONDS) {
+      this.logger.log(statsLine);
+      this.lastStatsLogAt = now;
+    } else {
+      debuglog(statsLine);
+    }
     this.statsTimeout.reset(); // Clear the bike stats timeout since we just received fresh data.
     this.bikeDisconnectTimeout.reset();
     this.power = processed.power; // Store the smoothed power for ping intervals and ANT+ updates.

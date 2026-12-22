@@ -1,5 +1,25 @@
 # Changelog
 
+## [3.4.0] - 2026-12-22
+### Added
+- Optional external BLE Cycling Speed and Cadence (CSC) sensors now use the standard CSC service (`0x1816`) and characteristic (`0x2a5b`). Wheel and crank sensors are opt-in (`speedSensorEnabled` / `cadenceSensorEnabled`, disabled by default to avoid extra scanning on single-radio Pi Zero systems); `speedSensorName` / `cadenceSensorName` filter by advertised name, and wheel speed uses the configured `speedFallback.circumferenceM`. Native bike speed/cadence takes precedence, then external CSC data, then the cadence-based speed estimate.
+- MAC address pinning for the Schwinn IC4 / Schwinn 290 (`ic4Address`), LifeFitness IC5 (`ic5Address`), and Schwinn IC8 / Bowflex C6 (`ic8Address`) profiles.
+- IC8 / Bowflex C6 can derive speed from CSC wheel data when FTMS speed is absent.
+- FTMS Indoor Bike Data now reads the optional energy, heart-rate, MET, elapsed-time, and remaining-time fields. Console heart rate is forwarded to the ride outputs, and a field a console stops sending is cleared after 5 seconds.
+- `heartRateDevice` configuration default (the CLI flag already existed) and per-device failure backoff so an unusable strap/watch no longer forces continuous rediscovery.
+- Unit tests for the standard CSC speed/cadence sensors, Peloton serial client, IC5 matching/pinning, and cycling-power clamping.
+
+### Fixed
+- FTMS Indoor Bike Data flags bit 0 ("More Data") is treated as "instantaneous speed absent" rather than a fragmented record, so consoles that set it no longer stall telemetry.
+- FTMS `ftms` connect budget now includes `ftmsConsoleSleep` and `ftmsConsoleQuiet` when waiting for a console to sleep; the idle-rest scan goes through the shared scan coordinator and is always stopped.
+- Peloton serial handling: malformed/truncated frames and invalid digits are ignored, power and cadence expire independently, serial errors close the port and emit a single disconnect instead of crashing, and a connect attempt can be cancelled while the port is opening.
+- IC4 no longer requires the FTMS service UUID in the advertisement, falls back to `subscribeAsync()` when the manual CCCD write is unavailable, and handles cancelled connects.
+- IC5 autodetection is limited to IC5/bike-specific names instead of matching broad "Life Fitness" equipment; IC8 nameless detection requires both CSC and FTMS UUIDs; IC8 optional service failures no longer abort the connection; IC8 resistance accepts one- or two-byte payloads; native power/cadence is forwarded without extra smoothing; disconnect resets runtime state.
+- Flywheel connection-parameter updates use an `hcitool` path fallback, a bounded timeout, and log a visible warning when the workaround cannot run instead of failing silently.
+- Heart-rate client honours a configured device name as a strict filter, backs off failed devices, and drops a silent connected sensor after a stale timeout so scanning can recover.
+- Cycling Power Measurement clamps power to the signed 16-bit range instead of throwing on out-of-range values.
+- Per-sample bike stats logging is throttled to once every 5 seconds at info level; every sample remains available at debug level.
+
 ## [3.3.0] - 2026-12-21
 ### Added
 - Keiser M Series broadcasts now parse and forward the console heart rate (5 kHz strap), native distance (km or miles), gear, calories, and duration. Keiser speed now uses the console's native distance (held between 0.1 km / 0.1 mile increments) instead of only the cadence estimate.

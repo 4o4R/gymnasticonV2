@@ -23,6 +23,11 @@ export const defaults = {
   keiserAddress: undefined,      // optional MAC filter for Keiser discovery
   keiserEquipmentId: undefined,  // optional Keiser equipment ID (0-200) filter; survives MAC rotation
 
+  // Schwinn IC4 / IC5 / IC8 address pinning
+  ic4Address: undefined,         // optional MAC filter for IC4 / Schwinn 290 / IC Bike
+  ic5Address: undefined,         // optional MAC filter for LifeFitness IC5
+  ic8Address: undefined,         // optional MAC filter for IC8 / Bowflex C6
+
   // generic FTMS bike options
   ftmsAddress: undefined,        // optional MAC filter; otherwise any FTMS advertiser
   ftmsIdleTimeout: 600,          // seconds without pedalling before releasing the bike
@@ -68,11 +73,17 @@ export const defaults = {
   // heart-rate options (auto = let runtime decide based on hardware)
   heartRateEnabled: undefined,
   heartRateAdapter: undefined,
+  heartRateDevice: undefined,
   heartRateSource: 'auto',       // auto | bike (console broadcast) | sensor (BLE strap/watch)
 
   // external BLE sensor discovery
   // Core workout speed/cadence output remains on through bike telemetry and
-  // cadence-derived speed. This timeout only limits optional accessory scans.
+  // cadence-derived speed. Optional BLE CSC sensors are opt-in to avoid extra
+  // scanning on single-radio Raspberry Pi systems.
+  speedSensorEnabled: false,
+  speedSensorName: undefined,
+  cadenceSensorEnabled: false,
+  cadenceSensorName: undefined,
   sensorConnectTimeout: 8,
 
   // connection retry behavior
