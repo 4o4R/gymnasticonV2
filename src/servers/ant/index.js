@@ -42,15 +42,20 @@ const FEC_PERIOD = 8192; // 8192/32768 4hz
 const FEC_BROADCAST_INTERVAL = FEC_PERIOD / 32768; // seconds
 
 const EVENT_TIME_SCALE = 1024; // ANT+ event times are in 1/1024 s units
+const HRM_MAIN_PAGE_COUNT = 64;
+const HRM_PATTERN_LENGTH = 68;
+const HRM_BACKGROUND_PAGES = [0x01, 0x02, 0x03];
+const POWER_PAGE_CYCLE_LENGTH = 100; // 98 power pages + 0x50 + 0x51; below the 121-message maximum to allow for timer drift.
 const SYNC_ERROR_WINDOW_MS = 10000;
 const SYNC_RESET_THRESHOLD = 3;
 const SYNC_RESET_MIN_INTERVAL_MS = 30000;
 const SYNC_WARNING_MIN_INTERVAL_MS = 10000;
 
-// Common page 0x50/0x51 identity defaults. manufacturerId 0xFFFF is an
-// unassigned/development ANT+ manufacturer ID, and modelNumber/serialNumber 1
-// are placeholders: override them via the AntServer identity options with real
-// assigned values before relying on these pages for device identification.
+// Common page 0x50/0x51 identity defaults. manufacturerId 0xFFFF is the
+// invalid/reserved 16-bit value (the ANT+ development ID is 255), and
+// modelNumber/serialNumber 1 are placeholders: override them via the AntServer
+// identity options with real assigned values before relying on these pages for
+// device identification.
 const defaults = {
   deviceId: 21234,
   channel: 1,
@@ -215,14 +220,21 @@ export function buildPowerCommonPage(options = {}) {
  * Build an ANT+ Heart Rate Monitor data page (8 bytes).
  *
  * Page 0 (default data page) reserves bytes 1-3 and sends 0xFF there. Page 1
- * carries the 24-bit cumulative operating time in bytes 1-3 (2 s units). The
- * last four bytes are common to every HRM data page: beat event time, beat
- * count and computed heart rate.
+ * carries the 24-bit cumulative operating time in bytes 1-3 (2 s units).
+ * Page 2 carries manufacturer information (8-bit manufacturer ID and 16-bit
+ * serial number); page 3 carries product information (hardware, software and
+ * model bytes). The last four bytes are common to every HRM data page: beat
+ * event time, beat count and computed heart rate.
  *
  * @param {object} [options]
- * @param {number} [options.page=0] - data page number (0 default, 1 operating time)
+ * @param {number} [options.page=0] - data page number (0 default, 1 operating time, 2 manufacturer, 3 product)
  * @param {boolean} [options.toggle=false] - page change toggle bit (bit 7 of byte 0)
  * @param {number} [options.operatingTime=0] - 24-bit operating time in 2 s units (page 1 only)
+ * @param {number} [options.manufacturerId=0xffff] - page 2 manufacturer ID (low 8 bits)
+ * @param {number} [options.serialNumber=1] - page 2 serial number (low 16 bits, little-endian)
+ * @param {number} [options.hwVersion=1] - page 3 hardware version
+ * @param {number} [options.swRevMain=1] - page 3 software version
+ * @param {number} [options.modelNumber=1] - page 3 model number (low 8 bits)
  * @param {number} [options.beatEventTime=0] - 16-bit event time (1/1024 s)
  * @param {number} [options.beatCount=0] - 8-bit heart beat count
  * @param {number} [options.heartRate=0] - computed heart rate in bpm (0 = none)
@@ -232,12 +244,26 @@ export function buildHrmPage({
   page = 0,
   toggle = false,
   operatingTime = 0,
+  manufacturerId = defaults.manufacturerId,
+  serialNumber = defaults.serialNumber,
+  hwVersion = defaults.hwVersion,
+  swRevMain = defaults.swRevMain,
+  modelNumber = defaults.modelNumber,
   beatEventTime = 0,
   beatCount = 0,
   heartRate = 0,
 } = {}) {
   const pageNumber = byte(page, 0) & 0x7f;
-  const pagePrefix = pageNumber === 0x01 ? le24(operatingTime) : [0xff, 0xff, 0xff];
+  let pagePrefix;
+  if (pageNumber === 0x01) {
+    pagePrefix = le24(operatingTime);
+  } else if (pageNumber === 0x02) {
+    pagePrefix = [byte(manufacturerId), ...le16(serialNumber)];
+  } else if (pageNumber === 0x03) {
+    pagePrefix = [byte(hwVersion), byte(swRevMain), byte(modelNumber)];
+  } else {
+    pagePrefix = [0xff, 0xff, 0xff];
+  }
   return [
     pageNumber | (toggle ? 0x80 : 0x00),
     ...pagePrefix,
@@ -940,27 +966,28 @@ export class AntServer {
     }
     const Ant = getAnt();
     const {channel, power, cadence} = this;
-    const accumulatedSample = clampRound(power, 0, 0xffff, 0) & 0xffff;
-    this.accumulatedPower = (this.accumulatedPower + accumulatedSample) & 0xffff;
-    this.powerPageCount++;
+    this.powerPageCount = (this.powerPageCount + 1) % POWER_PAGE_CYCLE_LENGTH;
     let page;
-    if (this.powerPageCount % 130 === 0) {
-      page = buildPowerCommonPage({page: 0x51, ...this.identity});
-    } else if (this.powerPageCount % 65 === 0) {
+    if (this.powerPageCount === POWER_PAGE_CYCLE_LENGTH - 1) {
       page = buildPowerCommonPage({page: 0x50, ...this.identity});
+    } else if (this.powerPageCount === 0) {
+      page = buildPowerCommonPage({page: 0x51, ...this.identity});
     } else {
+      const accumulatedSample = clampRound(power, 0, 0xffff, 0) & 0xffff;
+      this.accumulatedPower = (this.accumulatedPower + accumulatedSample) & 0xffff;
       page = buildPowerPage({
         eventCount: this.eventCount,
         cadence,
         accumulatedPower: this.accumulatedPower,
         power,
       });
+      // Bicycle Power §8.1: the event count and accumulated power advance
+      // only when a power-data page is transmitted.
+      this.eventCount = (this.eventCount + 1) & 0xff;
     }
     const message = Ant.Messages.broadcastData([channel, ...page]);
     debuglog(`ANT+ broadcast power page=0x${page[0].toString(16)} power=${power}W cadence=${cadence}rpm accumulatedPower=${this.accumulatedPower}W eventCount=${this.eventCount} message=${message.toString('hex')}`);
     this.safeWrite(message);
-    this.eventCount++;
-    this.eventCount &= 0xff;
   }
 
   /**
@@ -1029,9 +1056,12 @@ export class AntServer {
       this.hrmBeatAccumulator = after - newBeats;
     }
     this.hrmPageCount++;
-    const backgroundPage = this.hrmPatternStep >= 64;
-    this.hrmPatternStep = (this.hrmPatternStep + 1) % 68;
-    const pageNumber = backgroundPage ? 0x01 : 0x00;
+    const backgroundPage = this.hrmPatternStep >= HRM_MAIN_PAGE_COUNT;
+    this.hrmPatternStep = (this.hrmPatternStep + 1) % HRM_PATTERN_LENGTH;
+    const hrmCycle = Math.floor((this.hrmPageCount - 1) / HRM_PATTERN_LENGTH);
+    const pageNumber = backgroundPage
+      ? HRM_BACKGROUND_PAGES[hrmCycle % HRM_BACKGROUND_PAGES.length]
+      : 0x00;
     const toggle = Math.floor(this.hrmToggleStep / 4) & 1;
     this.hrmToggleStep = (this.hrmToggleStep + 1) % 8;
     this.hrmPage = pageNumber;
@@ -1040,6 +1070,7 @@ export class AntServer {
       page: pageNumber,
       toggle: Boolean(toggle),
       operatingTime: this.hrmOperatingTime,
+      ...this.identity,
       beatEventTime: this.hrmBeatEventTime,
       beatCount: this.hrmBeatCount,
       heartRate: this.heartRate,

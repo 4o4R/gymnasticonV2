@@ -372,6 +372,35 @@ test('buildHrmPage encodes page 0 defaults and page 1 cumulative operating time'
     'page 1 carries cumulative operating time in bytes 1-3');
   t.deepEqual(buildHrmPage({page: 1, toggle: true, operatingTime: 1}),
     [0x81, 1, 0, 0, 0, 0, 0, 0], 'page change toggle sets bit 7 of the page byte');
+  const common = {beatEventTime: 0xabcd, beatCount: 0x1ff, heartRate: 150};
+  const manufacturerPage = buildHrmPage({
+    page: 0x02,
+    manufacturerId: 0x1234,
+    serialNumber: 0x01020304,
+    ...common,
+  });
+  t.deepEqual(manufacturerPage, [0x02, 0x34, 0x04, 0x03, 0xcd, 0xab, 0xff, 150],
+    'page 2 carries 8-bit manufacturer ID and 16-bit little-endian serial');
+  t.equal(manufacturerPage[1], 0x34, 'manufacturer ID keeps its low 8 bits');
+  t.deepEqual(manufacturerPage.slice(4), defaultPage.slice(4),
+    'page 2 common bytes match page 0 for the same inputs');
+  t.deepEqual(buildHrmPage({page: 2, toggle: true, manufacturerId: 0x1234, serialNumber: 0x01020304, ...common}),
+    [0x82, 0x34, 0x04, 0x03, 0xcd, 0xab, 0xff, 150],
+    'page 2 toggle sets bit 7 of the page byte');
+  const productPage = buildHrmPage({
+    page: 0x03,
+    hwVersion: 2,
+    swRevMain: 3,
+    modelNumber: 0x5678,
+    ...common,
+  });
+  t.deepEqual(productPage, [0x03, 2, 3, 0x78, 0xcd, 0xab, 0xff, 150],
+    'page 3 carries hardware, software and model bytes');
+  t.deepEqual(productPage.slice(4), defaultPage.slice(4),
+    'page 3 common bytes match page 0 for the same inputs');
+  t.deepEqual(buildHrmPage({page: 3, toggle: true, hwVersion: 2, swRevMain: 3, modelNumber: 0x5678, ...common}),
+    [0x83, 2, 3, 0x78, 0xcd, 0xab, 0xff, 150],
+    'page 3 toggle sets bit 7 of the page byte');
   t.equal(buildHrmPage({heartRate: 0})[7], 0, 'unknown heart rate is 0');
   t.equal(buildHrmPage({heartRate: 300})[7], 255, 'heart rate clamps to 255');
   t.end();
@@ -479,9 +508,9 @@ test('AntServer broadcasts configured identity values in common pages', t => {
     for (let i = 0; i < 130; i++) {
       server.onBroadcastInterval();
     }
-    t.deepEqual([...stick.writes[64]], [1, 0x50, 0xff, 0xff, 2, 0x34, 0x12, 0x78, 0x56],
+    t.deepEqual([...stick.writes[98]], [1, 0x50, 0xff, 0xff, 2, 0x34, 0x12, 0x78, 0x56],
       'power 0x50 manufacturer page uses configured identity');
-    t.deepEqual([...stick.writes[129]], [1, 0x51, 0xff, 5, 3, 0x04, 0x03, 0x02, 0x01],
+    t.deepEqual([...stick.writes[99]], [1, 0x51, 0xff, 5, 3, 0x04, 0x03, 0x02, 0x01],
       'power 0x51 product page uses configured identity');
   } finally {
     tracker.restore();
@@ -489,16 +518,21 @@ test('AntServer broadcasts configured identity values in common pages', t => {
   t.end();
 });
 
-test('AntServer HRM broadcasts page 0 defaults and interleaves page 1 operating time', t => {
+test('AntServer HRM broadcasts page 0 defaults and interleaves pages 1-3', t => {
   const tracker = trackAntMessages();
   try {
     const stick = fakeStick();
     const server = new AntServer(stick);
     server.updateHeartRate(150);
+    let page1OperatingTime = null;
     const tick = () => {
       server.onHrmInterval();
       const latest = stick.writes[stick.writes.length - 1];
-      return {page: latest[1] & 0x7f, toggle: Boolean(latest[1] & 0x80), message: latest};
+      const page = latest[1] & 0x7f;
+      if (page === 0x01 && page1OperatingTime === null) {
+        page1OperatingTime = server.hrmOperatingTime;
+      }
+      return {page, toggle: Boolean(latest[1] & 0x80), message: latest};
     };
     const pages = [];
     pages.push(tick());
@@ -531,25 +565,67 @@ test('AntServer HRM broadcasts page 0 defaults and interleaves page 1 operating 
       'operating time is not placed on page 0');
     t.equal(message[7], 6, 'beat count continues accumulating');
 
-    for (let i = 10; i < 70; i++) {
+    for (let i = 10; i < 204; i++) {
       pages.push(tick());
     }
-    t.equal(server.hrmPageCount, 70, '70 HRM broadcasts sent');
-    t.deepEqual(pages.slice(0, 4).map(p => p.toggle), [false, false, false, false],
-      'toggle bit stays clear for the first four messages');
-    t.deepEqual(pages.slice(4, 8).map(p => p.toggle), [true, true, true, true],
-      'toggle bit changes after four consecutive messages and holds for four');
-    t.deepEqual(pages.slice(8, 12).map(p => p.toggle), [false, false, false, false],
-      'toggle bit toggles again after the next four messages');
+    t.equal(server.hrmPageCount, 204, '204 HRM broadcasts sent');
+    const expectedPages = pages.map((_, index) => {
+      if (index >= 64 && index < 68) return 1;
+      if (index >= 132 && index < 136) return 2;
+      if (index >= 200 && index < 204) return 3;
+      return 0;
+    });
+    t.deepEqual(pages.map(p => p.page), expectedPages,
+      '64 page-0 messages are followed by four background pages rotating 1 -> 2 -> 3');
+    t.equal(pages[63].page, 0, 'the 64th message is still page 0');
     t.deepEqual(pages.slice(64, 68).map(p => p.page), [1, 1, 1, 1],
       'page 1 is transmitted for four consecutive background ticks after 64 page-0 messages');
-    t.equal(pages[63].page, 0, 'the 64th message is still page 0');
     t.equal(pages[68].page, 0, 'page 0 resumes after the four page-1 ticks');
+    t.deepEqual(pages.slice(132, 136).map(p => p.page), [2, 2, 2, 2],
+      'page 2 is transmitted for four consecutive background ticks in the second cycle');
+    t.deepEqual(pages.slice(200, 204).map(p => p.page), [3, 3, 3, 3],
+      'page 3 is transmitted for four consecutive background ticks in the third cycle');
+    const expectedToggles = pages.map((_, index) => Math.floor((index % 8) / 4) === 1);
+    t.deepEqual(pages.map(p => p.toggle), expectedToggles,
+      'toggle bit flips every four messages across the whole run, including background runs');
+    t.ok(pages.every(p => p.message[8] === 150), 'heart rate is carried on every page');
     const page1 = pages[64].message;
     t.deepEqual([page1[2], page1[3], page1[4]],
-      [server.hrmOperatingTime & 0xff, (server.hrmOperatingTime >> 8) & 0xff, (server.hrmOperatingTime >> 16) & 0xff],
+      [page1OperatingTime & 0xff, (page1OperatingTime >> 8) & 0xff, (page1OperatingTime >> 16) & 0xff],
       'page 1 bytes 1-3 carry the 24-bit operating time');
     t.equal(page1[8], 150, 'page 1 still carries heart rate');
+  } finally {
+    tracker.restore();
+  }
+  t.end();
+});
+
+test('AntServer HRM manufacturer and product pages use configured identity', t => {
+  const tracker = trackAntMessages();
+  try {
+    const stick = fakeStick();
+    const server = new AntServer(stick, {
+      hwVersion: 2,
+      manufacturerId: 0x1234,
+      modelNumber: 0x5678,
+      swRevSup: 5,
+      swRevMain: 3,
+      serialNumber: 0x01020304,
+    });
+    server.updateHeartRate(150);
+    for (let i = 0; i < 204; i++) {
+      server.onHrmInterval();
+    }
+    const page2 = stick.writes[132];
+    const page3 = stick.writes[200];
+    t.deepEqual([page2[1] & 0x7f, page2[2], page2[3], page2[4]],
+      [0x02, 0x34, 0x04, 0x03],
+      'page 2 carries configured manufacturer ID and serial number');
+    t.equal(page2[8], 150, 'page 2 carries heart rate');
+    t.deepEqual([page3[1] & 0x7f, page3[2], page3[3], page3[4]],
+      [0x03, 2, 3, 0x78],
+      'page 3 carries configured hardware, software and model');
+    t.equal(page3[8], 150, 'page 3 carries heart rate');
   } finally {
     tracker.restore();
   }
@@ -645,16 +721,16 @@ test('AntServer FE-C page 0x19 accumulated power advances once per event count',
   t.end();
 });
 
-test('AntServer power channel sends common pages on every 65th and 130th broadcast', t => {
+test('AntServer power channel interleaves common pages and advances counters only on power pages', t => {
   const tracker = trackAntMessages();
   try {
     const stick = fakeStick();
     const server = new AntServer(stick);
     server.updateMeasurement({power: 200, cadence: 90});
-    for (let i = 0; i < 130; i++) {
+    for (let i = 0; i < 200; i++) {
       server.onBroadcastInterval();
     }
-    t.equal(stick.writes.length, 130, 'one power broadcast per tick');
+    t.equal(stick.writes.length, 200, 'one power broadcast per tick');
     t.deepEqual(
       [...stick.writes[0]],
       [1, ...buildPowerPage({eventCount: 0, cadence: 90, accumulatedPower: 200, power: 200})],
@@ -662,13 +738,27 @@ test('AntServer power channel sends common pages on every 65th and 130th broadca
     );
     const pages = stick.writes.map(write => write[1]);
     const countPage = (page) => pages.filter(p => p === page).length;
-    t.equal(countPage(0x10), 128, 'normal power pages');
-    t.equal(countPage(0x50), 1, 'one manufacturer page');
-    t.equal(countPage(0x51), 1, 'one product page');
-    t.equal(pages[64], 0x50, '65th broadcast is page 0x50');
-    t.equal(pages[129], 0x51, '130th broadcast is page 0x51');
-    t.deepEqual([...stick.writes[64]], [1, ...buildPowerCommonPage({page: 0x50})], '65th tick payload');
-    t.equal(server.accumulatedPower, (200 * 130) & 0xffff, 'accumulated power still updates on common-page ticks');
+    t.equal(countPage(0x10), 196, 'normal power pages across two cycles');
+    t.equal(countPage(0x50), 2, 'two manufacturer pages');
+    t.equal(countPage(0x51), 2, 'two product pages');
+    t.equal(pages[98], 0x50, '99th broadcast is page 0x50');
+    t.equal(pages[99], 0x51, '100th broadcast is page 0x51');
+    t.equal(pages[198], 0x50, '199th broadcast is page 0x50');
+    t.equal(pages[199], 0x51, '200th broadcast is page 0x51');
+    t.deepEqual([...stick.writes[98]], [1, ...buildPowerCommonPage({page: 0x50})], '99th tick payload');
+    t.deepEqual([...stick.writes[99]], [1, ...buildPowerCommonPage({page: 0x51})], '100th tick payload');
+    const powerPages = stick.writes.filter(write => write[1] === 0x10);
+    let previousEventCount = null;
+    for (const write of powerPages) {
+      const eventCount = write[2];
+      if (previousEventCount !== null) {
+        t.equal((eventCount - previousEventCount) & 0xff, 1,
+          'event count advances by exactly one between consecutive power pages, including across common pages');
+      }
+      previousEventCount = eventCount;
+    }
+    t.equal(server.accumulatedPower, (200 * 196) & 0xffff,
+      'accumulated power advances only on the 196 power pages, not common-page ticks');
   } finally {
     tracker.restore();
   }
