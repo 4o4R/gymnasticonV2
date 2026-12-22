@@ -1,13 +1,12 @@
-Gymnasticon v3.5.5 hardens ANT+ recovery, removes unnecessary mid-ride radio probing, and reduces idle Bluetooth activity.
+Gymnasticon v3.5.5 hardens ANT+ recovery and removes unnecessary mid-ride radio probing.
 
 - **ANT+ framing errors no longer reset the stick.** `SYNC missing` errors keep outbound power, cadence, speed, and HR broadcasting active instead of resetting the stick into a state that depends on the same broken inbound parser. Warnings remain rate-limited and include the framing-error count.
 - **Stuck ANT+ starts recover with backoff.** A stick whose startup handshake never completes is closed after 15 seconds and retried with exponential backoff from 10 seconds up to 5 minutes; repeated failures are summarized at most every 10 minutes, and a successful startup resets the backoff and logs recovery. An already-open stick that is not running is closed before reopening.
 - **Transient USB errors no longer stop ANT+.** Presence probes treat enumeration errors and missing static device lists as "present or cannot prove gone" instead of falsely reporting an unplugged stick, and open devices are matched by `busNumber`/`deviceAddress` so pulling one of two identical sticks is handled correctly.
 - **Cheaper mid-ride checks and quieter logs.** Deferred BLE rebuilds now check `/sys/class/bluetooth/<hciN>` directly instead of running `detectAdapters()` every 5 seconds. The unused `lsusb`/`antPresent` probe was removed. Only bike-not-found and discovery-watchdog failures use the throttled "waiting for the bike" log; connect-watchdog failures are logged in full every time and a successful connection resets the wait-log throttle.
 - **Test and development fixes.** Corrected stub fallback paths in the ANT+, bleno, and noble wrappers, updated the lazy-load test to exercise the production native-load refusal path, and de-flaked the repeating timer test on Windows.
-- **Lower idle standby radio activity.** Adapter-role probes slow from 15 seconds to 60 seconds after 10 minutes without a bike, and bike scanning uses a 20-second gap after 20 minutes of continuous waiting; connecting restores the configured `connectionRetryDelay`.
 - **Documentation.** Added the Pi Zero 2 W dual-adapter caveat (onboard scan+advertise can drop Bluetooth), listed all causes of `Heart-rate rebroadcast disabled`, documented `connectionRetryDelay`, and updated the changelog.
-- **Verification.** 3,332 assertions pass on Node 22 and Node 14.21.3, ESLint is clean, and all 21 deployment checks pass. Node.js **14.21.3** remains the supported Pi runtime.
+- **Verification.** 3,322 assertions pass on Node 22 and Node 14.21.3, ESLint is clean, and all 21 deployment checks pass. Node.js **14.21.3** remains the supported Pi runtime.
 - **Release assets.** The source package is published as `4o4r-gymnasticon-3.5.5.tgz`; Raspberry Pi images are published as `Gymnasticon-modern-v3.5.5.img.xz` (Bookworm) and `Gymnasticon-legacy-v3.5.5.img.xz` (Buster), with SHA256 checksums for all assets.
 
 [Changes since v3.5.4](https://github.com/4o4R/gymnasticonV2/compare/v3.5.4...v3.5.5)
