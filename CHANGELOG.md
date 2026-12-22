@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+### Changed
+- Heart-rate output is now split between BLE and ANT+. In auto mode (`heartRateSource: "auto"`, `heartRateEnabled` unset, no `heartRateDevice`) a single-adapter setup no longer advertises the BLE Heart Rate service for Keiser/FTMS console heart rate; the ANT+ HRM channel opens lazily on the first valid heart rate above 0 and stays open until ANT+ stops. Explicit HR configuration (`heartRateEnabled: true`, `heartRateDevice`, `heartRateSource: "sensor"`, or `heartRateSource: "bike"` on a Keiser/FTMS bike) keeps the existing eager BLE/ANT+ behavior, and dual-adapter auto still exposes BLE HR. Strap riders who want BLE heart rate on a single-adapter setup should set `heartRateEnabled: true`.
+
 ## [3.5.3] - 2026-12-22
 ### Fixed
 - Single-adapter auto setups no longer advertise the BLE Heart Rate service (`0x180d`) or ANT+ HRM channel without an HR source. Keiser/FTMS console HR, `heartRateEnabled: true`, `heartRateDevice`, `heartRateSource: "sensor"`, and dual-adapter auto scanning still expose HR. This prevents Garmin Edge devices from classifying the bridge as HR-only and dropping the power/cadence connection (issue #21); `heartRateEnabled: false` remains a manual override. README/troubleshooting guidance covers BLE-paired Garmin Edge users on Keiser/FTMS and dual-adapter setups.

@@ -140,8 +140,11 @@ export class App {
     this.heartRateSource = normalizeHeartRateSource(opts.heartRateSource); // auto | bike | sensor
     this.heartRatePreference = typeof opts.heartRateEnabled === 'boolean'
       ? opts.heartRateEnabled
-      : (opts.heartRateDevice ? true : null);
-    this.heartRateOutputEnabled = this.resolveHeartRateOutputEnabled();
+      : (opts.heartRateDevice && String(opts.heartRateDevice).trim() ? true : null);
+    const heartRatePolicy = this.resolveHeartRateOutputPolicy();
+    this.heartRateBleOutputEnabled = heartRatePolicy.bleEnabled;
+    this.antHrmMode = heartRatePolicy.antHrmMode; // off | eager | lazy
+    this.antHrmLatchOpen = false;
     this.externalHeartRate = null; // {value, at (seconds)} from a BLE strap/watch.
     this.bikeHeartRate = null; // {value, at (seconds)} from console broadcast (for example Keiser).
     this.speedOptions = { ...defaults.speedFallback, ...(opts.speedFallback || {}) }; // Merge caller overrides with sensible defaults for speed estimation.
@@ -169,7 +172,7 @@ export class App {
         this.antStickClosed = false; // Track whether we have manually closed the stick to avoid double-close errors.
         this.antServer = new AntServer(this.antStick, {
           deviceId: opts.antDeviceId,
-          hrmEnabled: this.heartRateOutputEnabled && opts.antHrmEnabled !== false,
+          hrmEnabled: this.antHrmMode === 'eager',
           fecEnabled: opts.antFeCEnabled !== false,
           splitSpeedCadenceEnabled: opts.antSplitSpeedCadenceEnabled !== false,
         }); // ANT+ Bicycle Power + Speed/Cadence + additive HRM/FE-C broadcaster using gd-ant-plus APIs.
@@ -233,16 +236,9 @@ export class App {
     this.onSpeedSensorStatsBound = this.onSpeedSensorStats.bind(this);
     this.onCadenceSensorStatsBound = this.onCadenceSensorStats.bind(this);
     const heartRatePreference = this.heartRatePreference;
-    const autoAllowed = Boolean(opts.multiAdapter); // Only dual-radio setups auto-enable HR by default.
-    // Output gating is source-aware: on a single-adapter auto setup, do not
-    // advertise an HR service without a real source (Garmin Edge otherwise
-    // classifies the bridge as HR-only and drops the power/cadence link).
-    this.heartRateOutputEnabled = this.resolveHeartRateOutputEnabled();
-    if (this.antServer?.setHrmEnabled) {
-      this.antServer.setHrmEnabled(this.heartRateOutputEnabled && opts.antHrmEnabled !== false);
-    }
+    const autoAllowed = Boolean(opts.multiAdapter); // Only dual-radio setups auto-enable BLE HR scanning by default.
     const externalAllowedBySource = this.heartRateSource !== 'bike';
-    const heartRateClientEnabled = this.heartRateOutputEnabled && externalAllowedBySource &&
+    const heartRateClientEnabled = this.heartRateBleOutputEnabled && externalAllowedBySource &&
       (heartRatePreference === null ? (autoAllowed || this.heartRateSource === 'sensor') : heartRatePreference);
     this.heartRateAutoPreference = heartRateClientEnabled;
     if (heartRateClientEnabled) {
@@ -264,7 +260,7 @@ export class App {
       this.bindHeartRateClient(this.hrClient);
     } else {
       this.hrClient = null;
-      if (!this.heartRateOutputEnabled) {
+      if (!this.heartRateBleOutputEnabled && this.antHrmMode === 'off') {
         this.logger.log('Heart-rate rebroadcast disabled (no HR source enabled)');
       } else if (!externalAllowedBySource) {
         this.logger.log('Heart-rate source pinned to bike broadcast; BLE sensor scan disabled');
@@ -368,23 +364,28 @@ export class App {
     return className === 'KeiserBikeClient' || className === 'FtmsBikeClient';
   }
 
-  resolveHeartRateOutputEnabled() {
+  resolveHeartRateOutputPolicy() {
+    const antHrmAllowed = this.opts.antHrmEnabled !== false;
     if (this.heartRatePreference === false) {
-      return false;
+      return {bleEnabled: false, antHrmMode: 'off'};
     }
-    if (this.heartRatePreference === true) {
-      return true;
+    const explicit = this.heartRatePreference === true ||
+      this.heartRateSource === 'sensor' ||
+      this.heartRateSource === 'bike';
+    if (explicit) {
+      const bikeOnly = this.heartRateSource === 'bike' && this.heartRatePreference !== true;
+      const bleEnabled = bikeOnly ? this.connectedBikeProvidesHeartRate() : true;
+      return {
+        bleEnabled,
+        antHrmMode: bleEnabled && antHrmAllowed ? 'eager' : 'off',
+      };
     }
-    if (this.heartRateSource === 'sensor') {
-      return true;
-    }
-    if (this.heartRateSource === 'bike') {
-      return this.connectedBikeProvidesHeartRate();
-    }
-    if (this.opts.multiAdapter) {
-      return true;
-    }
-    return this.connectedBikeProvidesHeartRate();
+    // Auto mode: BLE stays config-driven; ANT+ HRM opens lazily on the first
+    // valid heart rate so a strapless console never advertises a 0 bpm sensor.
+    return {
+      bleEnabled: Boolean(this.opts.multiAdapter),
+      antHrmMode: antHrmAllowed ? 'lazy' : 'off',
+    };
   }
 
   bindHeartRateClient(client) {
@@ -403,23 +404,32 @@ export class App {
   }
 
   updateHeartRateOutputForBike() {
-    const previous = this.heartRateOutputEnabled;
-    const next = this.resolveHeartRateOutputEnabled();
-    this.heartRateOutputEnabled = next;
-    if (previous === next) {
-      return next;
+    // Auto, sensor, and explicit auto-source policies do not depend on the bike
+    // profile. Only heartRateSource: "bike" changes with the connected console.
+    if (this.heartRateSource !== 'bike') {
+      return this.heartRateBleOutputEnabled;
     }
-    if (this.antServer?.setHrmEnabled) {
-      this.antServer.setHrmEnabled(next && this.opts.antHrmEnabled !== false);
-    }
-    if (this.server) {
-      const mismatch = (this.server.entries || []).some(({server}) => Boolean(server?.hrService) !== next);
-      if (mismatch) {
-        this.pendingServerRebuild = true;
+    const previousBle = this.heartRateBleOutputEnabled;
+    const previousAntMode = this.antHrmMode;
+    const policy = this.resolveHeartRateOutputPolicy();
+    this.heartRateBleOutputEnabled = policy.bleEnabled;
+    this.antHrmMode = policy.antHrmMode;
+    if (policy.antHrmMode !== previousAntMode) {
+      this.antHrmLatchOpen = false;
+      if (typeof this.antServer?.setHrmEnabled === 'function') {
+        this.antServer.setHrmEnabled(policy.antHrmMode === 'eager');
       }
     }
-    this.logger.log(`[gym-app] heart-rate rebroadcast ${next ? 'enabled' : 'disabled'} for connected bike`);
-    return next;
+    if (previousBle !== policy.bleEnabled) {
+      if (this.server) {
+        const mismatch = (this.server.entries || []).some(({server}) => Boolean(server?.hrService) !== policy.bleEnabled);
+        if (mismatch) {
+          this.pendingServerRebuild = true;
+        }
+      }
+      this.logger.log(`[gym-app] heart-rate rebroadcast ${policy.bleEnabled ? 'enabled' : 'disabled'} for connected bike`);
+    }
+    return policy.bleEnabled;
   }
 
   async initializeBleServers() {
@@ -447,7 +457,7 @@ export class App {
             throw new Error('BLE startup cancelled');
           }
           return new GymnasticonServer(bleno, this.opts.serverName, {
-            includeHeartRate: this.heartRateOutputEnabled,
+            includeHeartRate: this.heartRateBleOutputEnabled,
           });
         };
         const server = await createServer(entries.length > 0);
@@ -1902,12 +1912,26 @@ export class App {
   }
 
   publishHeartRate() {
-    const hr = this.heartRateOutputEnabled ? this.resolveHeartRate() : 0;
+    const hr = this.resolveHeartRate();
+    let antHr = 0;
+    if (this.antHrmMode === 'eager') {
+      antHr = hr;
+    } else if (this.antHrmMode === 'lazy') {
+      if (!this.antHrmLatchOpen && Number.isFinite(hr) && hr > 0) {
+        this.antHrmLatchOpen = true;
+        if (typeof this.antServer?.setHrmEnabled === 'function') {
+          this.antServer.setHrmEnabled(true);
+        }
+      }
+      // Once opened, keep sending HR (including 0 through gaps) until ANT+ stops.
+      antHr = this.antHrmLatchOpen ? hr : 0;
+    }
+    const bleHr = this.heartRateBleOutputEnabled ? hr : 0;
     if (this.server?.updateHeartRate) {
-      this.server.updateHeartRate(hr);
+      this.server.updateHeartRate(bleHr);
     }
     if (this.antServer?.updateHeartRate) {
-      this.antServer.updateHeartRate(hr);
+      this.antServer.updateHeartRate(antHr);
     }
   }
 
@@ -2142,6 +2166,12 @@ export class App {
         this.antServer.stop();
       } catch (err) {
         this.logger.error('failed to stop ANT+ server', err);
+      }
+    }
+    if (this.antHrmMode === 'lazy') {
+      this.antHrmLatchOpen = false;
+      if (typeof this.antServer?.setHrmEnabled === 'function') {
+        this.antServer.setHrmEnabled(false);
       }
     }
     if (typeof this.antStick?.close === 'function' && !this.antStickClosed) {
