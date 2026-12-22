@@ -107,6 +107,9 @@ const buildServerAdapters = ({
     if (filteredExplicit.length) {
         return dedupeAdapters(filteredExplicit);
     }
+    if (serverAdapterExplicit && normalizedServer) {
+        return [normalizedServer];
+    }
 
     const adapters = [];
     const serverUsesBike = Boolean(normalizedServer && normalizedBike && normalizedServer === normalizedBike);

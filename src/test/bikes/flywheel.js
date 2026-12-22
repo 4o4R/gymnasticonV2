@@ -111,6 +111,34 @@ test('FlywheelBikeClient.connect() rejects with a clear timeout instead of a cal
     t.equal(error instanceof TypeError, false, 'not the "callback is not a function" error');
   }
   t.equal(peripheral.disconnectCalls, 1, 'best-effort disconnect so the radio is not left half-open');
+  t.equal(client.state, 'disconnected', 'failed connect resets the client state');
+  t.equal(peripheral.listenerCount('disconnect'), 0, 'failed connect removes the peripheral listener');
+  t.end();
+});
+
+test('FlywheelBikeClient cleans up when GATT subscribe fails or the bike disconnects', async t => {
+  const failing = createFlywheelHarness();
+  failing.tx.subscribeAsync = async () => { throw new Error('subscribe failed'); };
+  const client = new FlywheelBikeClient(failing.noble, (p) => p.advertisement.localName === 'Flywheel 1');
+  await client.connect().then(
+    () => t.fail('connect should reject'),
+    error => t.match(error.message, /subscribe failed/, 'subscription failure is surfaced')
+  );
+  t.equal(client.state, 'disconnected', 'failed connect returns to disconnected');
+  t.equal(client.tx, null, 'TX characteristic is released');
+  t.equal(failing.peripheral.disconnectCalls, 1, 'physical link is released');
+  t.equal(failing.tx.listenerCount('read'), 0, 'TX read listener is removed');
+  t.equal(failing.peripheral.listenerCount('disconnect'), 0, 'peripheral disconnect listener is removed');
+
+  const healthy = createFlywheelHarness();
+  const connected = new FlywheelBikeClient(healthy.noble, (p) => p.advertisement.localName === 'Flywheel 1');
+  await connected.connect();
+  t.equal(healthy.tx.listenerCount('read'), 1, 'connected bike listens for TX packets');
+  healthy.peripheral.state = 'disconnected';
+  healthy.peripheral.emit('disconnect');
+  t.equal(connected.state, 'disconnected', 'unexpected disconnect clears state');
+  t.equal(connected.peripheral, null, 'peripheral reference is cleared');
+  t.equal(healthy.tx.listenerCount('read'), 0, 'unexpected disconnect removes the TX listener');
   t.end();
 });
 

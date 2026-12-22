@@ -380,6 +380,17 @@ test('ScanCoordinator rolls back the holder when the scan cannot start', async (
   t.equal(coordinator.isScanning, false, 'the coordinator is not marked as scanning');
 });
 
+test('ScanCoordinator rolls back a holder when startScanning reports external cancellation', async t => {
+  const noble = new FakeNoble();
+  const coordinator = new ScanCoordinator(noble, {logger: {warn() {}}});
+  coordinator.startScanning = async () => false;
+  const acquired = await coordinator.acquire('cancelled-during-start');
+  t.equal(acquired, false, 'acquisition reports the cancelled scan');
+  t.equal(coordinator.holderCount, 0, 'cancelled acquisition does not leak a holder tag');
+  t.equal(coordinator.isScanning, false, 'coordinator is not marked scanning');
+  t.end();
+});
+
 test('createScanTag() returns unique owner tags', (t) => {
   const first = createScanTag('speed');
   const second = createScanTag('speed');

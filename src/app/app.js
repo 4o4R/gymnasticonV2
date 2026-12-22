@@ -138,7 +138,10 @@ export class App {
     this.currentCadence = 0; // Track the most recent cadence in RPM for ping updates and ANT+.
     this.currentSpeed = 0; // Most recent speed in m/s, forwarded to FE-C and telemetry outputs.
     this.heartRateSource = normalizeHeartRateSource(opts.heartRateSource); // auto | bike | sensor
-    this.heartRateOutputEnabled = opts.heartRateEnabled !== false; // heart-rate output is on unless explicitly disabled
+    this.heartRatePreference = typeof opts.heartRateEnabled === 'boolean'
+      ? opts.heartRateEnabled
+      : (opts.heartRateDevice ? true : null);
+    this.heartRateOutputEnabled = this.resolveHeartRateOutputEnabled();
     this.externalHeartRate = null; // {value, at (seconds)} from a BLE strap/watch.
     this.bikeHeartRate = null; // {value, at (seconds)} from console broadcast (for example Keiser).
     this.speedOptions = { ...defaults.speedFallback, ...(opts.speedFallback || {}) }; // Merge caller overrides with sensible defaults for speed estimation.
@@ -156,15 +159,27 @@ export class App {
 
     const antRequested = typeof opts.antEnabled === 'boolean' ? opts.antEnabled : Boolean(opts.antAuto ?? defaults.antAuto); // Respect explicit antEnabled, otherwise fall back to auto preference.
     this.antEnabled = antRequested; // Store the resolved ANT+ enable switch for later checks.
+    this.antStickClosed = true;
+    this.antStartPending = false;
+    this.antStartQueued = false;
+    this.antStickReleasePromise = null;
     if (this.antEnabled) { // Only create ANT+ resources when needed to avoid probing hardware unnecessarily.
-      this.antStick = createAntStick(); // Create the ANT+ stick interface (falls back to stubs during development).
-      this.antStickClosed = false; // Track whether we have manually closed the stick to avoid double-close errors.
-      this.antServer = new AntServer(this.antStick, {
-        deviceId: opts.antDeviceId,
-        hrmEnabled: this.heartRateOutputEnabled && opts.antHrmEnabled !== false,
-        fecEnabled: opts.antFeCEnabled !== false,
-        splitSpeedCadenceEnabled: opts.antSplitSpeedCadenceEnabled !== false,
-      }); // ANT+ Bicycle Power + Speed/Cadence + additive HRM/FE-C broadcaster using gd-ant-plus APIs.
+      try {
+        this.antStick = createAntStick(); // Create the lazy ANT+ stick interface (falls back to stubs during development).
+        this.antStickClosed = false; // Track whether we have manually closed the stick to avoid double-close errors.
+        this.antServer = new AntServer(this.antStick, {
+          deviceId: opts.antDeviceId,
+          hrmEnabled: this.heartRateOutputEnabled && opts.antHrmEnabled !== false,
+          fecEnabled: opts.antFeCEnabled !== false,
+          splitSpeedCadenceEnabled: opts.antSplitSpeedCadenceEnabled !== false,
+        }); // ANT+ Bicycle Power + Speed/Cadence + additive HRM/FE-C broadcaster using gd-ant-plus APIs.
+      } catch (error) {
+        this.logger.warn(`[gym-app] unable to initialize ANT+ support; continuing with BLE only: ${error.message}`);
+        this.antEnabled = false;
+        this.antStick = null;
+        this.antStickClosed = true;
+        this.antServer = null;
+      }
     } else {
       this.antStick = null; // Mark hardware resources as absent when ANT+ broadcasting is disabled.
       this.antStickClosed = true; // Treat the stick as already closed so stopAnt does nothing.
@@ -201,10 +216,11 @@ export class App {
     this.lastAdapterProbeAt = 0;
     this.nextServerRetryAt = 0;
     this.pendingNobleReinit = false;
+    this.pendingServerRebuild = false;
+    this.bikeConnectInProgress = false;
+    this.bike = null;
     this.serverStopOperation = null;
     this.serverStartOperation = null;
-    this.connectTimeout = new Timer(this.bikeConnectTimeoutSeconds, { repeats: false });
-    this.connectTimeout.on('timeout', this.onBikeConnectTimeout.bind(this));
     this.pingInterval = new Timer(opts.serverPingInterval, {unref: true});
     this.pingInterval.on('timeout', this.onPingInterval.bind(this));
 
@@ -216,18 +232,15 @@ export class App {
     this.onHeartRateBound = this.onHeartRate.bind(this);
     this.onSpeedSensorStatsBound = this.onSpeedSensorStats.bind(this);
     this.onCadenceSensorStatsBound = this.onCadenceSensorStats.bind(this);
-    let heartRatePreference = null; // null => auto, true => force, false => disable.
-    if (typeof opts.heartRateEnabled === 'boolean') {
-      heartRatePreference = opts.heartRateEnabled;
-    } else if (opts.heartRateDevice) {
-      heartRatePreference = true; // requesting a specific device implies they want HR.
-    }
+    const heartRatePreference = this.heartRatePreference;
     const autoAllowed = Boolean(opts.multiAdapter); // Only dual-radio setups auto-enable HR by default.
-    // Teaching note: if the user *explicitly* asked for HR, honor it even on
-    // single-adapter setups (the README calls this out as a supported override).
-    // Output gating is separate from input scanning: console broadcasts (for
-    // example Keiser heart rate) can be rebroadcast without a second adapter.
-    this.heartRateOutputEnabled = heartRatePreference !== false;
+    // Output gating is source-aware: on a single-adapter auto setup, do not
+    // advertise an HR service without a real source (Garmin Edge otherwise
+    // classifies the bridge as HR-only and drops the power/cadence link).
+    this.heartRateOutputEnabled = this.resolveHeartRateOutputEnabled();
+    if (this.antServer?.setHrmEnabled) {
+      this.antServer.setHrmEnabled(this.heartRateOutputEnabled && opts.antHrmEnabled !== false);
+    }
     const externalAllowedBySource = this.heartRateSource !== 'bike';
     const heartRateClientEnabled = this.heartRateOutputEnabled && externalAllowedBySource &&
       (heartRatePreference === null ? (autoAllowed || this.heartRateSource === 'sensor') : heartRatePreference);
@@ -246,12 +259,13 @@ export class App {
         connectionManager: this.connectionManager,
         scanCoordinator: this.scanCoordinatorFor(hrNoble),
         excludeLocalNames: this.heartRateExcludeLocalNames(),
+        scanTimeoutMs: this.sensorScanTimeoutMs(),
       });
-      this.hrClient.on('heartRate', this.onHeartRateBound);
+      this.bindHeartRateClient(this.hrClient);
     } else {
       this.hrClient = null;
       if (!this.heartRateOutputEnabled) {
-        this.logger.log('Heart-rate rebroadcast disabled per configuration');
+        this.logger.log('Heart-rate rebroadcast disabled (no HR source enabled)');
       } else if (!externalAllowedBySource) {
         this.logger.log('Heart-rate source pinned to bike broadcast; BLE sensor scan disabled');
       } else {
@@ -328,6 +342,84 @@ export class App {
     // keeps running. Only a genuinely uncaught exception restarts the process.
     process.on('unhandledRejection', this.rejectionHandler);
     process.on('uncaughtException', this.errorHandler);
+  }
+
+  sensorScanTimeoutMs() {
+    const seconds = this.opts.sensorConnectTimeout ?? sharedDefaults.sensorConnectTimeout;
+    return Number.isFinite(seconds) && seconds > 0 ? Math.round(seconds * 1000) : 0;
+  }
+
+  bikeProfileProvidesHeartRate(profile) {
+    return profile === 'keiser' || profile === 'ftms';
+  }
+
+  connectedBikeProvidesHeartRate() {
+    const bike = this.bike;
+    if (!bike) {
+      return this.opts.bike !== 'autodetect' && this.bikeProfileProvidesHeartRate(this.opts.bike);
+    }
+    if (bike.supportsHeartRate === true) {
+      return true;
+    }
+    if (bike.label === 'keiser' || bike.label === 'ftms') {
+      return true;
+    }
+    const className = bike.constructor?.name;
+    return className === 'KeiserBikeClient' || className === 'FtmsBikeClient';
+  }
+
+  resolveHeartRateOutputEnabled() {
+    if (this.heartRatePreference === false) {
+      return false;
+    }
+    if (this.heartRatePreference === true) {
+      return true;
+    }
+    if (this.heartRateSource === 'sensor') {
+      return true;
+    }
+    if (this.heartRateSource === 'bike') {
+      return this.connectedBikeProvidesHeartRate();
+    }
+    if (this.opts.multiAdapter) {
+      return true;
+    }
+    return this.connectedBikeProvidesHeartRate();
+  }
+
+  bindHeartRateClient(client) {
+    if (!client) {
+      return;
+    }
+    client.on('heartRate', this.onHeartRateBound);
+    client.on('discovery-timeout', () => {
+      if (this.hrClient !== client) {
+        return;
+      }
+      this.logger.warn('[HeartRate] discovery timed out; retrying automatically');
+      this.hrRetryAt = Date.now() + this.hrRetryDelayMs;
+      this.hrRetryDelayMs = Math.min(60000, this.hrRetryDelayMs * 2);
+    });
+  }
+
+  updateHeartRateOutputForBike() {
+    const previous = this.heartRateOutputEnabled;
+    const next = this.resolveHeartRateOutputEnabled();
+    this.heartRateOutputEnabled = next;
+    if (previous === next) {
+      return next;
+    }
+    if (this.antServer?.setHrmEnabled) {
+      this.antServer.setHrmEnabled(next && this.opts.antHrmEnabled !== false);
+    }
+    if (this.server) {
+      const mismatch = (this.server.entries || []).some(({server}) => Boolean(server?.hrService) !== next);
+      if (mismatch) {
+        this.pendingServerRebuild = true;
+      }
+    }
+    this.logger.log(`[gym-app] heart-rate rebroadcast ${next ? 'enabled' : 'disabled'} for connected bike`);
+    return next;
   }
 
   async initializeBleServers() {
@@ -410,12 +502,12 @@ export class App {
    */
   async startServerOnce(reason) {
     await this.serverStopOperation;
-    if (this.serverStarted) {
+    if (this.serverStarted && !this.pendingServerRebuild) {
       return; // Teaching note: skip work when advertising is already live.
     }
     if (this.pendingServerRebuild) {
-      // Adapter roles changed while an output was live; the entries still point
-      // at the old radios, so replace them before starting again.
+      // Adapter roles or service selection changed while an output was live;
+      // the entries still point at the old configuration, so replace them.
       this.pendingServerRebuild = false;
       await this.resetBleServers();
     }
@@ -606,7 +698,7 @@ export class App {
       // used, so re-detect before deciding whether an output needs repair.
       await this.refreshRadioRoles({reason: 'maintenance'});
       if (!this.keepRunning) return;
-      if (this.pendingNobleReinit && !this.bikeConnected && !this.bike) {
+      if (this.pendingNobleReinit && !this.bikeConnected && !this.bike && !this.bikeConnectInProgress) {
         // The configured bike radio vanished and was replaced; rebind noble so
         // the next discovery scans the radio that actually exists.
         this.pendingNobleReinit = false;
@@ -614,13 +706,33 @@ export class App {
         if (!this.keepRunning) return;
       }
       if (this.bikeConnected && !this.serverStopOperation) {
-        const entries = this.server?.entries || [];
-        const needsRepair = Boolean(this.server?.degraded) || entries.some(({server}) =>
-          server?.retired || server?.needsRecovery ||
-          (server?.state && server.state !== 'started' && server.state !== 'starting'));
-        if (this.serverStarted && needsRepair) {
-          await this.server?.recover?.();
-        } else if (!this.serverStarted && Date.now() >= this.nextServerRetryAt) {
+        if (this.pendingServerRebuild) {
+          // Adapter roles changed while the ride is live. Rebuild the output on
+          // the newly selected radios instead of retrying the vanished adapter.
+          this.pendingServerRebuild = false;
+          await this.resetBleServers();
+          try {
+            await this.ensureServerStarted('adapter-roles-changed');
+          } catch (error) {
+            this.nextServerRetryAt = Date.now() + SERVER_RETRY_MIN_INTERVAL_MS;
+            this.logger.warn(`[gym-app] BLE advertising rebuild failed; will retry: ${error.message}`);
+          }
+        } else if (this.serverStarted) {
+          const entries = this.server?.entries || [];
+          const needsRepair = Boolean(this.server?.degraded) || entries.some(({server}) =>
+            server?.retired || server?.needsRecovery ||
+            (server?.state && server.state !== 'started' && server.state !== 'starting'));
+          if (needsRepair) {
+            const recovered = typeof this.server?.recover === 'function'
+              ? await this.server.recover()
+              : false;
+            if (recovered === false) {
+              this.logger.warn('[gym-app] BLE advertising has no healthy adapter; rebuilding output');
+              await this.resetBleServers();
+              this.nextServerRetryAt = Date.now() + SERVER_RETRY_MIN_INTERVAL_MS;
+            }
+          }
+        } else if (Date.now() >= this.nextServerRetryAt) {
           // Every output failed during the ride; restore one without waiting
           // for another bike cycle.
           this.nextServerRetryAt = Date.now() + SERVER_RETRY_MIN_INTERVAL_MS;
@@ -676,7 +788,7 @@ export class App {
     // switch it while nothing is riding, then rebind noble before the next scan.
     const currentBike = normalizeAdapterName(this.opts.bikeAdapter) || this.opts.bikeAdapter;
     let bikeAdapterChanged = false;
-    if (!this.bikeConnected && !this.bike && currentBike && !detected.includes(currentBike)) {
+    if (!this.bikeConnected && !this.bike && !this.bikeConnectInProgress && currentBike && !detected.includes(currentBike)) {
       const hinted = normalizeAdapterName(detection?.bikeAdapter) || detection?.bikeAdapter;
       const replacement = hinted && detected.includes(hinted)
         ? hinted
@@ -806,7 +918,6 @@ export class App {
     this.bikeSession += 1;
     this.statsTimeout.cancel();
     this.bikeDisconnectTimeout.cancel();
-    this.connectTimeout.cancel();
     this.zeroBikeMetrics();
     this.healthMonitor?.metrics?.delete('bikeStats');
     this.clearRestartRequest();
@@ -1103,8 +1214,9 @@ export class App {
       connectionManager: this.connectionManager,
       scanCoordinator: this.scanCoordinatorFor(nextNoble),
       excludeLocalNames: this.heartRateExcludeLocalNames(),
+      scanTimeoutMs: this.sensorScanTimeoutMs(),
     });
-    this.hrClient.on('heartRate', this.onHeartRateBound);
+    this.bindHeartRateClient(this.hrClient);
   }
 
   /**
@@ -1212,7 +1324,6 @@ export class App {
     }
     this.pingInterval.cancel();
     this.statsTimeout.cancel();
-    this.connectTimeout.cancel();
     this.stopPedalSimulation(); // No pedal stroke may fire after shutdown.
 
     let firstError;
@@ -1316,20 +1427,26 @@ export class App {
           await releaseUntrackedLinks([this.noble, this.heartRateNoble], normalizeAdapterName(this.opts.bikeAdapter) || 'hci0', {log: message => this.logger.log(message)});
           // Discovery needs its own budget: autodetect consumes the scan window
           // before returning a fallback, which still needs time to connect.
-          this.bike = await this.raceConnectWatchdog(this.createBikeClient({...this.opts, scanCoordinator: this.scanCoordinator}, this.noble), {discovery: true});
-          // Teaching note: using bound handlers allows us to remove listeners when we reconnect.
-          this.bike.on('disconnect', this.onBikeDisconnectBound); // Restart the app when the bike disconnects unexpectedly.
-          this.bike.on('stats', this.onBikeStatsBound); // Stream bike telemetry into the BLE/ANT broadcasters.
-          const baseConnectMs = this.bikeConnectTimeoutSeconds * 1000;
-          const proposedBudgetMs = typeof this.bike.getConnectTimeoutMs === 'function'
-            ? this.bike.getConnectTimeoutMs(baseConnectMs)
-            : baseConnectMs;
-          const connectBudgetMs = Number.isFinite(proposedBudgetMs) && proposedBudgetMs > 0
-            ? Math.max(baseConnectMs, proposedBudgetMs)
-            : baseConnectMs;
-          // Always use an explicit finite bound: bikeConnectTimeout 0/invalid
-          // values resolve to the safe default instead of disabling the watchdog.
-          await this.raceConnectWatchdog(this.bike.connect(), {timeoutMs: connectBudgetMs});
+          this.bikeConnectInProgress = true;
+          try {
+            this.bike = await this.raceConnectWatchdog(this.createBikeClient({...this.opts, scanCoordinator: this.scanCoordinator}, this.noble), {discovery: true});
+            this.updateHeartRateOutputForBike();
+            // Teaching note: using bound handlers allows us to remove listeners when we reconnect.
+            this.bike.on('disconnect', this.onBikeDisconnectBound); // Restart the app when the bike disconnects unexpectedly.
+            this.bike.on('stats', this.onBikeStatsBound); // Stream bike telemetry into the BLE/ANT broadcasters.
+            const baseConnectMs = this.bikeConnectTimeoutSeconds * 1000;
+            const proposedBudgetMs = typeof this.bike.getConnectTimeoutMs === 'function'
+              ? this.bike.getConnectTimeoutMs(baseConnectMs)
+              : baseConnectMs;
+            const connectBudgetMs = Number.isFinite(proposedBudgetMs) && proposedBudgetMs > 0
+              ? Math.max(baseConnectMs, proposedBudgetMs)
+              : baseConnectMs;
+            // Always use an explicit finite bound: bikeConnectTimeout 0/invalid
+            // values resolve to the safe default instead of disabling the watchdog.
+            await this.raceConnectWatchdog(this.bike.connect(), {timeoutMs: connectBudgetMs});
+          } finally {
+            this.bikeConnectInProgress = false;
+          }
           this.bikeConnected = true;
           this.receiverGraceActive = false;
           this.receiverGrace.cancel();
@@ -1924,28 +2041,43 @@ export class App {
     this.requestRestart(reason);
   }
 
-  onBikeConnectTimeout() {
-    this.logger.log(`bike connection timed out after ${this.connectTimeout.interval}s`);
-    this.onBikeUnavailable('bike-connect-timeout');
-    if (this.bike?.disconnect) this.bike.disconnect().catch(() => {});
-  }
-
   startAnt() {
     if (!this.antEnabled || !this.antStick || !this.antServer) { // Skip when ANT+ broadcasting is disabled or hardware unavailable.
+      this.antStartQueued = false;
       return;
     }
+    if (this.antStickReleasePromise) {
+      this.antStartQueued = true;
+      const pending = this.antStickReleasePromise;
+      pending.finally(() => {
+        if (this.antStickReleasePromise === pending) {
+          this.antStickReleasePromise = null;
+        }
+        const shouldStart = this.antStartQueued;
+        this.antStartQueued = false;
+        if (shouldStart && this.keepRunning && this.antEnabled) {
+          this.startAnt();
+        }
+      });
+      return;
+    }
+    this.antStartQueued = false;
     try {
       if (!this.antStick.is_present()) { // If the stick is not detected, log and fall back to BLE-only mode.
+        this.antStartPending = false;
         this.logger.log('no ANT+ stick found');
         return;
       }
     } catch (err) {
+      this.antStartPending = false;
       this.logger.error('failed to probe ANT+ stick; continuing without ANT+', err);
       return;
     }
     try {
+      this.antStartPending = true;
       const opened = this.antStick.open();
       if (opened === false) {
+        this.antStartPending = false;
         this.logger.error('failed to open ANT+ stick');
         return;
       }
@@ -1962,6 +2094,7 @@ export class App {
         this.onAntStickStartup();
       }
     } catch (err) {
+      this.antStartPending = false;
       this.logger.error('failed to open ANT+ stick', err);
     }
   }
@@ -1989,24 +2122,45 @@ export class App {
   }
 
   onAntStickStartup() {
-    if (!this.antServer || this.antServer.isRunning) { // Ignore duplicate startup events or when ANT+ is disabled.
+    if (!this.antEnabled || !this.antServer || this.antServer.isRunning) { // Ignore duplicate startup events or when ANT+ is disabled.
       return;
     }
+    if (!this.antStartPending) {
+      return; // A late startup from a stopped/closed stick must not restart broadcasting.
+    }
+    this.antStartPending = false;
     this.logger.log('ANT+ stick opened');
     this.antStickClosed = false;
     this.antServer.start();
   }
 
   stopAnt() {
-    if (!this.antServer || !this.antServer.isRunning) { // Nothing to do when we never started broadcasting.
-      return;
-    }
-    this.logger.log('stopping ANT+ server');
-    this.antServer.stop();
-    if (typeof this.antStick?.close === 'function' && !this.antStickClosed) {
+    this.antStartPending = false;
+    this.antStartQueued = false;
+    if (this.antServer) {
+      if (this.antServer.isRunning) {
+        this.logger.log('stopping ANT+ server');
+      }
       try {
-        this.antStick.close();
-        this.antStickClosed = true;
+        this.antServer.stop();
+      } catch (err) {
+        this.logger.error('failed to stop ANT+ server', err);
+      }
+    }
+    if (typeof this.antStick?.close === 'function' && !this.antStickClosed) {
+      this.antStickClosed = true;
+      try {
+        const result = this.antStick.close();
+        if (result && typeof result.then === 'function') {
+          const release = result.catch((err) => {
+            this.logger.error('failed to close ANT+ stick', err);
+          }).finally(() => {
+            if (this.antStickReleasePromise === release) {
+              this.antStickReleasePromise = null;
+            }
+          });
+          this.antStickReleasePromise = release;
+        }
       } catch (err) {
         this.logger.error('failed to close ANT+ stick', err);
       }
@@ -2076,6 +2230,9 @@ export function resolveServerAdapters(opts, multiRoleInfo) {
   const normalizedServer = normalizeAdapterName(opts.serverAdapter) || opts.serverAdapter;
   const normalizedBike = normalizeAdapterName(opts.bikeAdapter) || opts.bikeAdapter;
   const primary = [];
+  if (opts.serverAdapterExplicit === true && normalizedServer) {
+    return dedupeAdapters([normalizedServer]);
+  }
   if (opts.bleMultiOutput === false) {
     return dedupeAdapters(normalizedServer ? [normalizedServer] : []);
   }

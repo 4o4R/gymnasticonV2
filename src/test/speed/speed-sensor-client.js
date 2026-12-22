@@ -183,16 +183,17 @@ test('SpeedSensorClient rejects backwards and implausibly large counter deltas',
 
   client.onSpeedData(cscFrame({flags: 0x01, wheelRevolutions: 1000, wheelEventTime: 1024}));
   client.onSpeedData(cscFrame({flags: 0x01, wheelRevolutions: 0, wheelEventTime: 2048}));
-  t.equal(stats.length, 2, 'reset sample emits a baseline zero instead of a huge speed');
-  t.equal(stats[1].revolutionsSinceLastEvent, 0, 'backwards counter delta is ignored');
-  t.equal(stats[1].speedMps, 0, 'a counter reset reports 0 m/s');
-  t.ok(stats.every(item => item.speedMps <= MAX_PLAUSIBLE_SPEED_MPS), 'never exceeds the plausible speed limit');
+  t.equal(stats.length, 1, 'implausible counter reset is ignored without emitting a fake zero');
+  t.equal(stats[0].speedMps, 0, 'the previous baseline sample remains the last emitted stats');
 
   client.onSpeedData(cscFrame({flags: 0x01, wheelRevolutions: 1, wheelEventTime: 3072}));
-  t.ok(Math.abs(stats[2].speedMps - 2.1) < 1e-9, 'speed resumes from the reset baseline');
+  t.equal(stats.length, 2, 'speed resumes from the new baseline');
+  t.ok(Math.abs(stats[1].speedMps - 2.1) < 1e-9, 'uses the post-reset delta');
 
   client.onSpeedData(cscFrame({flags: 0x01, wheelRevolutions: 3, wheelEventTime: 3073}));
-  t.equal(stats[3].speedMps, 0, 'an impossible 2 revolutions in one 1/1024s tick is rejected');
+  t.equal(stats.length, 2, 'an impossible 2 revolutions in one 1/1024s tick is ignored');
+  client.onSpeedData(cscFrame({flags: 0x01, wheelRevolutions: 5, wheelEventTime: 3073}));
+  t.equal(stats.length, 2, 'a jump with zero elapsed event time is also ignored');
   t.ok(stats.every(item => item.speedMps <= MAX_PLAUSIBLE_SPEED_MPS), 'no implausible speed escapes');
   t.end();
 });

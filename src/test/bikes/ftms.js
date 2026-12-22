@@ -146,6 +146,69 @@ test('FtmsBikeClient.disconnect() aborts a scan that never matches', async t => 
   t.end();
 });
 
+test('FtmsBikeClient cancellation after a scan match still stops the native scan', async t => {
+  const noble = new EventEmitter();
+  let stops = 0;
+  noble.startScanningAsync = async () => {};
+  noble.stopScanning = () => { stops += 1; };
+  noble.stopScanningAsync = async () => { stops += 1; };
+  const peripheral = new EventEmitter();
+  peripheral.address = 'e0:df:01:c6:26:80';
+  peripheral.advertisement = {localName: 'iConsole+0031'};
+  peripheral.state = 'disconnected';
+  let rejectConnect;
+  peripheral.connectAsync = () => new Promise((_resolve, reject) => {
+    rejectConnect = reject;
+    peripheral.state = 'connecting';
+  });
+  peripheral.disconnectAsync = async () => {
+    peripheral.state = 'disconnected';
+    rejectConnect?.(new Error('disconnected'));
+  };
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    const client = new FtmsBikeClient(noble, p => p.address === peripheral.address);
+    const pending = client.connect();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    noble.emit('discover', peripheral);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await client.disconnect();
+    await pending.catch(() => {});
+    t.ok(stops >= 1, 'scan is stopped even when cancellation races the matched peripheral');
+  } finally {
+    console.log = originalLog;
+    resetIdleRest();
+  }
+  t.end();
+});
+
+test('FtmsBikeClient clears idle-rest state when a pending wake connection is cancelled', async t => {
+  resetIdleRest();
+  const noble = new EventEmitter();
+  noble.startScanningAsync = async () => {};
+  noble.stopScanning = () => {};
+  const opts = {idleTimeoutMs: 1, consoleSleepMs: 100, consoleQuietMs: 40};
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    const idle = idleTestClient(noble, opts);
+    await new Promise(resolve => setTimeout(resolve, 5));
+    idle.onReceive(IDLE_FRAME);
+    t.ok(isIdleRestPending(), 'idle rest is pending after release');
+    const client = new FtmsBikeClient(noble, p => p.address === 'bike', opts);
+    const pending = client.connect();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    await client.disconnect();
+    await pending.catch(() => {});
+    t.equal(isIdleRestPending(), false, 'cancelling the wake connection clears the module-level rest lock');
+  } finally {
+    console.log = originalLog;
+    resetIdleRest();
+  }
+  t.end();
+});
+
 test('FtmsBikeClient scans without a service UUID filter', async t => {
   const noble = new EventEmitter();
   let scannedUuids = 'unset';

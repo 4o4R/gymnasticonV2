@@ -94,7 +94,7 @@ cd /opt/gymnasticon
 # npm 6 (bundled with Node 14) ships node-gyp 5 inside npm itself, so the path
 # "$(npm root -g)/node-gyp/bin/node-gyp.js" does not exist on a stock install.
 # Install a Node 14 compatible node-gyp explicitly before deriving the path.
-sudo npm install -g node-gyp@9
+sudo npm install -g node-gyp@9 --unsafe-perm
 
 NODE_GYP_BIN="$(sudo npm root -g)/node-gyp/bin/node-gyp.js"
 test -f "$NODE_GYP_BIN" || { echo "node-gyp not found at $NODE_GYP_BIN" >&2; exit 1; }
@@ -103,7 +103,7 @@ export npm_config_node_gyp="$NODE_GYP_BIN"
 export npm_config_python=/usr/bin/python3
 export CXXFLAGS=-std=gnu++14
 
-sudo env npm_config_node_gyp="$NODE_GYP_BIN" npm_config_python=/usr/bin/python3 CXXFLAGS=-std=gnu++14 npm install --production
+sudo env npm_config_node_gyp="$NODE_GYP_BIN" npm_config_python=/usr/bin/python3 CXXFLAGS=-std=gnu++14 npm install --production --unsafe-perm
 sudo setcap cap_net_raw+eip "$(command -v node)"
 
 sudo install -d -m 755 /opt/gymnasticon/bin
@@ -123,7 +123,7 @@ For release work or customized Raspberry Pi images, use the WSL/Linux image buil
 
 ## Configuration
 
-Installed systems read `/etc/gymnasticon.json`. Image-based installs can also accept a `gymnasticon.json` file placed at the top level of the macOS-visible `bootfs` partition. On the running Pi, that same partition is mounted at `/boot/firmware` on Bookworm or `/boot` on Buster. When `bootfs/gymnasticon.json` exists it is copied over `/etc/gymnasticon.json` on **every** boot; remove it from `bootfs` if you want to manage `/etc/gymnasticon.json` on the running system. Image roots use a read-only overlay, so edits to `/etc` on the running Pi are lost after a reboot unless the `no_read_only` flag is present on `bootfs`.
+Installed systems read `/etc/gymnasticon.json`. Image-based installs can also accept a `gymnasticon.json` file placed at the top level of the macOS-visible `bootfs` partition. On the running Pi, that same partition is mounted at `/boot/firmware` on Bookworm or `/boot` on Buster. When `bootfs/gymnasticon.json` exists it is copied over `/etc/gymnasticon.json` on **every** boot; remove it from `bootfs` if you want to manage `/etc/gymnasticon.json` on the running system. Image roots use a read-only overlay, so edits to `/etc` on the running Pi are lost after a reboot by default. The `no_read_only` flag on `bootfs` only affects the first-boot overlay decision; after the overlay is active, use `overctl` (for example `sudo overctl -w` or `sudo overctl -r`) to choose the next-boot read-write/read-only mode.
 
 A config file only needs the settings you want to change, for example `{"powerScale": 0.95}`. Anything left out uses the defaults below, and the startup log lists each setting read from the file. Malformed JSON (including a UTF-8 BOM or trailing comma) and invalid value types are reported as warnings, and invalid values fall back to their defaults instead of stopping the service.
 
@@ -162,15 +162,15 @@ Common options:
 | `antAuto` / `antEnabled` | Automatically or explicitly enable ANT+ output (`--ant-auto` / `--ant-enabled`; `--ant-plus` remains supported). |
 | `antHrmEnabled` / `antFeCEnabled` / `antSplitSpeedCadenceEnabled` | Additive ANT+ profiles, all enabled by default: heart-rate monitor, FE-C indoor trainer (telemetry only), and dedicated bike speed/cadence sensors. Set any to `false` in `gymnasticon.json` if you do not want extra sensors advertised. |
 | `powerScale` / `powerOffset` | Calibrate reported wattage. |
-| `powerSmoothing` | Exponential smoothing factor for reported power (`0`–`1`, default `0.8`; higher is smoother/slower, `0` disables smoothing). Zero power always resets the filter immediately. |
+| `powerSmoothing` | Exponential smoothing factor for reported power (`0`–`1`, default `0.8`; higher is smoother/slower, `0` disables smoothing). Values at or above `1` are capped just below `1` so power never freezes at the first sample. Zero power always resets the filter immediately. |
 | `speedFallback` | Optional object (`circumferenceM`, `gearFactor`, `min`, `max`) for the cadence-based speed estimate used when a bike has no native speed, and for the wheel circumference of an enabled external BLE CSC speed sensor. The same values can be passed as `--speed-circumference`, `--speed-gear-factor`, `--speed-min`, and `--speed-max`; explicit flags override the JSON object. |
 | `keiserAddress` / `keiserEquipmentId` | Isolate one Keiser console by MAC address or by the equipment ID printed on the console (0–200). The equipment ID keeps working when the adapter reports no usable address. |
-| `heartRateEnabled` / `heartRateAdapter` | Control heart-rate output and optional external BLE heart-rate scanning. `heartRateEnabled: false` disables heart-rate rebroadcast entirely. |
+| `heartRateEnabled` / `heartRateAdapter` | Control heart-rate output and optional external BLE heart-rate scanning. `heartRateEnabled: false` disables heart-rate rebroadcast entirely. On single-adapter auto setups the BLE Heart Rate service (`0x180d`) and ANT+ HRM channel are exposed only when there is an HR source (console HR from Keiser/FTMS, `heartRateDevice`, `heartRateEnabled: true`, or `heartRateSource: "sensor"`). This avoids Garmin Edge devices classifying the bridge as HR-only; explicitly setting `heartRateEnabled: false` also works as a manual fallback. |
 | `heartRateSource` | `auto` (default: fresh BLE strap/watch reading, then console broadcast), `bike` (console broadcast only), or `sensor` (BLE strap/watch only). |
 | `heartRateDevice` | Optional case-insensitive name filter for the BLE heart-rate strap or watch. Setting it also opts into BLE heart-rate scanning on a single-adapter system. |
 | `speedSensorEnabled` / `speedSensorName` | Opt into an external BLE Cycling Speed and Cadence (CSC `0x1816` / `0x2a5b`) wheel sensor; disabled by default to avoid extra scanning on single-radio Pi Zero systems. The wheel sensor supplies speed when the bike reports none. `speedSensorName` narrows discovery to a matching advertised name on a CSC device. |
 | `cadenceSensorEnabled` / `cadenceSensorName` | Opt into an external BLE CSC crank sensor (same standard service); disabled by default. The sensor supplies cadence when the bike reports none. `cadenceSensorName` narrows discovery to a matching advertised name on a CSC device. |
-| `sensorConnectTimeout` | Initial scan/connect window in seconds for an enabled external BLE sensor (default 8). Failed scans are retried with backoff while the bike stays connected. |
+| `sensorConnectTimeout` | Initial scan/connect window in seconds for an enabled external BLE sensor, including a heart-rate strap/watch (default 8). Failed scans are retried with backoff while the bike stays connected. |
 
 Most users can leave the defaults in place and rely on autodetection.
 
@@ -246,7 +246,7 @@ Gymnasticon detects available Bluetooth adapters and assigns radio roles automat
 - A pause keeps the connection: after `bikeReceiveTimeout` seconds without telemetry the outputs report zero; after `bikeDisconnectTimeout` seconds the bike is treated as lost and Gymnasticon starts reconnecting it. Once the bike is lost, the app or watch stays connected for `serverReconnectGrace` seconds while Gymnasticon rediscovers the bike (so receivers can remain connected for up to the sum of the two timeouts, 120 seconds by default).
 - ANT+ uses a separate USB ANT+ stick and does not consume a Bluetooth adapter.
 
-On single-adapter Pi Zero / Zero W systems, power/cadence/speed output still works, and heart-rate output is enabled when the heart rate comes from the bike console (for example a Keiser broadcast) or a BLE strap/watch. The USB ANT+ stick only broadcasts outputs; Gymnasticon does not receive heart rate from ANT+. External BLE heart-rate scanning is disabled by default on a single adapter to avoid unstable scan/advertise switching; set `heartRateEnabled: true` or configure `heartRateDevice` to force it on.
+On single-adapter Pi Zero / Zero W systems, power/cadence/speed output still works, and heart-rate output is enabled only when the heart rate comes from the bike console (for example a Keiser or FTMS broadcast) or an explicitly configured BLE strap/watch. If no HR source is configured, the BLE Heart Rate service is not advertised on a single adapter, so Garmin Edge and similar devices keep pairing as power/cadence sensors; if you see the bridge offered only as a heart-rate sensor, set `heartRateEnabled: false`. The USB ANT+ stick only broadcasts outputs; Gymnasticon does not receive heart rate from ANT+. External BLE heart-rate scanning is disabled by default on a single adapter to avoid unstable scan/advertise switching; set `heartRateEnabled: true` or configure `heartRateDevice` to force it on.
 
 ## Development
 

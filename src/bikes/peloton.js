@@ -79,6 +79,7 @@ export class PelotonBikeClient extends EventEmitter {
 
     // Let's collect interval handles for cancellation
     this.intervalHandles = new Map();
+    this.serialFailureOperation = null;
     this.nextMetric = 0;
 
     // Track CSC crank metadata so we can generate spec-compliant measurements
@@ -135,7 +136,7 @@ export class PelotonBikeClient extends EventEmitter {
     this.state = 'connected';
 
     // Begin sending polling requests to the Peloton bike
-    this.intervalHandles['poll'] = setInterval(this.pollMetric, POLL_RATE, port);
+    this.intervalHandles.set('poll', setInterval(this.pollMetric, POLL_RATE, port));
     tracelog("Serial Connected");
   }
 
@@ -157,9 +158,10 @@ export class PelotonBikeClient extends EventEmitter {
   }
 
   stopTimers() {
-    if (this.intervalHandles['poll']) {
-      clearInterval(this.intervalHandles['poll']);
-      delete this.intervalHandles['poll'];
+    const poll = this.intervalHandles.get('poll');
+    if (poll !== undefined) {
+      clearInterval(poll);
+      this.intervalHandles.delete('poll');
     }
     this.powerTimeout.cancel();
     this.cadenceTimeout.cancel();
@@ -311,22 +313,37 @@ export class PelotonBikeClient extends EventEmitter {
     if (this.state === 'disconnected' || this.state === 'disconnecting') {
       return;
     }
+    if (this.serialFailureOperation) {
+      return;
+    }
+    const wasConnected = this.state === 'connected';
+    const generation = this.connectionGeneration;
     const address = this.address;
     debuglog(`Peloton serial ${reason}; reconnecting`, error?.message || '');
     const port = this._port;
     this._port = null;
     const parser = this._parser;
     this._parser = null;
+    const attempt = this.connectionAttempt;
     this.connectionAttempt = null;
-    this.state = 'disconnecting';
+    if (attempt) attempt.cancelled = true;
+    this.state = 'disconnected';
     this.stopTimers();
     if (parser) {
       parser.removeListener('data', this.onSerialMessage);
       parser.removeListener('error', this.onSerialError);
     }
-    this.closePort(port).catch(() => {});
-    this.state = 'disconnected';
-    this.emit('disconnect', {address});
+    const closeOperation = port ? this.closePort(port) : Promise.resolve();
+    const operation = closeOperation.catch(() => {}).then(() => {
+      if (this.serialFailureOperation === operation) {
+        this.serialFailureOperation = null;
+      }
+      if (!wasConnected || this.connectionGeneration !== generation || this.state !== 'disconnected') {
+        return;
+      }
+      this.emit('disconnect', {address});
+    });
+    this.serialFailureOperation = operation;
   }
 
   onSerialError(error) {

@@ -140,7 +140,15 @@ export class ScanCoordinator {
     const isNewHolder = !this.holders.has(key);
     this.holders.add(key);
     try {
-      await this.startScanning();
+      const started = await this.startScanning();
+      if (!started) {
+        if (isNewHolder) {
+          this.holders.delete(key);
+        }
+        if (this.holders.size === 0) this.detachScanStopListener();
+        return false;
+      }
+      return true;
     } catch (error) {
       if (isNewHolder) {
         // Roll back: the caller never got a working scan, so it must not keep
@@ -150,7 +158,6 @@ export class ScanCoordinator {
       if (this.holders.size === 0) this.detachScanStopListener();
       throw error;
     }
-    return this.scanning;
   }
 
   /**

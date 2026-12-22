@@ -31,11 +31,15 @@ test('createNameFilter()', t => {
 });
 
 test('createAddressFilter()', t => {
-  t.plan(3);
+  t.plan(6);
   const filter = createAddressFilter('11-11-11-11-11-11');
   t.ok(filter(match), 'true when address matches');
   t.notOk(filter(other), 'false when address does not match');
   t.notOk(filter(empty), 'false when address given but peripheral address is missing');
+  t.doesNotThrow(() => filter({address: 'unknown'}), 'unknown BLE address does not throw inside discover');
+  t.notOk(filter({address: 'unknown'}), 'unknown BLE address does not match');
+  const invalidTarget = createAddressFilter('not-a-mac');
+  t.notOk(invalidTarget(match), 'an invalid configured target matches nothing instead of throwing');
 });
 
 test('scan() stops and returns null on timeout', async (t) => {

@@ -1,5 +1,14 @@
 # Changelog
 
+## [3.5.3] - 2026-12-22
+### Fixed
+- Single-adapter auto setups no longer advertise the BLE Heart Rate service (`0x180d`) or ANT+ HRM channel without an HR source. Keiser/FTMS console HR, `heartRateEnabled: true`, `heartRateDevice`, `heartRateSource: "sensor"`, and dual-adapter auto scanning still expose HR. This prevents Garmin Edge devices from classifying the bridge as HR-only and dropping the power/cadence connection (issue #21); `heartRateEnabled: false` remains a manual override. README/troubleshooting guidance covers BLE-paired Garmin Edge users on Keiser/FTMS and dual-adapter setups.
+- Garmin/Keiser/IC8/Flywheel/FTMS/Peloton and CSC lifecycle fixes: unknown/non-MAC BLE addresses no longer throw; CSC unsubscribes are bounded, separate speed/cadence sensors avoid joining the wrong link, and implausible counter jumps no longer emit fake zero samples; Flywheel/IC8/FTMS/Peloton cancellation, cleanup, idle-rest and serial-failure paths are hardened.
+- BLE/HR race fixes: stale `disconnectPeripheral` cleanup cannot detach a newer link, connection-manager error codes/causes and `connectionRetries: 0` behave correctly, scan acquisition rolls back on cancellation, non-HCI bleno bindings are tolerated, and heart-rate stale-timeout/discovery-timeout races back off cleanly.
+- App radio and ANT+ fixes: adapter roles and noble rebinds wait for in-flight bike connects, mid-ride role changes rebuild the BLE output, failed `recover()` retries with throttling, ANT+ stop/start and lazy stick reopening are serialized, HRM channel enable/disable is synchronized while broadcasting, and power/cadence/accumulated-power encoding is clamped.
+- Config/CLI and wrapper fixes: unset `antEnabled` follows `antAuto`, explicit single `serverAdapter` stays pinned, `defaultBike` rejects recursive `autodetect`, `powerSmoothing: 1` no longer freezes readings, dead connect-timeout code was removed, and `GymnasticonApp` builds helpers from merged config and cleans up health monitoring on failure.
+- Deployment/image fixes: SSH key-only login works without re-enabling passwords, non-`pi` first users get the right profile home/ownership, `gymnasticon-mods.service` no longer hardcodes `pi`, template config includes the documented timeout values, and README install commands include `--unsafe-perm`.
+
 ## [3.5.2] - 2026-12-22
 ### Fixed
 - Recovery and logging paths now run through a logger that actually has `warn()`. Failed BLE advertising at ride start no longer throws and drops the bike, and sensor warnings/timeouts no longer cause an uncaught `TypeError`.

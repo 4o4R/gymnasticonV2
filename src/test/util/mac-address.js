@@ -1,5 +1,5 @@
 import test from '../support/tape.js';
-import {macAddress} from '../../util/mac-address.js';
+import {macAddress, tryMacAddress} from '../../util/mac-address.js';
 
 test('macAddress() accepts valid inputs', t => {
   t.plan(4);
@@ -29,4 +29,14 @@ test('macAddress() rejects invalid inputs', t => {
   for (let [input, message] of cases) {
     t.throws(() => macAddress(input), expected, message);
   }
+});
+
+test('tryMacAddress() returns null instead of throwing for unusable BLE addresses', t => {
+  t.equal(tryMacAddress('AA:BB:CC:DD:EE:FF'), 'aa:bb:cc:dd:ee:ff', 'normalizes valid addresses');
+  t.equal(tryMacAddress('unknown'), null, 'BlueZ unknown address is rejected safely');
+  t.equal(tryMacAddress('00:00:00:00:00:00'), '00:00:00:00:00:00', 'zero MAC remains a valid syntactic MAC');
+  t.equal(tryMacAddress(undefined), null, 'undefined is safe');
+  t.equal(tryMacAddress(null), null, 'null is safe');
+  t.equal(tryMacAddress(''), null, 'empty string is safe');
+  t.end();
 });

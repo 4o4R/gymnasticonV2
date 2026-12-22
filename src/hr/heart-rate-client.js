@@ -81,6 +81,45 @@ export class HeartRateClient extends EventEmitter {
     this.generation = 0;
     this.attempt = null;
     this.setupTimeoutMs = options.setupTimeoutMs || options.connectionTimeout || 10000;
+    this.scanTimeoutMs = Number.isFinite(options.scanTimeoutMs) && options.scanTimeoutMs > 0
+      ? options.scanTimeoutMs
+      : 0;
+    this.scanTimer = null;
+  }
+
+  armScanTimeout() {
+    this.clearScanTimeout();
+    if (!(this.scanTimeoutMs > 0)) {
+      return;
+    }
+    this.scanTimer = setTimeout(() => {
+      this.scanTimer = null;
+      void this.onScanTimeout();
+    }, this.scanTimeoutMs);
+    if (typeof this.scanTimer.unref === 'function') {
+      this.scanTimer.unref();
+    }
+  }
+
+  clearScanTimeout() {
+    if (this.scanTimer) {
+      clearTimeout(this.scanTimer);
+      this.scanTimer = null;
+    }
+  }
+
+  async onScanTimeout() {
+    if (this.stopped || this.connected || this.connecting || !this.isScanning) {
+      return;
+    }
+    const generation = this.generation;
+    console.warn(`HeartRateClient discovery timed out after ${this.scanTimeoutMs}ms`);
+    this.detachDiscoverListener();
+    await this.stopSharedScan();
+    if (this.stopped || this.generation !== generation || this.connected || this.connecting || this.isScanning) {
+      return;
+    }
+    this.emit('discovery-timeout', {timeoutMs: this.scanTimeoutMs});
   }
 
   buildFilter() {
@@ -185,8 +224,12 @@ export class HeartRateClient extends EventEmitter {
     }
     const address = this.peripheral?.address;
     const attempt = this.attempt;
+    const generation = this.generation;
     const finish = () => {
-      if (this.stopped) {
+      if (this.stopped || this.generation !== generation) {
+        return;
+      }
+      if (this.attempt && this.attempt !== attempt) {
         return;
       }
       this.finishPeripheralLoss(address);
@@ -225,6 +268,7 @@ export class HeartRateClient extends EventEmitter {
       return;
     }
     this.stopped = false; // An explicit connect() re-arms a previously stopped client.
+    this.generation += 1;
     this.attachDiscoverListener();
     await this.startSharedScan();
   }
@@ -246,6 +290,7 @@ export class HeartRateClient extends EventEmitter {
         throw error;
       }
       this.isScanning = true;
+      this.armScanTimeout();
     } catch (error) {
       this.detachDiscoverListener();
       await this.releaseScan();
@@ -255,6 +300,7 @@ export class HeartRateClient extends EventEmitter {
   }
 
   async stopSharedScan() {
+    this.clearScanTimeout();
     this.isScanning = false;
     await this.releaseScan();
   }
@@ -274,6 +320,7 @@ export class HeartRateClient extends EventEmitter {
     const attempt = {peripheral, generation: this.generation, characteristic: null};
     this.attempt = attempt;
     this.connecting = true;
+    this.clearScanTimeout();
     this.detachDiscoverListener();
     await this.stopSharedScan();
     if (this.stopped || attempt.generation !== this.generation) {
@@ -430,6 +477,7 @@ export class HeartRateClient extends EventEmitter {
     this.stopped = true;
     this.generation += 1;
     this.detachDiscoverListener();
+    this.clearScanTimeout();
     this.clearStaleTimer();
     const attempt = this.attempt;
     attempt?.cancel?.(new Error('Heart-rate connection stopped'));

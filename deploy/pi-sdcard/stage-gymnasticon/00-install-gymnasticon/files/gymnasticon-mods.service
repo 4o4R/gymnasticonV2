@@ -8,7 +8,7 @@ Before=gymnasticon.service
 # no user-supplied config to copy.
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/sh -c 'if [ ! -f /boot/firmware/gymnasticon.json ] && [ ! -f /boot/gymnasticon.json ]; then echo "gymnasticon-mods: no gymnasticon.json on the boot partition"; exit 0; fi; src=/boot/gymnasticon.json; [ -f /boot/firmware/gymnasticon.json ] && src=/boot/firmware/gymnasticon.json; install -o pi -g pi -m 644 "$src" /etc/gymnasticon.json'
+ExecStart=/bin/sh -c 'if [ ! -f /boot/firmware/gymnasticon.json ] && [ ! -f /boot/gymnasticon.json ]; then echo "gymnasticon-mods: no gymnasticon.json on the boot partition"; exit 0; fi; src=/boot/gymnasticon.json; [ -f /boot/firmware/gymnasticon.json ] && src=/boot/firmware/gymnasticon.json; install -m 644 "$src" /etc/gymnasticon.json'
 
 [Install]
 WantedBy=multi-user.target

@@ -121,7 +121,7 @@ test('PelotonBikeClient connects, polls, disconnects, and clears timers', async 
   await client.disconnect();
   t.equal(client.state, 'disconnected', 'disconnects');
   t.equal(harness.port.closeCalls, 1, 'port closed once');
-  t.notOk(client.intervalHandles.poll, 'polling interval cleared');
+  t.notOk(client.intervalHandles.has('poll'), 'polling interval cleared');
   t.doesNotThrow(() => client.address, 'address getter is safe after disconnect');
   t.end();
 });
@@ -139,7 +139,27 @@ test('PelotonBikeClient can cancel a connect while the serial port is opening', 
   t.match(outcome?.message, /cancelled/, 'connect rejects when cancelled');
   t.equal(harness.port.closeCalls, 1, 'late-open port is closed');
   t.equal(client.state, 'disconnected', 'client ends disconnected');
-  t.notOk(client.intervalHandles.poll, 'no polling interval was left behind');
+  t.notOk(client.intervalHandles.has('poll'), 'no polling interval was left behind');
+  t.end();
+});
+
+test('PelotonBikeClient suppresses disconnect when a serial error aborts an in-progress connect', async t => {
+  const {harness, createClient} = createSerialHarness({openPending: true});
+  const client = createClient();
+  let disconnects = 0;
+  client.on('disconnect', () => { disconnects += 1; });
+  const connecting = client.connect();
+  await Promise.resolve();
+  t.equal(client.state, 'connecting', 'connect is in progress');
+  harness.port.emit('error', new Error('EIO while opening'));
+  t.equal(client.state, 'disconnected', 'failed connect clears the state synchronously');
+  harness.port.finishOpen();
+  const outcome = await connecting.then(() => null, error => error);
+  t.match(outcome?.message, /cancelled/, 'late open after the failure rejects the connect');
+  await new Promise(resolve => setImmediate(resolve));
+  t.equal(disconnects, 0, 'connect failure does not emit a bogus disconnect');
+  t.ok(harness.port.closeCalls >= 1, 'port is released');
+  t.notOk(client.intervalHandles.has('poll'), 'no polling interval is left running');
   t.end();
 });
 
@@ -153,7 +173,7 @@ test('PelotonBikeClient routes serial errors and closes instead of crashing', as
   await new Promise(resolve => setImmediate(resolve));
   t.equal(client.state, 'disconnected', 'client disconnects after a serial error');
   t.equal(disconnects, 1, 'disconnect emitted once');
-  t.notOk(client.intervalHandles.poll, 'polling stopped');
+  t.notOk(client.intervalHandles.has('poll'), 'polling stopped');
   t.end();
 });
 
@@ -166,7 +186,8 @@ test('PelotonBikeClient write failures do not leave an unhandled serial error', 
 
   t.doesNotThrow(() => client.pollMetric(harness.port), 'a failed write is handled');
   t.equal(client.state, 'disconnected', 'write failure tears down the link');
-  t.equal(disconnects, 1, 'one disconnect is emitted');
+  await new Promise(resolve => setImmediate(resolve));
+  t.equal(disconnects, 1, 'one disconnect is emitted after the port closes');
   t.doesNotThrow(() => harness.port.emit('error', new Error('late serial write error')),
     'a late error event from the closing port is absorbed instead of crashing');
   t.end();
@@ -252,7 +273,7 @@ test('PelotonBikeClient late cancelled open does not flip a newer connection to 
   t.equal(portA.closeCalls, 1, 'late-opened cancelled port is closed');
   t.equal(portB.isOpen, true, 'newer port stays open');
   t.equal(client.state, 'connected', 'late cancelled open does not flip the newer connection');
-  t.ok(client.intervalHandles.poll, 'newer polling remains active');
+  t.ok(client.intervalHandles.has('poll'), 'newer polling remains active');
   t.doesNotThrow(() => {
     harness.parser.emit('data', CADENCE_FRAME);
   }, 'newer parser still receives frames');

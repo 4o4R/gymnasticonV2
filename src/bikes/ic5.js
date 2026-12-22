@@ -1,12 +1,11 @@
 import {createAddressFilter} from '../util/ble-scan.js';
-import {macAddress} from '../util/mac-address.js';
 import {Ic4BikeClient} from './ic4.js'; // Reuse the established IC4 FTMS implementation for LifeFitness IC5 bikes.
 
 // Known advertisement name patterns observed on LifeFitness IC5 consoles.
 // A bare "Life Fitness" prefix is too broad (it also matches treadmills and
 // other gym equipment), so require an IC5 or bike-specific token alongside it.
 const IC5_PATTERNS = [
-  /ic5/i,
+  /\bic5\b/i,
   /life\s*fitness.*\b(?:ic5|indoor\s*bike|bike)\b/i,
   /\b(?:indoor\s*bike|bike)\b.*life\s*fitness/i,
 ];
@@ -30,7 +29,7 @@ export class Ic5BikeClient extends Ic4BikeClient { // LifeFitness IC5 shares the
     const filter = typeof options.filter === 'function'
       ? options.filter
       : address
-        ? createAddressFilter(macAddress(address))
+        ? createAddressFilter(address)
         : matchesIc5Name;
     super(noble, filter, options); // Reuse the IC4 flow with the IC5 name/address filter.
   }

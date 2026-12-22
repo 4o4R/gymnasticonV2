@@ -5,7 +5,7 @@ import {execFile} from 'child_process';
 const execFileAsync = util.promisify(execFile);
 const HCITOOL_TIMEOUT_MS = 3000;
 import {scan} from '../util/ble-scan.js';
-import {macAddress} from '../util/mac-address.js';
+import {tryMacAddress} from '../util/mac-address.js';
 import {createDropoutFilter} from '../util/dropout-filter.js';
 import {CONNECT_TIMEOUT_MS, connectWithTimeout, disconnectPeripheral} from '../util/noble-wrapper.js';
 
@@ -60,6 +60,10 @@ export class FlywheelBikeClient extends EventEmitter {
     // Autodetect already matched a peripheral; reuse it instead of scanning again.
     this.preDiscoveredPeripheral = options.peripheral || null;
     this.connectionAttempt = null;
+    this.peripheral = null;
+    this.tx = null;
+    this.rx = null;
+    this.emitDisconnectEvent = undefined;
     this.onReceive = this.onReceive.bind(this);
     this.onDisconnect = this.onDisconnect.bind(this);
   }
@@ -72,48 +76,61 @@ export class FlywheelBikeClient extends EventEmitter {
       throw new Error('Already connected');
     }
 
-    this.fixPowerDropout = createDropoutFilter();
-
     const attempt = new EventEmitter();
     attempt.cancelled = false;
     this.connectionAttempt = attempt;
+    this.state = 'connecting';
+    const cancelled = new Promise((_resolve, reject) => {
+      attempt.once('cancel', () => reject(new Error('Flywheel connection cancelled')));
+    });
+    cancelled.catch(() => {});
+    try {
+      await Promise.race([this.establish(attempt), cancelled]);
+    } catch (error) {
+      await this.cleanupFailedConnect();
+      throw error;
+    }
+  }
+
+  throwIfCancelled(attempt) {
+    if (attempt.cancelled || this.connectionAttempt !== attempt) {
+      throw new Error('Flywheel connection cancelled');
+    }
+  }
+
+  async establish(attempt) {
+    this.fixPowerDropout = createDropoutFilter();
     const scanOptions = {
       allowDuplicates: false,
       active: true,
       cancellation: attempt,
     };
-
-    this.state = 'connecting';
     const preDiscovered = this.preDiscoveredPeripheral;
     this.preDiscoveredPeripheral = null;
     const peripheral = preDiscovered && this.filter(preDiscovered)
       ? preDiscovered
       : await scan(this.noble, [UART_SERVICE_UUID], this.filter, scanOptions);
-    if (this.connectionAttempt !== attempt) throw new Error('Flywheel connection cancelled');
-    this.peripheral = peripheral;
-
-    if (!this.peripheral) {
-      this.state = 'disconnected';
+    this.throwIfCancelled(attempt);
+    if (!peripheral) {
       throw new Error('Unable to find Flywheel bike');
     }
+    this.peripheral = peripheral;
 
     // Teaching note: noble's connectAsync is util.promisify(connect) and
     // connect() only accepts a callback, so the LE connection parameters could
     // never be handed to noble — passing them made the completion throw
     // "callback is not a function". Connect with a bounded wait instead and let
     // updateConnectionParameters() (below) push the LE parameters.
-    await connectWithTimeout(this.peripheral, this.connectTimeoutMs);
-    if (this.connectionAttempt !== attempt) {
-      if (this.peripheral !== peripheral) await disconnectPeripheral(peripheral);
-      throw new Error('Flywheel connection cancelled');
-    }
+    await connectWithTimeout(peripheral, this.connectTimeoutMs);
+    this.throwIfCancelled(attempt);
+    peripheral.on('disconnect', this.onDisconnect);
     try {
       // The Nordic UART firmware expects the central to acknowledge its desired
       // connection parameters. BlueZ sometimes ignores this, which causes the
       // bike to hang up after ~30 seconds. Running `hcitool lecup` immediately
       // after the connection cements the timing so the link stays alive on Pi Zero.
       await updateConnectionParameters(
-        this.peripheral,
+        peripheral,
         LE_MIN_INTERVAL,
         LE_MAX_INTERVAL,
         LE_LATENCY,
@@ -128,12 +145,12 @@ export class FlywheelBikeClient extends EventEmitter {
         console.warn(message);
       }
     }
-    this.peripheral.on('disconnect', this.onDisconnect);
+    this.throwIfCancelled(attempt);
 
     // discover services/characteristics
-    const {characteristics} = await this.peripheral.discoverSomeServicesAndCharacteristicsAsync(
+    const {characteristics} = await peripheral.discoverSomeServicesAndCharacteristicsAsync(
       [UART_SERVICE_UUID], [UART_TX_UUID, UART_RX_UUID]);
-    if (this.connectionAttempt !== attempt) throw new Error('Flywheel connection cancelled');
+    this.throwIfCancelled(attempt);
     // Do not rely on the order noble returns handles: UART TX is the notify
     // (bike -> client) characteristic and UART RX is the write (client -> bike) one.
     const discovered = Array.isArray(characteristics) ? characteristics : [];
@@ -148,18 +165,65 @@ export class FlywheelBikeClient extends EventEmitter {
     this.rx = rx;
 
     // subscribe to receive data
-    this.tx.on('read', this.onReceive);
-    await this.tx.subscribeAsync();
-    if (this.connectionAttempt !== attempt) throw new Error('Flywheel connection cancelled');
+    tx.on('read', this.onReceive);
+    await tx.subscribeAsync();
+    this.throwIfCancelled(attempt);
 
     this.state = 'connected';
+  }
+
+  async cleanupFailedConnect() {
+    const peripheral = this.peripheral;
+    this.connectionAttempt = null;
+    this.emitDisconnectEvent = undefined;
+    if (this.tx) {
+      this.tx.off?.('read', this.onReceive);
+      this.tx = null;
+    }
+    this.rx = null;
+    if (peripheral) {
+      peripheral.off?.('disconnect', this.onDisconnect);
+      if (this.peripheral === peripheral) {
+        this.peripheral = null;
+      }
+      try {
+        await disconnectPeripheral(peripheral);
+      } catch (err) {
+        debuglog('error releasing Flywheel bike after failed connect', err);
+      }
+    }
+    this.fixPowerDropout = null;
+    this.state = 'disconnected';
+  }
+
+  teardownConnection(emitEvent) {
+    const peripheral = this.peripheral;
+    let address;
+    if (peripheral) {
+      peripheral.off?.('disconnect', this.onDisconnect);
+      address = peripheral.address;
+    }
+    this.peripheral = null;
+    if (this.tx) {
+      this.tx.off?.('read', this.onReceive);
+      this.tx = null;
+    }
+    this.rx = null;
+    this.fixPowerDropout = null;
+    this.state = 'disconnected';
+    if (emitEvent) {
+      this.emit('disconnect', {address});
+    }
   }
   /**
    * Get the bike's MAC address.
    * @returns {string} mac address
    */
   get address() {
-    return this.peripheral ? macAddress(this.peripheral.address) : undefined;
+    if (!this.peripheral) {
+      return undefined;
+    }
+    return tryMacAddress(this.peripheral.address) ?? this.peripheral.address;
   }
 
   /**
@@ -211,24 +275,29 @@ export class FlywheelBikeClient extends EventEmitter {
   async disconnect() {
     const attempt = this.connectionAttempt;
     this.connectionAttempt = null;
-    if (attempt) {
+    if (attempt && !attempt.cancelled) {
       attempt.cancelled = true;
       attempt.emit('cancel');
     }
-    if (this.state === 'disconnected' || !this.peripheral) {
-      this.state = 'disconnected';
+    const peripheral = this.peripheral;
+    if (!peripheral) {
+      this.teardownConnection(false);
       return;
     }
-    const disconnectingPeripheral = this.peripheral;
+    const hadActiveState = this.state !== 'disconnected';
+    this.emitDisconnectEvent = hadActiveState;
     this.state = 'disconnecting';
     try {
-      await disconnectPeripheral(disconnectingPeripheral);
+      await disconnectPeripheral(peripheral);
     } catch (err) {
       debuglog('error disconnecting from Flywheel bike', err);
-    } finally {
-      if (this.state !== 'disconnected') {
-        this.onDisconnect();
-      }
+    }
+    const alreadyTornDown = this.peripheral !== peripheral;
+    const shouldEmit = this.emitDisconnectEvent;
+    this.emitDisconnectEvent = undefined;
+    this.teardownConnection(false);
+    if (!alreadyTornDown && shouldEmit) {
+      this.emit('disconnect', {address: peripheral.address});
     }
   }
 
@@ -238,25 +307,23 @@ export class FlywheelBikeClient extends EventEmitter {
    * @private
    */
   onDisconnect() {
+    const attempt = this.connectionAttempt;
     this.connectionAttempt = null;
-    if (this.state === 'disconnected') {
+    if (attempt && !attempt.cancelled) {
+      attempt.cancelled = true;
+      attempt.emit('cancel');
+    }
+    if (this.state === 'disconnected' && !this.peripheral) {
       return;
     }
-    this.state = 'disconnected';
-    let address;
-    if (this.peripheral) {
-      this.peripheral.off('disconnect', this.onDisconnect);
-      address = this.peripheral.address;
-      this.peripheral = null;
+    const hadActiveState = this.state !== 'disconnected';
+    const emitEvent = this.emitDisconnectEvent !== false;
+    this.emitDisconnectEvent = undefined;
+    const address = this.peripheral?.address;
+    this.teardownConnection(false);
+    if (hadActiveState && emitEvent) {
+      this.emit('disconnect', {address});
     }
-
-    /**
-     * Disconnect event.
-     * @event BikeClient#disconnect
-     * @type {object}
-     * @property {string} address - mac address
-     */
-    this.emit('disconnect', {address});
   }
 }
 

@@ -2,6 +2,7 @@ import {EventEmitter} from 'events';
 
 import test from '../support/tape.js';
 import {Ic8BikeClient} from '../../bikes/ic8.js';
+import {createBikeClient} from '../../bikes/index.js';
 import {Ewma} from '../../util/power-estimator.js';
 
 /**
@@ -118,6 +119,26 @@ test('slow CSC pedaling gets two crank periods before being treated as stopped',
   client.onCscData(latest);
   t.equal(client.state.rpm, 0, 'two full crank periods of inactivity establish a stop');
   t.equal(client.state.watts, 0, 'stationary power drops immediately when inactivity is established');
+  t.end();
+});
+
+test('IC8 crank inactivity clears the baseline so a late stale timestamp cannot report phantom cadence', t => {
+  let now = 0;
+  const client = new Ic8BikeClient({noble: {}, now: () => now});
+  client.onCscData(crankPacket({crankRevolutions: 100, crankTimestamp: 1024}));
+  client.onCscData(crankPacket({crankRevolutions: 101, crankTimestamp: 2048}));
+  t.equal(client.state.rpm, 60, 'petalling starts at 60 rpm');
+  now = 70000;
+  client.publish();
+  t.equal(client.state.rpm, 0, 'long inactivity zeroes cadence');
+  t.equal(client.lastCrank, undefined, 'crank baseline is cleared after inactivity');
+  t.equal(client.crankIntervalMs, 0, 'crank interval is cleared after inactivity');
+  now = 70100;
+  client.onCscData(crankPacket({crankRevolutions: 102, crankTimestamp: 3072}));
+  t.equal(client.state.rpm, 0, 'the first post-pause sample is a new baseline, not phantom cadence');
+  now = 71100;
+  client.onCscData(crankPacket({crankRevolutions: 103, crankTimestamp: 4096}));
+  t.equal(client.state.rpm, 60, 'normal cadence resumes from the new baseline');
   t.end();
 });
 
@@ -527,7 +548,7 @@ function createBleHarness({
 } = {}) {
   const noble = new EventEmitter();
   noble.state = 'poweredOn';
-  const harness = {noble, scannedUuids: undefined, disconnectCalls: 0};
+  const harness = {noble, scannedUuids: undefined, discoveredServices: undefined, disconnectCalls: 0};
   noble.startScanningAsync = async (uuids) => { harness.scannedUuids = uuids; };
   noble.stopScanningAsync = async () => {};
   noble.stopScanning = () => {};
@@ -557,7 +578,8 @@ function createBleHarness({
     peripheral.state = 'disconnected';
     peripheral.emit('disconnect');
   };
-  peripheral.discoverSomeServicesAndCharacteristicsAsync = () => {
+  peripheral.discoverSomeServicesAndCharacteristicsAsync = (services) => {
+    harness.discoveredServices = services;
     if (discoverHangs) return new Promise(() => {});
     if (discoverFails) return Promise.reject(new Error('GATT discovery failed'));
     return Promise.resolve({characteristics});
@@ -566,6 +588,46 @@ function createBleHarness({
   setTimeout(() => noble.emit('discover', peripheral), 0);
   return Object.assign(harness, {peripheral, characteristics}, handles);
 }
+
+test('IC8 fixed-mode scan accepts name-only adverts and discovers vendor fff2 under fff0', async t => {
+  const harness = createBleHarness({resistance: true});
+  const client = new Ic8BikeClient({
+    noble: harness.noble,
+    log: silentLog,
+    config: {wheelCircumferenceM: 2.4},
+  });
+  await client.connect();
+  t.equal(harness.scannedUuids, null, 'fixed mode does not filter out name-only IC8/C6 advertisers');
+  t.equal(harness.peripheral.advertisement.localName, 'IC8', 'name-only advert matched the scan filter');
+  t.ok(harness.discoveredServices.includes('fff0'), 'vendor fff0 service is included in GATT discovery');
+  t.equal(harness.resistance.subscribed, true, 'fff2 resistance characteristic is found and subscribed');
+  t.equal(client.address, 'aa:bb:cc:dd:ee:ff', 'address getter reports the connected peripheral');
+  await client.disconnect();
+  t.end();
+});
+
+test('IC8 factory forwards speedFallback.circumferenceM into wheel speed estimation', t => {
+  const client = createBikeClient({bike: 'ic8', speedFallback: {circumferenceM: 2.4}}, {state: 'poweredOn'});
+  t.equal(client.config.wheelCircumferenceM, 2.4, 'configured wheel circumference reaches the IC8 client');
+  t.end();
+});
+
+test('IC8 cancellation during a delayed subscribe detaches characters before adding listeners', async t => {
+  const harness = createBleHarness({csc: true, ftms: true});
+  let releaseSubscribe;
+  harness.csc.subscribeAsync = () => new Promise(resolve => { releaseSubscribe = resolve; });
+  const client = new Ic8BikeClient({noble: harness.noble, log: silentLog});
+  const pending = client.connect();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const disconnecting = client.disconnect();
+  releaseSubscribe();
+  const result = await pending.then(() => 'resolved', error => error.message);
+  await disconnecting;
+  t.match(result, /cancelled/, 'late subscribe completion cannot revive the connection');
+  t.equal(harness.csc.listenerCount('data'), 0, 'no data listener is attached after cancellation');
+  t.equal(client.device, null, 'device reference is cleared');
+  t.end();
+});
 
 test('IC8 address pinning scans without service filters and rejects other addresses', async t => {
   const harness = createBleHarness();

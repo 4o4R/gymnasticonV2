@@ -5,6 +5,7 @@ import {join} from 'path';
 import test from '../support/tape.js';
 import sinon from '../support/sinon.js';
 import {App, resolveBikeConnectTimeoutSeconds, resolveServerAdapters} from '../../app/app.js';
+import {GymnasticonApp} from '../../app/gymnasticon-app.js';
 import {options as cliOptions} from '../../app/cli-options.js';
 import {resolveAntOptions} from '../../app/ant-options.js';
 import {DEFAULT_NAME as DEFAULT_SERVER_NAME} from '../../servers/ble/index.js';
@@ -112,6 +113,118 @@ test('App defaults use the GymnasticonV2 BLE advertisement name', (t) => {
     destroyTestApp(app);
   }
 
+  t.end();
+});
+
+test('GymnasticonApp start builds helpers from merged config values', async t => {
+  const originalStart = App.prototype.start;
+  const originalLog = console.log;
+  let captured = null;
+  App.prototype.start = async function() {
+    captured = this;
+  };
+  console.log = () => {};
+  const noble = Object.assign(new EventEmitter(), {state: 'poweredOn'});
+  const configManager = {
+    configPath: '/tmp/gymnasticon-test.json',
+    source: 'file',
+    invalidKeys: {},
+    filledFromDefaults: [],
+    load: async () => ({
+      powerSmoothing: 0.4,
+      healthCheckInterval: 1234,
+      connectionTimeout: 4321,
+      connectionRetries: 2,
+      antEnabled: false,
+      heartRateEnabled: false,
+    }),
+  };
+  let wrapper;
+  try {
+    wrapper = new GymnasticonApp({noble, configManager});
+    t.equal(wrapper.metricsProcessor, null, 'helpers are deferred until start');
+    await wrapper.start();
+    t.ok(captured, 'App started');
+    t.equal(captured.metricsProcessor, wrapper.metricsProcessor, 'App uses the wrapper metrics processor');
+    t.equal(wrapper.metricsProcessor.powerSmoother.smoothingFactor, 0.4, 'powerSmoothing from config applied');
+    t.equal(captured.healthMonitor, wrapper.healthMonitor, 'App uses the wrapper health monitor');
+    t.equal(wrapper.healthMonitor.checkInterval, 1234, 'healthCheckInterval from config applied');
+    t.equal(captured.connectionManager, wrapper.connectionManager, 'App uses the wrapper connection manager');
+    t.equal(wrapper.connectionManager.connectionTimeout, 4321, 'connectionTimeout from config applied');
+    t.equal(wrapper.connectionManager.maxRetries, 2, 'connectionRetries from config applied');
+  } finally {
+    if (captured) {
+      process.removeListener('unhandledRejection', captured.rejectionHandler);
+      process.removeListener('uncaughtException', captured.errorHandler);
+    }
+    wrapper?.healthMonitor?.stop();
+    App.prototype.start = originalStart;
+    console.log = originalLog;
+  }
+  t.end();
+});
+
+test('GymnasticonApp preserves injected helpers and stops health monitoring on startup failure', async t => {
+  const originalStart = App.prototype.start;
+  const originalLog = console.log;
+  App.prototype.start = async () => {
+    throw new Error('startup failed');
+  };
+  console.log = () => {};
+  const noble = Object.assign(new EventEmitter(), {state: 'poweredOn'});
+  const metricsProcessor = {reset() {}, process() { return {power: 0}; }};
+  const connectionManager = {connect() {}};
+  let healthStops = 0;
+  const healthMonitor = {on() {}, stop() { healthStops += 1; }};
+  const configManager = {
+    configPath: '/tmp/gymnasticon-test.json',
+    source: 'file',
+    invalidKeys: {},
+    filledFromDefaults: [],
+    load: async () => ({powerSmoothing: 0.2, antEnabled: false, heartRateEnabled: false}),
+  };
+  let wrapper;
+  try {
+    wrapper = new GymnasticonApp({noble, configManager, metricsProcessor, healthMonitor, connectionManager});
+    let failure;
+    await wrapper.start().catch(error => { failure = error; });
+    t.match(failure?.message, /startup failed/, 'startup failure surfaces');
+    t.equal(wrapper.metricsProcessor, metricsProcessor, 'injected metrics processor preserved');
+    t.equal(wrapper.healthMonitor, healthMonitor, 'injected health monitor preserved');
+    t.equal(wrapper.connectionManager, connectionManager, 'injected connection manager preserved');
+    t.equal(healthStops, 1, 'health monitoring is stopped when App.start fails');
+  } finally {
+    if (wrapper?.app) {
+      process.removeListener('unhandledRejection', wrapper.app.rejectionHandler);
+      process.removeListener('uncaughtException', wrapper.app.errorHandler);
+    }
+    App.prototype.start = originalStart;
+    console.log = originalLog;
+  }
+  t.end();
+});
+
+test('GymnasticonApp stop always stops health monitoring and preserves the first error', async t => {
+  const originalLog = console.log;
+  console.log = () => {};
+  try {
+    const wrapper = new GymnasticonApp({configManager: {configPath: '/tmp/gymnasticon-test.json'}});
+    wrapper.app = {stop: async () => { throw new Error('app stop failed'); }};
+    let stops = 0;
+    wrapper.healthMonitor = {stop: async () => { stops += 1; throw new Error('monitor stop failed'); }};
+    let failure;
+    await wrapper.stop().catch(error => { failure = error; });
+    t.match(failure?.message, /app stop failed/, 'first shutdown error is preserved');
+    t.equal(stops, 1, 'health monitor still stopped after App.stop fails');
+
+    wrapper.app = {stop: async () => {}};
+    wrapper.healthMonitor = {stop: async () => { throw new Error('monitor stop failed'); }};
+    failure = null;
+    await wrapper.stop().catch(error => { failure = error; });
+    t.match(failure?.message, /monitor stop failed/, 'health monitor shutdown error surfaces when App.stop succeeds');
+  } finally {
+    console.log = originalLog;
+  }
   t.end();
 });
 
@@ -476,6 +589,129 @@ test('App.startAnt() treats ANT+ as USB transport independent from BLE adapter a
   t.end();
 });
 
+test('App.stopAnt() clears server intent and ignores late stick startup', (t) => {
+  const app = createTestApp();
+  let starts = 0;
+  let stops = 0;
+  let opens = 0;
+  app.antEnabled = true;
+  app.logger = {log() {}, warn() {}, error() {}};
+  app.antServer = {
+    isRunning: false,
+    start: () => { starts += 1; },
+    stop: () => { stops += 1; },
+  };
+  app.antStick = {
+    is_present: () => true,
+    open: () => { opens += 1; return true; },
+    on() {},
+    close() { return Promise.resolve(); },
+  };
+  try {
+    app.startAnt();
+    t.equal(opens, 1, 'stick opened');
+    t.equal(app.antStartPending, true, 'startup is pending');
+    app.stopAnt();
+    t.equal(stops, 1, 'server stop called to clear its wanted state');
+    t.equal(app.antStartPending, false, 'pending startup cleared');
+    app.onAntStickStartup();
+    t.equal(starts, 0, 'late startup from a stopped stick does not broadcast');
+  } finally {
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.startAnt() waits for a prior stick close before reopening', async t => {
+  const app = createTestApp();
+  let starts = 0;
+  let stops = 0;
+  let opens = 0;
+  let closes = 0;
+  let releaseClose;
+  app.antEnabled = true;
+  app.logger = {log() {}, warn() {}, error() {}};
+  app.antServer = {
+    isRunning: false,
+    start: () => { starts += 1; },
+    stop: () => { stops += 1; },
+  };
+  app.antStick = {
+    is_present: () => true,
+    open: () => { opens += 1; return true; },
+    on() {},
+    close() {
+      closes += 1;
+      if (closes === 1) {
+        return new Promise(resolve => { releaseClose = resolve; });
+      }
+      return Promise.resolve();
+    },
+  };
+  try {
+    app.startAnt();
+    t.equal(opens, 1, 'first open starts');
+    app.stopAnt();
+    t.equal(closes, 1, 'first close pending');
+    app.startAnt();
+    t.equal(opens, 1, 'reopen waits for the previous close to finish');
+    releaseClose();
+    await new Promise(resolve => setImmediate(resolve));
+    t.equal(opens, 2, 'queued open runs after close releases the device');
+    t.equal(app.antStartPending, true, 'new open awaits its startup event');
+    t.equal(starts, 0, 'broadcast still waits for startup');
+    app.onAntStickStartup();
+    t.equal(starts, 1, 'startup starts the server');
+    t.equal(stops, 1, 'server was not stopped on successful restart');
+  } finally {
+    app.antEnabled = false;
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.stopAnt() cancels a start queued behind a pending stick close', async t => {
+  const app = createTestApp();
+  let opens = 0;
+  let stops = 0;
+  let releaseClose;
+  app.antEnabled = true;
+  app.logger = {log() {}, warn() {}, error() {}};
+  app.antServer = {
+    isRunning: false,
+    start() {},
+    stop: () => { stops += 1; },
+  };
+  app.antStick = {
+    is_present: () => true,
+    open: () => { opens += 1; return true; },
+    on() {},
+    close() {
+      return new Promise(resolve => { releaseClose = resolve; });
+    },
+  };
+  try {
+    app.startAnt();
+    t.equal(opens, 1, 'first open succeeds');
+    app.stopAnt();
+    t.equal(stops, 1, 'first stop begins close');
+    app.startAnt();
+    t.equal(opens, 1, 'reopen is queued behind close');
+    app.stopAnt();
+    t.equal(stops, 2, 'second stop cancels the queued start');
+    releaseClose();
+    await new Promise(resolve => setImmediate(resolve));
+    t.equal(opens, 1, 'cancelled start does not reopen the stick');
+    t.equal(app.antStartPending, false, 'no pending startup remains');
+  } finally {
+    app.antEnabled = false;
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
 test('App.logRadioMap() reports bike/advertise/hr/ant assignments in one line', (t) => {
   const app = createTestApp();
   const logs = [];
@@ -571,6 +807,18 @@ test('resolveServerAdapters mirrors to bike radio only on multi-role-capable boa
   }, { capable: true });
 
   t.deepEqual(adapters, ['hci1', 'hci0'], 'adds bike adapter mirror only when hardware is whitelisted');
+  t.end();
+});
+
+test('resolveServerAdapters keeps an explicitly pinned single server adapter without mirroring', t => {
+  const adapters = resolveServerAdapters({
+    bikeAdapter: 'hci0',
+    serverAdapter: 'hci1',
+    serverAdapterExplicit: true,
+    bleMultiOutput: true,
+    detectedAdapters: ['hci0', 'hci1'],
+  }, { capable: true });
+  t.deepEqual(adapters, ['hci1'], 'explicit --server-adapter advertises only on that adapter');
   t.end();
 });
 
@@ -1247,23 +1495,138 @@ test('App.ensureServerStarted() coalesces concurrent starts into one attempt', a
 
 test('App enables heart-rate output independently from external sensor scanning', (t) => {
   const singleAuto = createTestApp({heartRateEnabled: undefined, multiAdapter: false});
+  const singleExplicit = createTestApp({heartRateEnabled: true, multiAdapter: false});
+  const singleKeiser = createTestApp({bike: 'keiser', heartRateEnabled: undefined, multiAdapter: false});
+  const singleFtms = createTestApp({bike: 'ftms', heartRateEnabled: undefined, multiAdapter: false});
   const disabled = createTestApp({heartRateEnabled: false, multiAdapter: false});
   const bikeSource = createTestApp({heartRateEnabled: true, multiAdapter: true, heartRateSource: 'bike'});
   const sensorSource = createTestApp({multiAdapter: false, heartRateSource: 'sensor'});
+  const dualAuto = createTestApp({heartRateEnabled: undefined, multiAdapter: true});
   try {
-    t.equal(singleAuto.heartRateOutputEnabled, true, 'auto output is enabled even on one adapter');
+    t.equal(singleAuto.heartRateOutputEnabled, false, 'single-adapter auto hides HR without an HR source');
     t.equal(singleAuto.heartRateAutoPreference, false, 'single-adapter auto mode does not scan for BLE HR');
     t.equal(singleAuto.hrClient, null, 'no external HR client without a second adapter');
+    t.equal(singleExplicit.heartRateOutputEnabled, true, 'explicit heartRateEnabled keeps output on one adapter');
+    t.equal(singleKeiser.heartRateOutputEnabled, true, 'Keiser console HR exposes the service on one adapter');
+    t.equal(singleFtms.heartRateOutputEnabled, true, 'FTMS console HR exposes the service on one adapter');
     t.equal(disabled.heartRateOutputEnabled, false, 'heartRateEnabled false disables output');
     t.equal(disabled.hrClient, null, 'disabled HR has no client');
     t.equal(bikeSource.heartRateOutputEnabled, true, 'bike source keeps HR output enabled');
     t.equal(bikeSource.hrClient, null, 'bike source does not scan for BLE HR');
     t.ok(sensorSource.hrClient, 'sensor source opts into BLE HR scanning on one adapter');
+    t.equal(dualAuto.heartRateOutputEnabled, true, 'dual-adapter auto keeps HR scanning/output enabled');
+    t.ok(dualAuto.hrClient, 'dual-adapter auto creates the external HR client');
   } finally {
     destroyTestApp(singleAuto);
+    destroyTestApp(singleExplicit);
+    destroyTestApp(singleKeiser);
+    destroyTestApp(singleFtms);
     destroyTestApp(disabled);
     destroyTestApp(bikeSource);
     destroyTestApp(sensorSource);
+    destroyTestApp(dualAuto);
+  }
+  t.end();
+});
+
+test('App constructor resolves antEnabled from antAuto and syncs HRM with HR output', async (t) => {
+  const create = (overrides) => new App({
+    noble: Object.assign(new EventEmitter(), {state: 'poweredOn'}),
+    bike: 'bot',
+    antAuto: true,
+    heartRateEnabled: false,
+    multiAdapter: false,
+    healthMonitor: {on() {}, stop() {}},
+    bleMultiOutput: false,
+    serverAdapters: ['hci0'],
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
+    ...overrides,
+  });
+  const auto = create({antEnabled: undefined});
+  const explicitOff = create({antEnabled: false});
+  try {
+    t.equal(auto.antEnabled, true, 'unset antEnabled falls back to antAuto');
+    t.ok(auto.antServer, 'ANT server created in auto mode');
+    t.equal(auto.antServer.hrmEnabled, false, 'HRM starts disabled when HR output is disabled');
+    t.equal(auto.antServer.hrmInterval, null, 'no HRM broadcast timer');
+    t.equal(explicitOff.antEnabled, false, 'explicit antEnabled false wins over antAuto');
+    t.equal(explicitOff.antServer, null, 'no ANT server when explicitly disabled');
+  } finally {
+    await auto.stop().catch(() => {});
+    await explicitOff.stop().catch(() => {});
+    destroyTestApp(auto);
+    destroyTestApp(explicitOff);
+  }
+  t.end();
+});
+
+test('App updates heart-rate output and queues a BLE rebuild when bike HR support changes', (t) => {
+  const app = createTestApp({bike: 'autodetect', heartRateEnabled: undefined, multiAdapter: false});
+  const antCalls = [];
+  app.antServer = {setHrmEnabled(value) { antCalls.push(value); }};
+  app.server = {entries: [{server: {}}]};
+  app.logger = {log() {}, warn() {}, error() {}};
+  try {
+    t.equal(app.heartRateOutputEnabled, false, 'single-adapter autodetect starts without HR output');
+    app.bike = {label: 'keiser', supportsHeartRate: true};
+    app.updateHeartRateOutputForBike();
+    t.equal(app.heartRateOutputEnabled, true, 'Keiser connection enables HR output');
+    t.deepEqual(antCalls, [true], 'ANT HRM channel enabled');
+    t.equal(app.pendingServerRebuild, true, 'BLE output rebuild queued to expose 0x180D');
+
+    app.pendingServerRebuild = false;
+    app.server.entries[0].server.hrService = {};
+    app.bike = {label: 'ic4', supportsHeartRate: false};
+    app.updateHeartRateOutputForBike();
+    t.equal(app.heartRateOutputEnabled, false, 'non-HR bike disables HR output');
+    t.deepEqual(antCalls, [true, false], 'ANT HRM channel disabled');
+    t.equal(app.pendingServerRebuild, true, 'BLE output rebuild queued to remove 0x180D');
+  } finally {
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App defers HR discovery retries after HeartRateClient discovery-timeout', async t => {
+  class FakeHeartRateClient extends EventEmitter {
+    constructor() {
+      super();
+      this.connected = false;
+      this.connecting = false;
+      this.isScanning = false;
+    }
+    async connect() {}
+    async disconnect() {}
+  }
+  const app = createTestApp({
+    heartRateSource: 'sensor',
+    multiAdapter: false,
+    HeartRateClient: FakeHeartRateClient,
+    detectAdapters: () => ({adapters: []}),
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  let attempts = 0;
+  app.connectHeartRateSensor = async () => { attempts += 1; };
+  try {
+    const client = app.hrClient;
+    t.ok(client, 'explicit sensor source creates a client on one adapter');
+    app.bikeConnected = true;
+    app.serverStarted = true;
+    app.server = {entries: []};
+    client.emit('discovery-timeout');
+    t.ok(app.hrRetryAt > Date.now(), 'retry is scheduled in the future');
+    t.equal(app.hrRetryDelayMs, 10000, 'retry delay backs off exponentially');
+
+    await app.maintainConnections();
+    t.equal(attempts, 0, 'maintenance does not retry before the backoff expires');
+    app.hrRetryAt = 0;
+    await app.maintainConnections();
+    t.equal(attempts, 1, 'maintenance retries once the backoff expires');
+  } finally {
+    app.bikeConnected = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
   }
   t.end();
 });
@@ -1272,7 +1635,7 @@ test('App merges console and BLE heart rate according to heartRateSource', (t) =
   let clock = 100;
   const updates = [];
   const latest = () => updates[updates.length - 1];
-  const app = createTestApp({monotonicNow: () => clock, heartRateSource: 'auto'});
+  const app = createTestApp({monotonicNow: () => clock, heartRateSource: 'auto', multiAdapter: true});
   app.server = {
     ensureCscCapabilities() {},
     updatePower() {},
@@ -1419,7 +1782,8 @@ test('App.raceConnectWatchdog() uses the safe default when bikeConnectTimeout is
   const clock = sinon.useFakeTimers();
   const app = createTestApp({bikeConnectTimeout: 0});
   try {
-    t.equal(app.connectTimeout.interval, 30, 'the app timer is rebuilt with the safe default');
+    t.equal(app.bikeConnectTimeoutSeconds, 30, 'the app keeps the safe default connect budget');
+    t.equal(app.connectTimeout, undefined, 'the obsolete dead timer is not created');
     let settled = null;
     const pending = app.raceConnectWatchdog(new Promise(() => {})).then(
       () => null,
@@ -1531,6 +1895,121 @@ test('App pauses report zero then hold receivers for the reconnect grace', async
     clock.restore();
     await app.stop().catch(() => {});
     destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.maintainConnections() rebuilds a live output when pendingServerRebuild is set', async (t) => {
+  const app = createTestApp({
+    heartRateEnabled: false,
+    detectAdapters: () => ({adapters: ['hci0']}),
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  let resets = 0;
+  let starts = 0;
+  app.bikeConnected = true;
+  app.serverStarted = true;
+  app.pendingServerRebuild = true;
+  app.resetBleServers = async () => {
+    resets += 1;
+    app.serverStarted = false;
+  };
+  app.ensureServerStarted = async (reason) => {
+    starts += 1;
+    t.equal(reason, 'adapter-roles-changed', 'rebuild reason identifies the role change');
+    app.serverStarted = true;
+  };
+  try {
+    await app.maintainConnections();
+    t.equal(resets, 1, 'stale BLE output reset before rebuilding');
+    t.equal(starts, 1, 'output restarted on the new roles');
+    t.equal(app.pendingServerRebuild, false, 'rebuild request consumed');
+  } finally {
+    app.bikeConnected = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.maintainConnections() resets output and schedules retry when recover fails', async (t) => {
+  const app = createTestApp({
+    heartRateEnabled: false,
+    detectAdapters: () => ({adapters: ['hci0']}),
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  let recoverCalls = 0;
+  let resets = 0;
+  let starts = 0;
+  app.bikeConnected = true;
+  app.serverStarted = true;
+  app.server = {
+    degraded: true,
+    entries: [{server: {state: 'started', retired: true}}],
+    recover: async () => {
+      recoverCalls += 1;
+      return false;
+    },
+  };
+  app.resetBleServers = async () => {
+    resets += 1;
+    app.server = null;
+    app.serverStarted = false;
+  };
+  app.ensureServerStarted = async (reason) => {
+    starts += 1;
+    t.equal(reason, 'maintenance-recovery', 'retry uses the maintenance recovery path');
+    app.serverStarted = true;
+  };
+  try {
+    await app.maintainConnections();
+    t.equal(recoverCalls, 1, 'degraded output attempted recovery');
+    t.equal(resets, 1, 'failed recovery resets the broken output');
+    t.equal(starts, 0, 'same tick does not immediately retry');
+    t.equal(app.serverStarted, false, 'output remains stopped until retry floor');
+    t.ok(app.nextServerRetryAt > Date.now(), 'retry floor recorded');
+
+    await app.maintainConnections();
+    t.equal(starts, 0, 'retry is not attempted before the floor');
+    app.nextServerRetryAt = 0;
+    await app.maintainConnections();
+    t.equal(starts, 1, 'output is retried after the floor expires');
+  } finally {
+    app.bikeConnected = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.refreshRadioRoles() and maintenance leave the bike adapter alone while connecting', async (t) => {
+  let reinits = 0;
+  const app = new App({
+    noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
+    bikeAdapter: 'hci0', serverAdapter: 'hci1', serverAdapters: ['hci1'],
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
+    healthMonitor: {on() {}, stop() {}},
+    detectAdapters: () => ({adapters: ['hci1'], bikeAdapter: 'hci1', serverAdapter: 'hci1'}),
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  app.bikeConnectInProgress = true;
+  app.pendingNobleReinit = true;
+  app.reinitializeNoble = async () => { reinits += 1; };
+  try {
+    const changed = await app.refreshRadioRoles({reason: 'connect', force: true});
+    t.equal(changed, false, 'no role change while the bike link is being established');
+    t.equal(app.opts.bikeAdapter, 'hci0', 'bike adapter is not switched mid-connect');
+    t.equal(app.pendingNobleReinit, true, 'rebind stays queued');
+
+    await app.maintainConnections();
+    t.equal(reinits, 0, 'maintenance does not rebind noble while connecting');
+    t.equal(app.pendingNobleReinit, true, 'rebind remains pending');
+  } finally {
+    app.bikeConnectInProgress = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
   }
   t.end();
 });

@@ -98,6 +98,29 @@ test('autodetect warns when the radio sees no advertisements at all', async (t) 
   t.end();
 });
 
+test('autodetect maps a recursive defaultBike of autodetect to keiser', async (t) => {
+  const noble = new EventEmitter();
+  noble.startScanningAsync = async () => {};
+  noble.stopScanningAsync = async () => {};
+  const logs = [];
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  console.log = (...args) => { logs.push(args.join(' ')); };
+  console.warn = (...args) => { logs.push(args.join(' ')); };
+  try {
+    const client = await createBikeClient(
+      {bike: 'autodetect', defaultBike: 'autodetect', bikeConnectTimeout: 0.002, pelotonPath: undefined},
+      noble
+    );
+    t.ok(client instanceof KeiserBikeClient, 'recursive fallback resolves to Keiser');
+    t.ok(logs.some(line => line.includes('defaultBike cannot be "autodetect"')), 'warns about invalid fallback');
+  } finally {
+    console.log = originalLog;
+    console.warn = originalWarn;
+  }
+  t.end();
+});
+
 test('autodetect reuses the matched peripheral instead of scanning twice', async (t) => {
   const peripheral = {
     id: 'ic4-1',

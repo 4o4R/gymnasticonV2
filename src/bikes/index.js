@@ -6,7 +6,6 @@ import {Ic4BikeClient, matchesIc4OrSchwinn290} from './ic4.js'; // Schwinn IC4 p
 import {Ic5BikeClient, matchesIc5Name} from './ic5.js'; // LifeFitness IC5 profile built atop the IC4 implementation.
 import {KeiserBikeClient, matchesKeiserName} from './keiser.js'; // Keiser broadcast profile.
 import {BotBikeClient} from './bot.js'; // Simulation/bot mode profile.
-import {macAddress} from '../util/mac-address.js'; // MAC normalization helper used when targeting specific peripherals.
 import {createNameFilter, createAddressFilter} from '../util/ble-scan.js'; // BLE scanning utilities.
 import {Ic8BikeClient} from './ic8.js'; // Schwinn IC8 / Bowflex C6 profile.
 import {FtmsBikeClient, matchesFtmsName, createFtmsFilter, isIdleRestPending} from './ftms.js'; // Generic spec-compliant FTMS profile (e.g. iConsole+).
@@ -22,7 +21,7 @@ const NAME_MATCHERS = { // Heuristics used during autodetect to match advertisin
 
 function createFlywheelBikeClient(options, noble, peripheral) { // Factory for Flywheel bikes using optional MAC filter override.
   const filter = options.flywheelAddress
-    ? createAddressFilter(macAddress(options.flywheelAddress)) // When caller specifies a MAC, narrow the scan accordingly.
+    ? createAddressFilter(options.flywheelAddress) // When caller specifies a MAC, narrow the scan accordingly.
     : createNameFilter(options.flywheelName); // Otherwise match on the advertised name.
   return new FlywheelBikeClient(noble, filter, {peripheral});
 }
@@ -33,7 +32,7 @@ function createPelotonBikeClient(options) { // Factory for Peloton bikes using U
 
 function createIc4BikeClient(options, noble, peripheral) { // Factory for Schwinn IC4 bikes.
   const filter = options.ic4Address
-    ? createAddressFilter(macAddress(options.ic4Address)) // Optional MAC pinning for IC4 consoles.
+    ? createAddressFilter(options.ic4Address) // Optional MAC pinning for IC4 consoles.
     : matchesIc4OrSchwinn290; // Match original IC Bike plus Schwinn 290 advert variations.
   return new Ic4BikeClient(noble, filter, {peripheral});
 }
@@ -41,12 +40,17 @@ function createIc4BikeClient(options, noble, peripheral) { // Factory for Schwin
 function createIc5BikeClient(options, noble, peripheral) { // Factory for LifeFitness IC5 bikes (inherits FTMS logic from IC4).
   return new Ic5BikeClient(noble, {
     peripheral,
-    filter: options.ic5Address ? createAddressFilter(macAddress(options.ic5Address)) : matchesIc5Name,
+    filter: options.ic5Address ? createAddressFilter(options.ic5Address) : matchesIc5Name,
   });
 }
 
 function createIc8BikeClient(options, noble, peripheral) { // Factory for Schwinn IC8 / Bowflex C6 bikes.
-  return new Ic8BikeClient({noble, peripheral, address: options.ic8Address}); // Construct the dedicated IC8 client with the shared noble instance.
+  return new Ic8BikeClient({
+    noble,
+    peripheral,
+    address: options.ic8Address,
+    config: {wheelCircumferenceM: options.speedFallback?.circumferenceM},
+  }); // Construct the dedicated IC8 client with the shared noble instance.
 }
 
 function createFtmsBikeClient(options, noble, peripheral) { // Factory for generic FTMS bikes, optionally pinned to a MAC address.
@@ -181,7 +185,12 @@ async function autodetectBikeClient(options, noble) { // Attempt to identify the
     }
   }
 
-  const fallback = options.defaultBike || 'keiser'; // Nothing matched—fall back to the configured default (Keiser by default).
+  const configuredFallback = options.defaultBike || 'keiser'; // Nothing matched—fall back to the configured default (Keiser by default).
+  let fallback = configuredFallback;
+  if (fallback === 'autodetect') {
+    console.warn('[gym-cli] defaultBike cannot be "autodetect"; falling back to keiser');
+    fallback = 'keiser';
+  }
   const fallbackFactory = factories[fallback];
   if (!fallbackFactory) {
     throw new Error(`Unknown default bike type: ${fallback}`);

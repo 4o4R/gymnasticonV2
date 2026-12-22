@@ -1,6 +1,6 @@
 import {EventEmitter} from 'events';
 import {scan} from '../util/ble-scan.js';
-import {macAddress} from '../util/mac-address.js';
+import {tryMacAddress} from '../util/mac-address.js';
 import {connectWithTimeout, disconnectPeripheral} from '../util/noble-wrapper.js';
 import {loadDependency, toDefaultExport} from '../util/optional-deps.js';
 import {FTMS_SERVICE_UUID, INDOOR_BIKE_DATA_UUID, IndoorBikeDataAssembler, parseIndoorBikeData} from './ftms-indoor-bike.js';
@@ -216,7 +216,10 @@ export class Ic4BikeClient extends EventEmitter {
    * @returns {string} mac address
    */
   get address() {
-    return this.peripheral ? macAddress(this.peripheral.address) : undefined;
+    if (!this.peripheral) {
+      return undefined;
+    }
+    return tryMacAddress(this.peripheral.address) ?? this.peripheral.address;
   }
 
   /**

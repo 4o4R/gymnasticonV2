@@ -1,6 +1,7 @@
 import test from '../support/tape.js';
 import {EventEmitter} from 'events';
 import {patchHciFilterSize, patchCentralAttRequests, patchCompleteLocalName, patchPeripheralMainHandle, patchCentralConnInterval, patchPeripheralLink} from '../../util/hci-patches.js';
+import {guardSharedAdapter} from '../../util/bleno-wrapper.js';
 
 function fakeHci() {
   const written = [];
@@ -19,6 +20,29 @@ test('patchHciFilterSize() pads the 14-byte HCI filter to 16 bytes and re-arms i
   hci._socket.setFilter(Buffer.alloc(14, 1));
   t.equal(hci.filters[0].length, 16, 'filter padded');
   t.equal(hci._isDevUp, null, 'dev-up poll will redo filter + init');
+  t.end();
+});
+
+test('guardSharedAdapter() reports missing HCI bindings instead of crashing startup', t => {
+  for (const bindings of [
+    {_gap: {restartAdvertising() {}, stopAdvertising() {}}},
+    {_gap: {restartAdvertising() {}, stopAdvertising() {}}, _hci: {once() {}, removeListener() {}}},
+    {_gap: {restartAdvertising() {}, stopAdvertising() {}}, _hci: {once() {}, removeListener() {}}, onDisconnComplete: true},
+  ]) {
+    const bleno = {_bindings: bindings};
+    t.doesNotThrow(() => guardSharedAdapter(bleno), 'incomplete binding is tolerated');
+    t.equal(bleno.__gymnasticonAdvertising, undefined, 'incomplete binding is left unpatched');
+    t.doesNotThrow(() => guardSharedAdapter({}), 'missing bindings are tolerated');
+  }
+
+  const hci = Object.assign(new EventEmitter(), {once: EventEmitter.prototype.once, removeListener: EventEmitter.prototype.removeListener});
+  const gap = {
+    restartAdvertising() {},
+    stopAdvertising() {},
+  };
+  const bleno = {_bindings: {_gap: gap, _hci: hci, onDisconnComplete() {}}};
+  t.doesNotThrow(() => guardSharedAdapter(bleno), 'complete binding is patched');
+  t.ok(bleno.__gymnasticonAdvertising, 'complete binding gets health tracking');
   t.end();
 });
 

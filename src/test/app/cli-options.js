@@ -47,6 +47,19 @@ test('parseCliArgs accepts both camelCase and kebab-case CLI spellings', t => {
   t.end();
 });
 
+test('default-bike CLI choices exclude autodetect while bike accepts it', t => {
+  t.ok(cliOptions.bike.choices.includes('autodetect'), 'primary bike mode keeps autodetect');
+  t.notOk(cliOptions['default-bike'].choices.includes('autodetect'), 'fallback bike cannot recursively autodetect');
+  t.ok(cliOptions['default-bike'].choices.includes(cliOptions['default-bike'].default), 'fallback default is a concrete profile');
+  t.end();
+});
+
+test('App defaults leave antEnabled unset so antAuto remains authoritative', t => {
+  t.equal(defaults.antEnabled, undefined, 'default antEnabled does not mask antAuto');
+  t.equal(defaults.antAuto, true, 'ANT auto remains enabled by default');
+  t.end();
+});
+
 test('resolveConfigPath prefers explicit flags over the yargs default', t => {
   t.equal(resolveConfigPath({argv: {configPath: '/etc/gymnasticon.json'}, providedOptions: new Set()}),
     '/etc/gymnasticon.json', 'default path used when nothing explicit');

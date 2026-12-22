@@ -234,8 +234,23 @@ class DeploymentChecks(unittest.TestCase):
         self.assertNotIn("getty@tty1.service.d/override.conf >", stage)
         self.assertIn("gymnasticon-ssh-setup.service", stage)
         self.assertIn("usermod -p '!' root", stage)
+        self.assertIn("usermod -p '*' \"${FIRST_USER_NAME:-pi}\"", stage)
+        self.assertIn("USER_HOME=\"$(getent passwd \"$USER_NAME\" | cut -d: -f6)\"", stage)
+        self.assertNotIn(">> /home/pi/.profile", stage)
         self.assertIn("--production", stage)
         self.assertNotIn("--omit=dev", stage)
+
+    def test_ssh_setup_unlocks_key_only_login_without_enabling_passwords(self):
+        script = (STAGE_FILES / "gymnasticon-ssh-setup.sh").read_text()
+        self.assertIn("usermod -p '*' \"$USER_NAME\"", script)
+        self.assertIn("if [ -z \"$SSH_PASSWORD\" ]", script)
+        self.assertIn("neither SSH_AUTHORIZED_KEY nor SSH_PASSWORD", script)
+
+    def test_template_config_includes_documented_timeout_values(self):
+        import json
+        config = json.loads((STAGE_FILES / "gymnasticon.json").read_text())
+        self.assertEqual(config["bikeDisconnectTimeout"], 60)
+        self.assertEqual(config["serverReconnectGrace"], 60)
 
     def test_ssh_setup_does_not_block_on_ordering_after_its_own_unit(self):
         unit = (STAGE_FILES / "gymnasticon-ssh-setup.service").read_text()

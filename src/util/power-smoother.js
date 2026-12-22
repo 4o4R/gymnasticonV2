@@ -1,6 +1,19 @@
+const DEFAULT_SMOOTHING_FACTOR = 0.8;
+const MAX_SMOOTHING_FACTOR = 0.999;
+
+export function normalizeSmoothingFactor(value) {
+  if (!Number.isFinite(value)) {
+    return DEFAULT_SMOOTHING_FACTOR;
+  }
+  if (value <= 0) {
+    return 0;
+  }
+  return Math.min(value, MAX_SMOOTHING_FACTOR);
+}
+
 export class PowerSmoother {
-  constructor(smoothingFactor = 0.8) {
-    this.smoothingFactor = smoothingFactor;
+  constructor(smoothingFactor = DEFAULT_SMOOTHING_FACTOR) {
+    this.smoothingFactor = normalizeSmoothingFactor(smoothingFactor);
     this.reset();
   }
 

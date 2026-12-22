@@ -1,7 +1,7 @@
 import {EventEmitter} from 'events';
 import {scan, createAddressFilter, stopScanningSafely} from '../util/ble-scan.js';
 import {createScanTag} from '../util/scan-coordinator.js';
-import {macAddress} from '../util/mac-address.js';
+import {tryMacAddress} from '../util/mac-address.js';
 import {monotonicMs} from '../util/time.js';
 import {connectWithTimeout, disconnectPeripheral} from '../util/noble-wrapper.js';
 import {loadDependency, toDefaultExport} from '../util/optional-deps.js';
@@ -35,13 +35,14 @@ function advertisesFtms(peripheral) {
 // Consoles stay awake while connected. After an idle release we hold off reconnecting
 // until the console sleeps, or until it outlasts its own sleep timeout (someone is riding).
 // Module-level so it survives the app recreating the client on each connect attempt.
-const rest = {since: null, lastSeen: 0, announced: false, asleep: false};
+const rest = {since: null, lastSeen: 0, announced: false, asleep: false, expiresAt: null};
 
 export function resetIdleRest() {
   rest.since = null;
   rest.lastSeen = 0;
   rest.announced = false;
   rest.asleep = false;
+  rest.expiresAt = null;
 }
 
 /**
@@ -50,7 +51,14 @@ export function resetIdleRest() {
  * handing the client a peripheral captured before the console slept).
  */
 export function isIdleRestPending() {
-  return rest.since !== null;
+  if (rest.since === null) {
+    return false;
+  }
+  if (rest.expiresAt !== null && monotonicMs() >= rest.expiresAt) {
+    resetIdleRest();
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -81,6 +89,7 @@ export class FtmsBikeClient extends EventEmitter {
       scanCoordinator = null,
     } = options;
     this.noble = noble;
+    this.supportsHeartRate = true;
     this.filter = filter;
     this.preDiscoveredPeripheral = peripheral;
     this.idleTimeoutMs = idleTimeoutMs;
@@ -109,7 +118,7 @@ export class FtmsBikeClient extends EventEmitter {
    * @returns {number} timeout budget in milliseconds.
    */
   getConnectTimeoutMs(baseMs) {
-    if (rest.since) {
+    if (isIdleRestPending()) {
       return baseMs + this.consoleSleepMs + this.consoleQuietMs + 5000;
     }
     return baseMs;
@@ -166,10 +175,13 @@ export class FtmsBikeClient extends EventEmitter {
     this.fieldSeen = {};
     this.lastStatsAt = null;
     this.state = 'disconnected';
+    if (rest.since !== null) {
+      resetIdleRest();
+    }
   }
 
   async establish(attempt) {
-    const restPending = rest.since !== null;
+    const restPending = isIdleRestPending();
     if (restPending) {
       await this.waitForConsoleSleep(attempt);
       this.throwIfCancelled(attempt);
@@ -183,28 +195,35 @@ export class FtmsBikeClient extends EventEmitter {
     // Duplicates on: with them off the controller reports each device once, which an earlier probe scan may consume.
     // Keep scanning while connecting: the HCI socket addon connects via a blocking kernel L2CAP
     // connect(), which needs advertisements and otherwise freezes the event loop for ~40 s.
-    const peripheral = preDiscovered && this.filter(preDiscovered)
-      ? preDiscovered
-      : await scan(this.noble, null, this.filter, {
-        allowDuplicates: true,
-        active: true,
-        stopScanOnMatch: false,
-        cancellation: attempt,
-        onDiscovery: p => {
-          this.scanSeen.events += 1;
-          this.scanSeen.devices.add(p?.address);
-        },
-      });
-    this.throwIfCancelled(attempt);
-    if (!peripheral) {
-      throw new Error('Unable to find FTMS bike');
-    }
-    console.log(`[ftms] found ${peripheral.advertisement?.localName ?? 'unnamed'} (${peripheral.address}); connecting`);
-    this.peripheral = peripheral;
+    let scanStarted = false;
+    let peripheral;
     try {
+      if (preDiscovered && this.filter(preDiscovered)) {
+        peripheral = preDiscovered;
+      } else {
+        scanStarted = true;
+        peripheral = await scan(this.noble, null, this.filter, {
+          allowDuplicates: true,
+          active: true,
+          stopScanOnMatch: false,
+          cancellation: attempt,
+          onDiscovery: p => {
+            this.scanSeen.events += 1;
+            this.scanSeen.devices.add(p?.address);
+          },
+        });
+      }
+      this.throwIfCancelled(attempt);
+      if (!peripheral) {
+        throw new Error('Unable to find FTMS bike');
+      }
+      console.log(`[ftms] found ${peripheral.advertisement?.localName ?? 'unnamed'} (${peripheral.address}); connecting`);
+      this.peripheral = peripheral;
       await connectWithTimeout(peripheral);
     } finally {
-      await stopScanningSafely(this.noble);
+      if (scanStarted) {
+        await stopScanningSafely(this.noble);
+      }
     }
     this.throwIfCancelled(attempt);
     peripheral.on('disconnect', this.onDisconnect);
@@ -331,7 +350,10 @@ export class FtmsBikeClient extends EventEmitter {
   }
 
   get address() {
-    return this.peripheral ? macAddress(this.peripheral.address) : undefined;
+    if (!this.peripheral) {
+      return undefined;
+    }
+    return tryMacAddress(this.peripheral.address) ?? this.peripheral.address;
   }
 
   onReceive(data) {
@@ -410,6 +432,7 @@ export class FtmsBikeClient extends EventEmitter {
       rest.lastSeen = now;
       rest.asleep = false;
       rest.announced = false;
+      rest.expiresAt = now + this.consoleSleepMs + this.consoleQuietMs + 60000;
       this.disconnect();
     }
   }

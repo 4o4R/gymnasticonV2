@@ -1,7 +1,7 @@
 import {EventEmitter} from 'events';
 import {Timer} from '../util/timer.js';
 import {ScanCoordinator, createScanTag, waitForPeripheral} from '../util/scan-coordinator.js';
-import {macAddress} from '../util/mac-address.js';
+import {tryMacAddress} from '../util/mac-address.js';
 import {createDropoutFilter} from '../util/dropout-filter.js';
 import {monotonicSeconds} from '../util/time.js';
 
@@ -336,6 +336,7 @@ export class KeiserBikeClient extends EventEmitter {
   constructor(noble, options = {}) {
     super();
     this.noble = noble;
+    this.supportsHeartRate = true;
     this.targetAddress = normalizeAddress(options.address);
     this.targetEquipmentId = normalizeEquipmentId(options.equipmentId ?? options.keiserEquipmentId);
     this.state = 'disconnected';
@@ -539,7 +540,10 @@ export class KeiserBikeClient extends EventEmitter {
    * @returns {string|undefined} mac address
    */
   get address() {
-    return this.peripheral ? macAddress(this.peripheral.address) : undefined;
+    if (!this.peripheral) {
+      return undefined;
+    }
+    return tryMacAddress(this.peripheral.address) ?? this.peripheral.address;
   }
 
   /**
@@ -771,6 +775,21 @@ export class KeiserBikeClient extends EventEmitter {
       return address === this.targetAddress;
     }
 
+    // In factory-default mode (no explicit selector), a usable MAC/id identifies
+    // the console we connected to. Check it before the captured equipment ID so
+    // two consoles reporting 0 cannot be mixed together.
+    if (!this.targetAddress && usableAddress) {
+      if (this.peripheralId && peripheral.id === this.peripheralId) {
+        return true;
+      }
+      if (isUsableAddress(this.peripheralAddress) && address && address === this.peripheralAddress) {
+        return true;
+      }
+      if (isUsableAddress(this.peripheralAddress)) {
+        return false;
+      }
+    }
+
     // The adapter could not resolve an address (BlueZ reports "unknown", and
     // some consoles rotate theirs). Dropping the ride here is worse than using
     // the identifier Keiser documents as primary: the equipment ID travels in
@@ -835,11 +854,7 @@ function normalizeAddress(address) {
   if (!address) {
     return null;
   }
-  try {
-    return macAddress(address).toLowerCase();
-  } catch (_error) {
-    return String(address).toLowerCase();
-  }
+  return (tryMacAddress(address) ?? String(address)).toLowerCase();
 }
 
 /**

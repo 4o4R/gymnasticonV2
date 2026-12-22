@@ -1,6 +1,7 @@
 import test from '../support/tape.js';
 import {EventEmitter} from 'events';
 import {AntServer} from '../../servers/ant/index.js';
+import {DynamicAntStick} from '../../util/ant-stick.js';
 
 class FakeStick extends EventEmitter {
   constructor() {
@@ -30,6 +31,107 @@ class FakeStick extends EventEmitter {
 function messageId(buffer) {
   return buffer[2];
 }
+
+class FakeUsbAntStick extends EventEmitter {
+  constructor(present, log) {
+    super();
+    this.present = present;
+    this.log = log;
+    this.closeCalls = 0;
+    this.opened = false;
+  }
+
+  is_present() {
+    return this.present;
+  }
+
+  open() {
+    this.opened = true;
+    this.log.opened.push(this);
+    return true;
+  }
+
+  write(message) {
+    this.lastWrite = message;
+  }
+
+  close() {
+    this.closeCalls += 1;
+    this.emit('shutdown');
+    // Mirrors gd-ant-plus unblocking the USB device synchronously after the
+    // shutdown event in the same call stack.
+    this.log.released = true;
+  }
+}
+
+test('DynamicAntStick lazily selects GarminStick3 then falls back to GarminStick2', async t => {
+  const log = {opened: [], released: false};
+  const state = {stick3Present: false};
+  const Ant = {
+    GarminStick3: class extends FakeUsbAntStick {
+      constructor() { super(state.stick3Present, log); }
+    },
+    GarminStick2: class extends FakeUsbAntStick {
+      constructor() { super(true, log); }
+    },
+  };
+  const dynamic = new DynamicAntStick(Ant);
+  t.equal(dynamic.is_present(), true, 'falls back to the Stick2 probe when Stick3 is absent');
+  t.equal(dynamic.open(), true, 'open selects the available fallback');
+  t.equal(log.opened.length, 1, 'only the available stick is opened');
+  t.ok(log.opened[0] instanceof Ant.GarminStick2, 'Stick2 opened');
+  t.equal(await dynamic.close(), true, 'close resolves after shutdown cleanup');
+  t.end();
+});
+
+test('DynamicAntStick prefers a late-appearing GarminStick3 and waits for shutdown cleanup', async t => {
+  const log = {opened: [], released: false};
+  const state = {stick3Present: false};
+  const Ant = {
+    GarminStick3: class extends FakeUsbAntStick {
+      constructor() { super(state.stick3Present, log); }
+    },
+    GarminStick2: class extends FakeUsbAntStick {
+      constructor() { super(true, log); }
+    },
+  };
+  const dynamic = new DynamicAntStick(Ant);
+  t.equal(dynamic.is_present(), true, 'fallback probe works before Stick3 appears');
+  state.stick3Present = true;
+  t.equal(dynamic.open(), true, 'open re-probes lazily');
+  const selected = log.opened[0];
+  t.ok(selected instanceof Ant.GarminStick3, 'Stick3 preferred once present');
+  t.equal(dynamic.is_present(), true, 'open stick stays present without a new probe');
+
+  const events = [];
+  dynamic.on('shutdown', () => events.push('shutdown'));
+  let resolved = false;
+  const closing = dynamic.close().then(result => {
+    resolved = true;
+    return result;
+  });
+  t.equal(resolved, false, 'close does not resolve before shutdown cleanup');
+  t.equal(await closing, true, 'close resolves once the stick is released');
+  t.equal(events.length, 1, 'shutdown is forwarded');
+  t.equal(selected.closeCalls, 1, 'underlying close called once');
+  t.equal(log.released, true, 'await close includes post-shutdown unblock');
+  t.equal(dynamic.stick, null, 'released stick reference is cleared');
+  t.end();
+});
+
+test('DynamicAntStick contains a synchronous open failure', t => {
+  class FailingStick {
+    is_present() { return true; }
+    open() { throw new Error('USB busy'); }
+  }
+  const dynamic = new DynamicAntStick({GarminStick3: FailingStick});
+  const errors = [];
+  dynamic.on('error', error => errors.push(error));
+  t.equal(dynamic.open(), false, 'open reports failure');
+  t.equal(errors.length, 1, 'open error is emitted for the server to recover');
+  t.equal(dynamic.stick, null, 'failed stick is not retained');
+  t.end();
+});
 
 test('AntServer waits for app start on initial stick startup event', t => {
   const stick = new FakeStick();

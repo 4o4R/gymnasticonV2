@@ -428,6 +428,69 @@ test('HeartRateClient drops a connected sensor that stops notifying', async t =>
   t.end();
 });
 
+test('HeartRateClient ignores a stale-timeout cleanup that finishes after a newer connection', async t => {
+  const noble = new FakeNoble();
+  const client = new HeartRateClient(noble, {
+    connectionManager: {connect: async () => {}},
+    scanCoordinator: new ScanCoordinator(noble, {logger: {warn() {}}}),
+    staleTimeoutMs: 10000,
+  });
+  let releaseA;
+  const gateA = new Promise(resolve => { releaseA = resolve; });
+  const first = createPeripheral({address: '10:10:10:10:10:10', characteristics: [createCharacteristic()]});
+  first.disconnectAsync = async () => {
+    first.disconnectCalls += 1;
+    await gateA;
+  };
+  await client.connect();
+  await client.onDiscover(first);
+  t.equal(client.connected, true, 'first sensor connected');
+
+  client.onStaleTimeout();
+  await flush();
+  t.equal(first.disconnectCalls, 1, 'stale link release has started');
+
+  const second = createPeripheral({address: '20:20:20:20:20:20', characteristics: [createCharacteristic()]});
+  await client.onDiscover(second);
+  t.equal(client.connected, true, 'second sensor connected while first cleanup is pending');
+  t.equal(client.peripheral, second, 'client tracks the new sensor');
+
+  releaseA();
+  await flush();
+  await flush();
+  t.equal(client.connected, true, 'old stale completion does not drop the newer sensor');
+  t.equal(client.peripheral, second, 'newer sensor reference is preserved');
+  await client.disconnect();
+  t.end();
+});
+
+test('HeartRateClient reports discovery timeout and releases shared scan', async t => {
+  const noble = new FakeNoble();
+  const coordinator = new ScanCoordinator(noble, {logger: {warn() {}}});
+  const client = new HeartRateClient(noble, {
+    connectionManager: {connect: async () => {}},
+    scanCoordinator: coordinator,
+    scanTimeoutMs: 10,
+  });
+  const timeouts = [];
+  client.on('discovery-timeout', event => timeouts.push(event));
+  await client.connect();
+  t.equal(client.isScanning, true, 'scan starts');
+  await new Promise(resolve => setTimeout(resolve, 35));
+  t.equal(client.isScanning, false, 'timeout stops discovery');
+  t.equal(noble.scanStops, 1, 'native scan released');
+  t.equal(coordinator.holderCount, 0, 'scan holder released');
+  t.equal(timeouts.length, 1, 'discovery-timeout emitted once');
+  t.equal(timeouts[0].timeoutMs, 10, 'event reports the configured budget');
+
+  await client.connect();
+  t.equal(client.isScanning, true, 'explicit reconnect starts a new scan');
+  await client.disconnect();
+  await new Promise(resolve => setTimeout(resolve, 25));
+  t.equal(timeouts.length, 1, 'disconnect clears the pending scan timeout');
+  t.end();
+});
+
 for (const failureMode of ['controller error', 'startup timeout']) {
   test(`HeartRateClient releases discovery after a scan ${failureMode}`, async t => {
     const noble = new FakeNoble();

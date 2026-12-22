@@ -14,7 +14,7 @@
 
 import {EventEmitter} from 'events';
 import {ScanCoordinator, createScanTag, waitForPeripheral} from './scan-coordinator.js';
-import {disconnectPeripheral} from './noble-wrapper.js';
+import {beginPeripheralConnection, disconnectPeripheral} from './noble-wrapper.js';
 
 const EVENT_TIME_MAX = 0x10000;
 const WHEEL_REV_MAX = 0x100000000;
@@ -29,6 +29,7 @@ const DEFAULT_CHARACTERISTIC_UUID = '2a5b'; // CSC Measurement
 const DEFAULT_WHEEL_CIRCUMFERENCE_M = 2.1;
 const DEFAULT_CONNECT_TIMEOUT_SECONDS = 8;
 const DEFAULT_SETUP_TIMEOUT_MS = 10000;
+const DEFAULT_UNSUBSCRIBE_TIMEOUT_MS = 1000;
 const DEFAULT_RETRY_DELAY_MS = 60000;
 const DEFAULT_MAX_RETRY_DELAY_MS = 300000;
 
@@ -113,6 +114,14 @@ function endpointKey(peripheral, serviceUuid, characteristicUuid) {
   return `${peripheralIdentity(peripheral)}|${serviceUuid}|${characteristicUuid}`;
 }
 
+function capabilityKey(kind) {
+  return kind === 'speed' ? 'wheel' : 'crank';
+}
+
+function otherCapabilityKey(kind) {
+  return kind === 'speed' ? 'crank' : 'wheel';
+}
+
 function lookupEndpoint(noble, peripheral, serviceUuid, characteristicUuid) {
   const registry = registryFor(noble);
   if (!registry) {
@@ -133,6 +142,9 @@ function createEndpoint(noble, peripheral, serviceUuid, characteristicUuid) {
     state: 'connecting',
     characteristic: null,
     members: new Set(),
+    notifications: 0,
+    capabilities: {wheel: false, crank: false},
+    unsupportedKinds: new Set(),
     readyPromise: null,
     resolveReady: null,
     rejectReady: null,
@@ -204,6 +216,9 @@ export class CscSensorClient extends EventEmitter {
     this.setupTimeoutMs = Number.isFinite(options.setupTimeoutMs)
       ? options.setupTimeoutMs
       : DEFAULT_SETUP_TIMEOUT_MS;
+    this.unsubscribeTimeoutMs = Number.isFinite(options.unsubscribeTimeoutMs) && options.unsubscribeTimeoutMs >= 0
+      ? options.unsubscribeTimeoutMs
+      : DEFAULT_UNSUBSCRIBE_TIMEOUT_MS;
     this.statTimeout = Number.isFinite(options.statTimeout) ? options.statTimeout : 5000;
     this.maxConnectRetries = Number.isFinite(options.maxConnectRetries) ? options.maxConnectRetries : Infinity;
     this.retryDelay = Number.isFinite(options.retryDelay) ? options.retryDelay : DEFAULT_RETRY_DELAY_MS;
@@ -347,11 +362,15 @@ export class CscSensorClient extends EventEmitter {
         attempt.endpoint = endpoint;
         this.endpoint = endpoint;
 
-        const connection = this.connectionManager
-          ? this.connectionManager.connect(peripheral, {
+        let connection;
+        if (this.connectionManager) {
+          connection = this.connectionManager.connect(peripheral, {
             isCancelled: () => !this.shouldReconnect || generation !== this.connectionGeneration || this.attempt !== attempt || attempt.released,
-          })
-          : peripheral.connectAsync();
+          });
+        } else {
+          beginPeripheralConnection(peripheral);
+          connection = peripheral.connectAsync();
+        }
         const connectionPromise = Promise.resolve(connection);
         attempt.connectionPromise = connectionPromise;
         connectionPromise.then(() => {
@@ -482,7 +501,7 @@ export class CscSensorClient extends EventEmitter {
       }
       return await waitForPeripheral(
         this.noble,
-        (peripheral) => this.matchesFilter(peripheral),
+        (peripheral) => this.matchesFilter(peripheral) && !this.isEndpointIncompatible(peripheral),
         {timeoutMs, cancellation: attempt}
       );
     } finally {
@@ -529,6 +548,19 @@ export class CscSensorClient extends EventEmitter {
     return Boolean(hasService);
   }
 
+  isEndpointIncompatible(peripheral) {
+    const entry = lookupEndpoint(this.noble, peripheral, this.serviceUuid, this.characteristicUuid);
+    if (!entry) {
+      return false;
+    }
+    if (entry.unsupportedKinds?.has(this.kind)) {
+      return true;
+    }
+    return entry.notifications > 0 &&
+      entry.capabilities[otherCapabilityKey(this.kind)] &&
+      !entry.capabilities[capabilityKey(this.kind)];
+  }
+
   findJoinableEndpoint() {
     const registry = registryFor(this.noble);
     if (!registry) {
@@ -542,6 +574,9 @@ export class CscSensorClient extends EventEmitter {
         continue;
       }
       if (!entry.members || entry.members.size === 0) {
+        continue;
+      }
+      if (this.isEndpointIncompatible(entry.peripheral)) {
         continue;
       }
       if (this.matchesFilter(entry.peripheral)) {
@@ -558,6 +593,56 @@ export class CscSensorClient extends EventEmitter {
     }
     const normalized = localName.toLowerCase();
     return this.excludeLocalNames.some(pattern => normalized.includes(pattern));
+  }
+
+  recordEndpointCapabilities(hasWheelRevolutions, hasCrankRevolutions) {
+    const endpoint = this.endpoint;
+    if (!endpoint) {
+      return;
+    }
+    endpoint.notifications = (endpoint.notifications || 0) + 1;
+    if (hasWheelRevolutions) {
+      endpoint.capabilities.wheel = true;
+      endpoint.unsupportedKinds?.delete('speed');
+    }
+    if (hasCrankRevolutions) {
+      endpoint.capabilities.crank = true;
+      endpoint.unsupportedKinds?.delete('cadence');
+    }
+  }
+
+  markEndpointUnsupported() {
+    const endpoint = this.endpoint;
+    if (!endpoint || endpoint.state !== 'ready') {
+      return;
+    }
+    if (!endpoint.capabilities?.[capabilityKey(this.kind)]) {
+      endpoint.unsupportedKinds?.add(this.kind);
+    }
+  }
+
+  async unsubscribeCharacteristic(characteristic) {
+    const timeoutMs = this.unsubscribeTimeoutMs;
+    if (!(timeoutMs > 0)) {
+      await characteristic.unsubscribeAsync();
+      return;
+    }
+    let timer;
+    try {
+      await Promise.race([
+        Promise.resolve().then(() => characteristic.unsubscribeAsync()),
+        new Promise((_resolve, reject) => {
+          timer = unrefTimer(setTimeout(
+            () => reject(new Error(`unsubscribe timed out after ${timeoutMs}ms`)),
+            timeoutMs
+          ));
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
   }
 
   /**
@@ -586,6 +671,7 @@ export class CscSensorClient extends EventEmitter {
         this.logger.warn(`[${this.label}] Ignoring truncated ${this.noun} data: ${data.length} bytes`);
         return;
       }
+      this.recordEndpointCapabilities(hasWheelRevolutions, hasCrankRevolutions);
 
       let offset = 1;
       let newCounter;
@@ -631,10 +717,12 @@ export class CscSensorClient extends EventEmitter {
           this.startStatTimer();
           return;
         }
+        this.logger.warn(
+          `[${this.label}] Ignoring implausible ${this.noun} jump: ${revolutions} revs with no elapsed event time`
+        );
         this[counterField] = newCounter;
         this.lastEventTime = eventTime;
         this.startStatTimer();
-        this.emitStats(newCounter, 0, 0, 0);
         return;
       }
 
@@ -647,7 +735,6 @@ export class CscSensorClient extends EventEmitter {
         this[counterField] = newCounter;
         this.lastEventTime = eventTime;
         this.startStatTimer();
-        this.emitStats(newCounter, 0, timeSinceLastEvent, 0);
         return;
       }
 
@@ -696,6 +783,7 @@ export class CscSensorClient extends EventEmitter {
     this.statTimer = unrefTimer(setTimeout(() => {
       this.statTimer = null;
       this.logger.warn(`[${this.label}] No ${this.noun} data received - assuming disconnect`);
+      this.markEndpointUnsupported();
       this.onDisconnect();
     }, this.statTimeout));
   }
@@ -831,7 +919,7 @@ export class CscSensorClient extends EventEmitter {
     if (!keepPhysicalLink) {
       if (characteristic && !skipUnsubscribe) {
         try {
-          await characteristic.unsubscribeAsync();
+          await this.unsubscribeCharacteristic(characteristic);
         } catch (error) {
           this.logger.warn(`[${this.label}] Failed to unsubscribe: ${error.message}`);
         }

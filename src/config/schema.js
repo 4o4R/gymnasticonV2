@@ -28,6 +28,8 @@ export const BIKE_TYPES = Object.freeze([
   'autodetect',
 ]);
 
+export const DEFAULT_BIKE_TYPES = Object.freeze(BIKE_TYPES.filter(type => type !== 'autodetect'));
+
 const HEART_RATE_SOURCES = Object.freeze(['auto', 'bike', 'sensor']);
 
 // Same shape accepted by src/util/mac-address.js (colon, dash or no delimiter).
@@ -56,7 +58,7 @@ const SPEED_TOP_LEVEL_ALIASES = Object.freeze({
 
 export const CONFIG_SCHEMA = Object.freeze({
   bike: {type: 'enum', values: BIKE_TYPES, defaultValue: defaults.bike},
-  defaultBike: {type: 'enum', values: BIKE_TYPES, defaultValue: defaults.defaultBike},
+  defaultBike: {type: 'enum', values: DEFAULT_BIKE_TYPES, defaultValue: defaults.defaultBike},
   bikeConnectTimeout: {...positive, defaultValue: defaults.bikeConnectTimeout},
   bikeReceiveTimeout: {...nonNegative, defaultValue: defaults.bikeReceiveTimeout},
   bikeDisconnectTimeout: {...nonNegative, defaultValue: defaults.bikeDisconnectTimeout},

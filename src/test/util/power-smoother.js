@@ -1,5 +1,5 @@
 import test from '../support/tape.js';
-import {PowerSmoother} from '../../util/power-smoother.js';
+import {PowerSmoother, normalizeSmoothingFactor} from '../../util/power-smoother.js';
 import {MetricsProcessor} from '../../util/metrics-processor.js';
 
 test('PowerSmoother seeds from the first sample and applies the EWMA factor', t => {
@@ -25,6 +25,22 @@ test('PowerSmoother factor 0 disables smoothing', t => {
   t.equal(smoother.smooth(100), 100);
   t.equal(smoother.smooth(200), 200, 'raw sample is returned');
   t.equal(smoother.smooth(0), 0);
+  t.end();
+});
+
+test('PowerSmoother clamps a factor of 1 so readings do not freeze', t => {
+  t.equal(normalizeSmoothingFactor(1), 0.999, 'factor 1 is capped below a frozen filter');
+  t.equal(normalizeSmoothingFactor(1.5), 0.999, 'out-of-range factors are capped');
+  t.equal(normalizeSmoothingFactor(-1), 0, 'negative factors disable smoothing');
+  t.equal(normalizeSmoothingFactor(Number.NaN), 0.8, 'non-finite factors use the default');
+  const smoother = new PowerSmoother(1);
+  t.equal(smoother.smooth(100), 100);
+  let next = 0;
+  for (let i = 0; i < 1000; i += 1) {
+    next = smoother.smooth(200);
+  }
+  t.ok(next > 100, 'smoothed reading still moves with input');
+  t.ok(next < 200, 'smoothing remains active');
   t.end();
 });
 

@@ -233,6 +233,36 @@ test('AntServer supports channel overrides and disabled profiles', t => {
   t.end();
 });
 
+test('AntServer setHrmEnabled() synchronizes the HRM channel while broadcasting', t => {
+  const tracker = trackAntMessages();
+  try {
+    const stick = fakeStick();
+    const server = new AntServer(stick, {hrmEnabled: false, fecEnabled: false, splitSpeedCadenceEnabled: false});
+    server.start();
+    t.equal(stick.writes.length, 10, 'two base profiles configured');
+
+    server.setHrmEnabled(true);
+    t.equal(server.hrmEnabled, true, 'HRM flag enabled');
+    t.equal(stick.writes.length, 15, 'HRM channel setup messages written immediately');
+    const opened = tracker.calls.filter(c => c.name === 'openChannel' && c.channel === 3);
+    t.equal(opened.length, 1, 'HRM channel opened on the running server');
+
+    server.setHrmEnabled(false);
+    t.equal(server.hrmEnabled, false, 'HRM flag disabled');
+    t.equal(server.hrmInterval, null, 'HRM timer removed');
+    t.equal(stick.writes.length, 17, 'close and unassign written for the HRM channel');
+    const closed = tracker.calls.filter(c => c.name === 'closeChannel').map(c => c.channel);
+    t.deepEqual(closed, [3], 'only the HRM channel was closed');
+
+    server.stop();
+    const closedAfterStop = tracker.calls.filter(c => c.name === 'closeChannel').map(c => c.channel);
+    t.deepEqual(closedAfterStop, [3, 1, 2], 'stop does not close the already-disabled HRM channel twice');
+  } finally {
+    tracker.restore();
+  }
+  t.end();
+});
+
 test('AntServer keeps a numeric-string device id so existing pairings survive', t => {
   const server = new AntServer(fakeStick(), {deviceId: '34567'});
   t.equal(server.deviceId, 34567, 'legacy "34567" config broadcasts power as 34567');
@@ -319,9 +349,10 @@ test('buildPowerPage encodes page 0x10 fields little-endian', t => {
   const page = buildPowerPage({eventCount: 5, cadence: 90.6, accumulatedPower: 0x1234, power: 250});
   t.equal(page.length, 8, 'power page is 8 bytes');
   t.deepEqual(page, [0x10, 5, 0xff, 91, 0x34, 0x12, 0xfa, 0x00], 'page fields encoded correctly');
-  t.deepEqual(buildPowerPage({cadence: 300}), [0x10, 0, 0xff, 0xff, 0, 0, 0, 0], 'cadence clamps to 255');
+  t.deepEqual(buildPowerPage({cadence: 300}), [0x10, 0, 0xff, 0xfe, 0, 0, 0, 0], 'cadence clamps to 254 instead of the invalid sentinel');
   t.equal(buildPowerPage({cadence: NaN})[3], 0, 'non-finite cadence falls back to 0');
   t.deepEqual(buildPowerPage({power: 0xffff}).slice(6), [0xff, 0xff], 'power little-endian bytes');
+  t.deepEqual(buildPowerPage({power: -5}).slice(6), [0, 0], 'negative power clamps to 0 instead of wrapping');
   t.end();
 });
 
@@ -462,8 +493,14 @@ test('AntServer HRM broadcasts page 0 defaults and interleaves page 1 operating 
     const stick = fakeStick();
     const server = new AntServer(stick);
     server.updateHeartRate(150);
-    server.onHrmInterval();
-    let message = stick.writes[stick.writes.length - 1];
+    const tick = () => {
+      server.onHrmInterval();
+      const latest = stick.writes[stick.writes.length - 1];
+      return {page: latest[1] & 0x7f, toggle: Boolean(latest[1] & 0x80), message: latest};
+    };
+    const pages = [];
+    pages.push(tick());
+    let message = pages[0].message;
     t.equal(message.length, 9, 'channel byte plus 8-byte page');
     t.equal(message[0], 3, 'broadcast on HRM channel');
     t.equal(message[1], 0x00, 'HRM data page 0');
@@ -472,43 +509,45 @@ test('AntServer HRM broadcasts page 0 defaults and interleaves page 1 operating 
     t.equal(message[5] | (message[6] << 8), 0, 'beat event time stays at the last beat (none yet)');
     t.equal(message[7], 0, 'no beat yet after one tick');
     t.equal(message[8], 150, 'computed heart rate');
-    server.onHrmInterval();
-    message = stick.writes[stick.writes.length - 1];
+    pages.push(tick());
+    message = pages[1].message;
     const firstBeatTicks = message[5] | (message[6] << 8);
     t.ok(Math.abs(firstBeatTicks - Math.round(0.4 * 1024)) <= 2,
       'first beat event time is stamped at the interpolated beat (~0.4s)');
     t.equal(message[7], 1, 'beat count increments when accumulated beats reach 1');
-    server.onHrmInterval();
-    message = stick.writes[stick.writes.length - 1];
+    pages.push(tick());
+    message = pages[2].message;
     t.equal(message[5] | (message[6] << 8), firstBeatTicks,
       'event time does not advance between beat events');
-    for (let i = 0; i < 7; i++) {
-      server.onHrmInterval();
+    for (let i = 3; i < 10; i++) {
+      pages.push(tick());
     }
-    message = stick.writes[stick.writes.length - 1];
+    message = pages[9].message;
     t.equal(server.hrmOperatingTime, 1, 'operating time advances in 2 second units');
-    t.equal(message[1], 0x00, 'tick 10 is still page 0');
+    t.equal(message[1] & 0x7f, 0x00, 'tick 10 is still page 0');
     t.deepEqual([message[2], message[3], message[4]], [0xff, 0xff, 0xff],
       'operating time is not placed on page 0');
     t.equal(message[7], 6, 'beat count continues accumulating');
 
-    for (let i = 10; i < 63; i++) {
-      server.onHrmInterval();
+    for (let i = 10; i < 70; i++) {
+      pages.push(tick());
     }
-    t.equal(server.hrmPageCount, 63, '63 HRM broadcasts sent so far');
-    server.onHrmInterval();
-    message = stick.writes[stick.writes.length - 1];
-    t.equal(message[1] & 0x7f, 0x01, '64th broadcast is page 1');
-    t.equal(message[1] & 0x80, 0x80, 'page change toggle bit set when moving to page 1');
-    t.deepEqual([message[2], message[3], message[4]],
+    t.equal(server.hrmPageCount, 70, '70 HRM broadcasts sent');
+    t.deepEqual(pages.slice(0, 4).map(p => p.toggle), [false, false, false, false],
+      'toggle bit stays clear for the first four messages');
+    t.deepEqual(pages.slice(4, 8).map(p => p.toggle), [true, true, true, true],
+      'toggle bit changes after four consecutive messages and holds for four');
+    t.deepEqual(pages.slice(8, 12).map(p => p.toggle), [false, false, false, false],
+      'toggle bit toggles again after the next four messages');
+    t.deepEqual(pages.slice(64, 68).map(p => p.page), [1, 1, 1, 1],
+      'page 1 is transmitted for four consecutive background ticks after 64 page-0 messages');
+    t.equal(pages[63].page, 0, 'the 64th message is still page 0');
+    t.equal(pages[68].page, 0, 'page 0 resumes after the four page-1 ticks');
+    const page1 = pages[64].message;
+    t.deepEqual([page1[2], page1[3], page1[4]],
       [server.hrmOperatingTime & 0xff, (server.hrmOperatingTime >> 8) & 0xff, (server.hrmOperatingTime >> 16) & 0xff],
       'page 1 bytes 1-3 carry the 24-bit operating time');
-    t.ok(server.hrmOperatingTime >= 7, 'operating time accumulated before first page 1');
-    t.equal(message[8], 150, 'page 1 still carries heart rate');
-    server.onHrmInterval();
-    message = stick.writes[stick.writes.length - 1];
-    t.equal(message[1] & 0x7f, 0x00, 'page 0 resumes after page 1');
-    t.equal(message[1] & 0x80, 0x00, 'toggle bit toggles back on page change');
+    t.equal(page1[8], 150, 'page 1 still carries heart rate');
   } finally {
     tracker.restore();
   }

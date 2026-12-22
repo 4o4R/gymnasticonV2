@@ -16,7 +16,7 @@ Useful signals in the log:
 - `radio map`: shows which adapter is used for bike scanning, BLE advertising, heart-rate scanning, and ANT+.
 - `bike disconnected`: confirms the bike connection dropped and Gymnasticon is restarting discovery.
 - `ANT+ mode`: shows whether ANT+ output is enabled and whether a stick is present.
-- `Heart-rate rebroadcast disabled`: heart-rate output was disabled in config (`heartRateEnabled: false`). On a single-adapter system the log instead says the BLE heart-rate sensor scan is disabled; console broadcast heart rate (for example from a Keiser) and ANT+ heart-rate output still work.
+- `Heart-rate rebroadcast disabled`: heart-rate output was disabled in config (`heartRateEnabled: false`) or, on a single-adapter auto setup, no HR source is available (non-HR bike profile and no strap/watch). Console broadcast heart rate (for example from a Keiser or FTMS bike) and explicit `heartRateEnabled: true` / `heartRateDevice` still enable output.
 
 ## Installation Fails During Native Module Build
 
@@ -117,7 +117,7 @@ After pairing succeeds, keep in mind:
 
 Gymnasticon listens for standard BLE Heart Rate Service peripherals (`0x180D`), excluding its own `serverName` advertisement so it cannot connect to itself. Apple Watch supports that service, but it typically only broadcasts while a workout is running and Apple aims it at GymKit-compatible equipment, so Gymnasticon may not find it. The reliable option is an iPhone bridge app that re-advertises watch heart rate over BLE.
 
-Heart-rate output (BLE Heart Rate Service and ANT+ HRM) is enabled by default. The source can be the bike console (for example a Keiser broadcast), a BLE heart-rate strap/watch, or both; `heartRateSource` selects `auto` (fresh BLE strap/watch reading first, then console), `bike`, or `sensor`. External BLE heart-rate scanning is enabled automatically when Gymnasticon has a suitable second adapter; on single-adapter Pi Zero systems it is disabled by default for stability, while console heart-rate output still works. Setting `heartRateSource: "sensor"`, `heartRateEnabled: true`, or `heartRateDevice` explicitly opts into BLE scanning even on a single adapter. The USB ANT+ stick only broadcasts; Gymnasticon has no ANT+ heart-rate receive path.
+Heart-rate output (BLE Heart Rate Service and ANT+ HRM) is enabled when there is an HR source. The source can be the bike console (for example a Keiser or FTMS broadcast), a BLE heart-rate strap/watch, or both; `heartRateSource` selects `auto` (fresh BLE strap/watch reading first, then console), `bike`, or `sensor`. External BLE heart-rate scanning is enabled automatically when Gymnasticon has a suitable second adapter; on single-adapter Pi Zero systems it is disabled by default for stability, while console heart-rate output still works. Setting `heartRateSource: "sensor"`, `heartRateEnabled: true`, or `heartRateDevice` explicitly opts into BLE scanning even on a single adapter. On a single-adapter auto setup with a non-HR bike the BLE Heart Rate service (`0x180D`) and ANT+ HRM channel are not advertised, so a BLE-paired Garmin Edge cannot mistake the bridge for an HR-only sensor. If you use a BLE Garmin Edge with a Keiser/FTMS bike or a dual-adapter setup that does advertise HR, set `"heartRateEnabled": false` to keep the bridge power/cadence-only, or pair the Edge over ANT+ (profiles use separate channels and device IDs). The USB ANT+ stick only broadcasts; Gymnasticon has no ANT+ heart-rate receive path.
 
 Configuration options:
 

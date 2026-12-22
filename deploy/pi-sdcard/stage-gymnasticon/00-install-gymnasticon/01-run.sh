@@ -6,8 +6,8 @@ NODE_VERSION=14.21.3  # Node.js build compatible with Pi Zero/Zero W (ARMv6)
 NODE_SHASUM256=6f526790724dce3693eefdf7d23f2c82da4403dd76b9d4bbd384d733ea44a7f6
 NODE_ARCHIVE="node-v${NODE_VERSION}-linux-armv6l.tar.xz"
 NODE_URL="https://unofficial-builds.nodejs.org/download/release/v${NODE_VERSION}/${NODE_ARCHIVE}"
-export GYMNASTICON_USER=${FIRST_USER_NAME}  # inherited by on_chroot's child shell
-export GYMNASTICON_GROUP=${FIRST_USER_NAME} # keep npm install permissions aligned
+export GYMNASTICON_USER="${FIRST_USER_NAME:-pi}"  # inherited by on_chroot's child shell
+export GYMNASTICON_GROUP="${FIRST_USER_NAME:-pi}" # keep npm install permissions aligned
 BOOTFS_DIR="${ROOTFS_DIR}/boot" # Buster mounts the FAT boot partition here.
 if [ -d "${ROOTFS_DIR}/boot/firmware" ]; then
   BOOTFS_DIR="${ROOTFS_DIR}/boot/firmware" # Bookworm moved the FAT partition here.
@@ -25,9 +25,12 @@ if [ ! -x "${ROOTFS_DIR}/opt/gymnasticon/node/bin/node" ] ; then
     cd /opt/gymnasticon/node
     tar --strip-components=1 -xJf /tmp/node.tar.xz
     chown -R "${GYMNASTICON_USER}:${GYMNASTICON_GROUP}" /opt/gymnasticon
-    echo "export PATH=/opt/gymnasticon/bin:/opt/gymnasticon/node/bin:\$PATH" >> /home/pi/.profile
-    echo "raspi-config nonint get_overlay_now || export PROMPT_COMMAND=\"echo  -e '\033[1m(rw-mode)\033[0m\c'\"" >> /home/pi/.profile
-    echo "overctl -s" >> /home/pi/.profile
+    USER_NAME="${GYMNASTICON_USER:-pi}"
+    USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
+    [ -n "$USER_HOME" ] || USER_HOME="/home/$USER_NAME"
+    echo "export PATH=/opt/gymnasticon/bin:/opt/gymnasticon/node/bin:\$PATH" >> "${USER_HOME}/.profile"
+    echo "raspi-config nonint get_overlay_now || export PROMPT_COMMAND=\"echo  -e '\033[1m(rw-mode)\033[0m\c'\"" >> "${USER_HOME}/.profile"
+    echo "overctl -s" >> "${USER_HOME}/.profile"
     # Python 3.11 (Bookworm) removes the 'rU' universal newline mode used by the bundled node-gyp.
     # Patch node-gyp in place so native modules build cleanly during npm install.
     find /opt/gymnasticon/node/lib/node_modules/npm/node_modules/node-gyp -type f -name '*.py' -print0 \
@@ -137,7 +140,8 @@ apt-get remove -y --purge logrotate fake-hwclock rsyslog
 # No known default credentials: pi has no password unless configured from
 # bootfs, and root is locked regardless of pi-gen's stage1 default.
 usermod -p '!' root || passwd -l root || true
-usermod -p '!' "${FIRST_USER_NAME:-pi}" || true
+# '*' keeps password login disabled while still allowing public-key SSH auth.
+usermod -p '*' "${FIRST_USER_NAME:-pi}" || true
 rm -f /etc/systemd/system/getty@tty1.service.d/override.conf
 systemctl daemon-reload
 

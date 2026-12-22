@@ -2,10 +2,25 @@ import {EventEmitter} from 'events';
 import {spawnSync} from 'child_process';
 
 import test from '../support/tape.js';
-import {GymnasticonServer} from '../../servers/ble/index.js';
+import {GymnasticonServer, createServices} from '../../servers/ble/index.js';
 import {MultiBleServer} from '../../servers/ble/multi-server.js';
 
 const SHORT_TIMEOUT_MS = 20; // Small bound so the suite never waits on a wedged adapter.
+
+test('GymnasticonServer omits the HR service when no HR source is enabled', t => {
+  const withoutHr = createServices({includeHeartRate: false});
+  t.notOk(withoutHr.some(service => service.uuid === '180d'), '0x180D service is not created');
+  const withHr = createServices({includeHeartRate: true});
+  t.ok(withHr.some(service => service.uuid === '180d'), '0x180D service included when HR output is enabled');
+
+  const bleno = createFakeBleno();
+  const server = new GymnasticonServer(bleno, 'gym-test', {includeHeartRate: false});
+  t.equal(server.hrService, undefined, 'server has no HR service reference');
+  t.doesNotThrow(() => server.updateHeartRate(120), 'updating HR without a service is a safe no-op');
+  const withService = new GymnasticonServer(createFakeBleno(), 'gym-test', {includeHeartRate: true});
+  t.ok(withService.hrService, 'server exposes HR when requested');
+  t.end();
+});
 
 test('an expired advertising command cannot revive an adapter after stop', async t => {
   const bleno = createFakeBleno();

@@ -101,6 +101,16 @@ main() {
     chown "$USER_NAME:$USER_NAME" "${HOME_DIR}/.ssh/authorized_keys"
     chmod 600 "${HOME_DIR}/.ssh/authorized_keys"
     log "Installed the authorized SSH key from bootfs."
+    if [ -z "$SSH_PASSWORD" ]; then
+      # A shadow entry beginning with '!' makes OpenSSH reject even public-key
+      # authentication. '*' disables password login but permits SSH keys.
+      usermod -p '*' "$USER_NAME"
+      log "Unlocked ${USER_NAME} for key-only SSH login (password login remains disabled)."
+    fi
+  fi
+
+  if [ -z "$SSH_AUTHORIZED_KEY" ] && [ -z "$SSH_PASSWORD" ]; then
+    log "WARNING: SSH is enabled but neither SSH_AUTHORIZED_KEY nor SSH_PASSWORD is configured; the account remains locked."
   fi
 
   systemctl enable ssh >/dev/null 2>&1 || true

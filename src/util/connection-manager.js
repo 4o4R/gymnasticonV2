@@ -1,13 +1,31 @@
-import {disconnectPeripheral} from './noble-wrapper.js';
+import {beginPeripheralConnection, disconnectPeripheral} from './noble-wrapper.js';
+
+function wrapConnectionError(error, message) {
+  const wrapped = new Error(message);
+  if (error?.code) {
+    wrapped.code = error.code;
+  }
+  if (error?.retryable !== undefined) {
+    wrapped.retryable = error.retryable;
+  }
+  wrapped.cause = error;
+  return wrapped;
+}
 
 export class BluetoothConnectionManager {
   constructor(noble, options = {}) {
     this.noble = noble;
-    this.connectionTimeout = options.timeout || 10000;
-    this.maxRetries = options.maxRetries || 3;
+    this.connectionTimeout = Number.isFinite(options.timeout) && options.timeout >= 0
+      ? options.timeout
+      : 10000;
+    this.maxRetries = Number.isFinite(options.maxRetries) && options.maxRetries >= 0
+      ? Math.floor(options.maxRetries)
+      : 3;
     this.connections = new Map();
     this.backoffStrategy = options.backoffStrategy || 'exponential';  // exponential or linear
-    this.maxBackoff = options.maxBackoff || 5000;  // Cap backoff at 5s
+    this.maxBackoff = Number.isFinite(options.maxBackoff) && options.maxBackoff >= 0
+      ? options.maxBackoff
+      : 5000;  // Cap backoff at 5s
   }
 
   /**
@@ -37,8 +55,9 @@ export class BluetoothConnectionManager {
 
     this.connections.set(peripheral.id, connection);
 
+    const maxAttempts = Math.max(1, this.maxRetries);
     try {
-      while (connection.retryCount < this.maxRetries) {
+      while (connection.retryCount < maxAttempts) {
         if (options.isCancelled?.()) throw new Error('Bluetooth connection cancelled');
         try {
           await this.attemptConnection(connection);
@@ -48,10 +67,10 @@ export class BluetoothConnectionManager {
           connection.retryCount++;
           if (options.isCancelled?.()) throw error;
           if (error.retryable === false) {
-            throw new Error(`Connection aborted because cleanup failed: ${error.message}`);
+            throw wrapConnectionError(error, `Connection aborted because cleanup failed: ${error.message}`);
           }
-          if (connection.retryCount >= this.maxRetries) {
-            throw new Error(`Connection failed after ${this.maxRetries} retries: ${error.message}`);
+          if (connection.retryCount >= maxAttempts) {
+            throw wrapConnectionError(error, `Connection failed after ${this.maxRetries} retries: ${error.message}`);
           }
 
           // FIX #95: Use intelligent backoff instead of fixed delay
@@ -83,6 +102,7 @@ export class BluetoothConnectionManager {
 
     try {
       const connectionWork = (async () => {
+        beginPeripheralConnection(peripheral);
         await peripheral.connectAsync();
 
         if (typeof peripheral.requestMTUAsync === 'function') {
@@ -103,6 +123,7 @@ export class BluetoothConnectionManager {
       const disconnected = await this.cancelConnectionAttempt(peripheral);
       if (!disconnected) {
         error.retryable = false;
+        error.code = 'BLE_CONNECTION_CLEANUP_FAILED';
         error.message = `${error.message}; unable to confirm connection cancellation`;
       }
       throw error;

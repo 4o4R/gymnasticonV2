@@ -1,5 +1,5 @@
 import {execFileSync} from 'child_process';
-import {macAddress} from './mac-address.js';
+import {tryMacAddress} from './mac-address.js';
 import {normalizeAdapterName} from './adapter-id.js';
 import {isHciAdapterName} from './adapter-detect.js';
 
@@ -374,7 +374,12 @@ export function createNameFilter(name) {
  * @returns {FilterFunction} - the filter function
  */
 export function createAddressFilter(address) {
-  return (peripheral) => peripheral &&
-    peripheral.address &&
-    macAddress(address) == macAddress(peripheral.address)
+  const expected = tryMacAddress(address);
+  if (!expected) {
+    return () => false;
+  }
+  return (peripheral) => {
+    const found = tryMacAddress(peripheral?.address);
+    return Boolean(found && found === expected);
+  };
 }

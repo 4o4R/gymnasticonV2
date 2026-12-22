@@ -21,6 +21,7 @@ export const options = {
   'default-bike': {
     describe: '<type> fallback bike profile when autodetect fails',
     type: 'string',
+    choices: getBikeTypes().filter(type => type !== 'autodetect'),
     default: defaults.defaultBike,
   },
 

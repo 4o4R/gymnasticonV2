@@ -174,14 +174,15 @@ test('CadenceSensorClient rejects backwards and implausibly large counter deltas
 
   client.onCadenceData(cscFrame({flags: 0x02, crankRevolutions: 1000, crankEventTime: 1024}));
   client.onCadenceData(cscFrame({flags: 0x02, crankRevolutions: 0, crankEventTime: 2048}));
-  t.equal(stats[1].revolutionsSinceLastEvent, 0, 'backwards counter delta is ignored');
-  t.equal(stats[1].cadenceRpm, 0, 'a crank counter reset reports 0 RPM');
+  t.equal(stats.length, 1, 'implausible crank reset is ignored without emitting a fake zero');
 
   client.onCadenceData(cscFrame({flags: 0x02, crankRevolutions: 1, crankEventTime: 3072}));
-  t.equal(stats[2].cadenceRpm, 60, 'cadence resumes from the reset baseline');
+  t.equal(stats[1].cadenceRpm, 60, 'cadence resumes from the reset baseline');
 
   client.onCadenceData(cscFrame({flags: 0x02, crankRevolutions: 3, crankEventTime: 3073}));
-  t.equal(stats[3].cadenceRpm, 0, 'impossible cadence in one tick is rejected');
+  t.equal(stats.length, 2, 'impossible cadence in one tick is ignored');
+  client.onCadenceData(cscFrame({flags: 0x02, crankRevolutions: 5, crankEventTime: 3073}));
+  t.equal(stats.length, 2, 'a jump with zero elapsed event time is also ignored');
   t.ok(stats.every(item => item.cadenceRpm <= MAX_PLAUSIBLE_CADENCE_RPM), 'never exceeds the plausible cadence limit');
   t.end();
 });
@@ -273,6 +274,69 @@ test('combined wheel+crank sensor is shared by speed and cadence clients', async
   t.equal(characteristic.unsubscribeCalls, 1, 'last client unsubscribes');
   t.equal(noble.disconnectCalls.get(peripheral.id), 1, 'last client releases the physical link');
   t.equal(characteristic.listenerCount('data'), 0, 'no listeners remain');
+  t.end();
+});
+
+test('CSC release bounds a silent unsubscribe so shutdown and reconnect cannot hang', async t => {
+  const noble = new FakeGattNoble();
+  const peripheral = noble.createPeripheral({localName: 'Wahoo Speed'});
+  const client = new SpeedSensorClient(noble, {
+    logger: silentLogger,
+    scanCoordinator: {acquire: async () => true, release: async () => false},
+    statTimeout: 0,
+    unsubscribeTimeoutMs: 20,
+  });
+  const connecting = client.connect();
+  await flush();
+  noble.emit('discover', peripheral);
+  await connecting;
+  const characteristic = noble.findCharacteristic(peripheral);
+  characteristic.unsubscribeAsync = () => new Promise(() => {});
+  const started = Date.now();
+  await client.disconnect();
+  t.ok(Date.now() - started < 1000, 'disconnect completes even when unsubscribe never resolves');
+  t.equal(noble.disconnectCalls.get(peripheral.id), 1, 'physical link is still released');
+  t.equal(client.isConnected, false, 'client state is cleared');
+  t.end();
+});
+
+test('separate speed-only and cadence-only CSC sensors do not trap the second client on the wrong link', async t => {
+  const noble = new FakeGattNoble();
+  const speedPeripheral = noble.createPeripheral({id: 'speed-only', localName: 'Wahoo RPM Speed'});
+  const cadencePeripheral = noble.createPeripheral({id: 'cadence-only', localName: 'Wahoo RPM Cadence'});
+  const coordinator = {acquire: async () => true, release: async () => false};
+  const options = {
+    logger: silentLogger,
+    scanCoordinator: coordinator,
+    statTimeout: 0,
+    connectTimeout: 0.05,
+    retryDelay: 60000,
+  };
+  const speed = new SpeedSensorClient(noble, options);
+  const cadence = new CadenceSensorClient(noble, options);
+
+  const speedConnecting = speed.connect();
+  await flush();
+  noble.emit('discover', speedPeripheral);
+  await speedConnecting;
+  noble.emitCharacteristicData(speedPeripheral, cscFrame({
+    flags: 0x01,
+    wheelRevolutions: 10,
+    wheelEventTime: 1024,
+  }));
+
+  const cadenceConnecting = cadence.connect();
+  await flush();
+  noble.emit('discover', cadencePeripheral);
+  await cadenceConnecting;
+
+  t.equal(speed.isConnected, true, 'speed sensor remains connected');
+  t.equal(cadence.isConnected, true, 'cadence client connects to its own sensor');
+  t.equal(cadence.peripheral?.id, 'cadence-only', 'cadence skips the wheel-only endpoint and scans for its sensor');
+  t.equal(noble.connectCalls.get('speed-only'), 1, 'speed link is not stolen or reopened');
+  t.equal(noble.connectCalls.get('cadence-only'), 1, 'second physical link is opened for the cadence sensor');
+  await speed.disconnect();
+  await cadence.disconnect();
   t.end();
 });
 

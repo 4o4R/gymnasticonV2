@@ -72,6 +72,16 @@ test('validateConfigValues normalizes kebab-case and camelCase spellings', t => 
   t.end();
 });
 
+test('validateConfigValues rejects autodetect as the fallback defaultBike', t => {
+  const invalid = validate({defaultBike: 'autodetect'});
+  t.equal(invalid.config.defaultBike, defaults.defaultBike, 'nested autodetect fallback is replaced by the schema default');
+  t.ok(invalid.invalidKeys.defaultBike, 'autodetect fallback is recorded as invalid');
+  const valid = validate({defaultBike: 'ic4'});
+  t.equal(valid.config.defaultBike, 'ic4', 'concrete fallback profiles remain valid');
+  t.notOk(valid.invalidKeys.defaultBike, 'valid defaultBike has no error');
+  t.end();
+});
+
 test('validateConfigValues rejects string numbers instead of coercing them', t => {
   const result = validate({
     powerOffset: '5',
@@ -136,7 +146,7 @@ test('validateConfigValues rejects quoted booleans and keeps real booleans', t =
     bleMultiOutput: 'false',
     speedSensorEnabled: false,
   });
-  t.equal(result.config.antEnabled, false, 'quoted antEnabled falls back to default false (ANT stays off)');
+  t.notOk('antEnabled' in result.config, 'invalid optional antEnabled is unset so antAuto applies');
   t.equal(result.config.antAuto, true, 'quoted antAuto falls back to default true');
   t.equal(result.config.antHrmEnabled, true, 'quoted antHrmEnabled falls back to default true');
   t.notOk('heartRateEnabled' in result.config, 'invalid optional boolean is unset');

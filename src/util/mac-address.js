@@ -28,6 +28,17 @@ export function macAddress(str) {
   return (new MacAddress(str)).toString();
 }
 
+export function tryMacAddress(str) {
+  if (str === undefined || str === null || str === '') {
+    return null;
+  }
+  try {
+    return macAddress(str);
+  } catch (_error) {
+    return null;
+  }
+}
+
 /**
  * Validate MAC address string format.
  */

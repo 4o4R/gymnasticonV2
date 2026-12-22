@@ -53,7 +53,7 @@ export const defaults = {
   // ANT+ server options
   antDeviceId: 21234,            // deterministic default for ANT+ device ID
   antAuto: true,                 // auto-enable ANT+ when a stick is detected
-  antEnabled: false,             // explicit override for ANT+ broadcasting
+  antEnabled: undefined,         // explicit override for ANT+ broadcasting (unset falls back to antAuto)
   antHrmEnabled: true,           // additive ANT+ heart-rate monitor broadcast
   antFeCEnabled: true,           // additive ANT+ FE-C indoor trainer broadcast (telemetry only)
   antSplitSpeedCadenceEnabled: true, // additive dedicated ANT+ bike speed/cadence broadcast

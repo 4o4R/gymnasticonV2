@@ -161,9 +161,9 @@ export function buildPowerPage({eventCount = 0, cadence = 0, accumulatedPower = 
     0x10,
     byte(eventCount),
     0xff, // pedal power not used
-    clampRound(cadence, 0, 0xff, 0),
-    ...le16(accumulatedPower),
-    ...le16(power),
+    clampRound(cadence, 0, 0xfe, 0),
+    ...le16(clampRound(accumulatedPower, 0, 0xffff, 0)),
+    ...le16(clampRound(power, 0, 0xffff, 0)),
   ];
 }
 
@@ -316,7 +316,7 @@ export function buildFeTrainerPage({
   status = 0,
   flags = 0x33,
 } = {}) {
-  const cadenceByte = clampRound(cadence, 0, 0xff, 0xff);
+  const cadenceByte = clampRound(cadence, 0, 0xfe, 0xff);
   const power12 = clampRound(power, 0, 0x0fff, 0);
   const powerAndStatus = power12 | ((byte(status) & 0x0f) << 12);
   return [
@@ -464,6 +464,8 @@ export class AntServer {
     this.hrmBeatAccumulator = 0;
     this.hrmElapsedSeconds = 0;
     this.hrmPageCount = 0;
+    this.hrmPatternStep = 0;
+    this.hrmToggleStep = 0;
     this.hrmPage = 0;
     this.hrmPageToggle = 0;
 
@@ -722,6 +724,42 @@ export class AntServer {
   }
 
   /**
+   * Enable or disable the additive HRM channel while stopped or broadcasting.
+   * @param {boolean} enabled
+   */
+  setHrmEnabled(enabled) {
+    const next = Boolean(enabled);
+    if (next === this.hrmEnabled) {
+      return;
+    }
+    const active = this._isRunning && !this._faulted && !this._suspended;
+    if (!next && active) {
+      this.safeWrite(Ant.Messages.closeChannel(this.hrChannel));
+      this.safeWrite(Ant.Messages.unassignChannel(this.hrChannel));
+    }
+    if (this.hrmInterval) {
+      this.hrmInterval.cancel();
+      this.hrmInterval = null;
+    }
+    this.hrmEnabled = next;
+    if (next) {
+      this.hrmInterval = new Timer(HRM_BROADCAST_INTERVAL, { immediate: true });
+      this.hrmInterval.on('timeout', this.onHrmInterval.bind(this));
+    }
+    if (!next || !active) {
+      return;
+    }
+    for (const message of openChannelMessages(this.hrChannel, this.hrDeviceId, HRM_DEVICE_TYPE, HRM_PERIOD)) {
+      if (!this.safeWrite(message)) {
+        return;
+      }
+    }
+    if (!this._suspended) {
+      this.hrmInterval.reset();
+    }
+  }
+
+  /**
    * Start the ANT+ server (setup channels and start broadcasting).
    */
   start() {
@@ -838,7 +876,8 @@ export class AntServer {
       return;
     }
     const {channel, power, cadence} = this;
-    this.accumulatedPower = (this.accumulatedPower + toFiniteOrZero(power)) & 0xffff;
+    const accumulatedSample = clampRound(power, 0, 0xffff, 0) & 0xffff;
+    this.accumulatedPower = (this.accumulatedPower + accumulatedSample) & 0xffff;
     this.powerPageCount++;
     let page;
     if (this.powerPageCount % 130 === 0) {
@@ -924,14 +963,16 @@ export class AntServer {
       this.hrmBeatAccumulator = after - newBeats;
     }
     this.hrmPageCount++;
-    const pageNumber = this.hrmPageCount % 64 === 0 ? 0x01 : 0x00;
-    if (pageNumber !== this.hrmPage) {
-      this.hrmPage = pageNumber;
-      this.hrmPageToggle ^= 1;
-    }
+    const backgroundPage = this.hrmPatternStep >= 64;
+    this.hrmPatternStep = (this.hrmPatternStep + 1) % 68;
+    const pageNumber = backgroundPage ? 0x01 : 0x00;
+    const toggle = Math.floor(this.hrmToggleStep / 4) & 1;
+    this.hrmToggleStep = (this.hrmToggleStep + 1) % 8;
+    this.hrmPage = pageNumber;
+    this.hrmPageToggle = toggle;
     const page = buildHrmPage({
       page: pageNumber,
-      toggle: Boolean(this.hrmPageToggle),
+      toggle: Boolean(toggle),
       operatingTime: this.hrmOperatingTime,
       beatEventTime: this.hrmBeatEventTime,
       beatCount: this.hrmBeatCount,

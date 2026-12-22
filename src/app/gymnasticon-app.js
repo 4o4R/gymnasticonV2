@@ -60,14 +60,12 @@ export class GymnasticonApp {
       powerScale: appDefaults.powerScale,
       powerOffset: appDefaults.powerOffset,
     });
-    this.metricsProcessor = this.options.metricsProcessor || new MetricsProcessor({
-      smoothingFactor: this.options.powerSmoothing,
-    });
-    this.healthMonitor = this.options.healthMonitor || new HealthMonitor(this.options.healthCheckInterval);
-    this.connectionManager = this.options.connectionManager || new BluetoothConnectionManager(this.options.noble, {
-      timeout: this.options.connectionTimeout,
-      maxRetries: this.options.connectionRetries,
-    });
+    this.injectedMetricsProcessor = this.options.metricsProcessor || null;
+    this.injectedHealthMonitor = this.options.healthMonitor || null;
+    this.injectedConnectionManager = this.options.connectionManager || null;
+    this.metricsProcessor = null;
+    this.healthMonitor = null;
+    this.connectionManager = null;
 
     this.app = null; // Will hold the underlying App once start() runs.
   }
@@ -106,6 +104,22 @@ export class GymnasticonApp {
     }
 
     mergedOptions.configManager = this.configManager;
+    // Helpers are built from the effective merged settings (including JSON
+    // values), unless the caller injected explicit instances for tests/runtime.
+    if (!this.metricsProcessor) {
+      this.metricsProcessor = this.injectedMetricsProcessor || new MetricsProcessor({
+        smoothingFactor: mergedOptions.powerSmoothing,
+      });
+    }
+    if (!this.healthMonitor) {
+      this.healthMonitor = this.injectedHealthMonitor || new HealthMonitor(mergedOptions.healthCheckInterval);
+    }
+    if (!this.connectionManager) {
+      this.connectionManager = this.injectedConnectionManager || new BluetoothConnectionManager(mergedOptions.noble, {
+        timeout: mergedOptions.connectionTimeout,
+        maxRetries: mergedOptions.connectionRetries,
+      });
+    }
     mergedOptions.metricsProcessor = this.metricsProcessor;
     mergedOptions.healthMonitor = this.healthMonitor;
     mergedOptions.connectionManager = this.connectionManager;
@@ -184,13 +198,42 @@ export class GymnasticonApp {
       serverAdapters: mergedOptions.serverAdapters,
     }));
 
-    this.app = new App(mergedOptions);
-    await this.app.start();
+    try {
+      this.app = new App(mergedOptions);
+      await this.app.start();
+    } catch (error) {
+      if (this.healthMonitor?.stop) {
+        try {
+          this.healthMonitor.stop();
+        } catch (_stopError) {
+          // Preserve the startup error.
+        }
+      }
+      throw error;
+    }
   }
 
   async stop() {
-    if (this.app) {
-      await this.app.stop();
+    let firstError = null;
+    try {
+      if (this.app) {
+        await this.app.stop();
+      }
+    } catch (error) {
+      firstError = error;
+    } finally {
+      if (this.healthMonitor?.stop) {
+        try {
+          await this.healthMonitor.stop();
+        } catch (error) {
+          if (!firstError) {
+            firstError = error;
+          }
+        }
+      }
+    }
+    if (firstError) {
+      throw firstError;
     }
   }
 }

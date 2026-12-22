@@ -2,7 +2,7 @@ import test from '../support/tape.js';
 import {Ic5BikeClient, matchesIc5Name} from '../../bikes/ic5.js';
 
 test('matchesIc5Name() accepts IC5 and bike-specific names only', t => {
-  t.plan(9);
+  t.plan(12);
   t.equal(matchesIc5Name({advertisement: {localName: 'IC5 Bike'}}), true, 'IC5 short name');
   t.equal(matchesIc5Name({advertisement: {localName: 'Life Fitness IC5'}}), true, 'Life Fitness IC5');
   t.equal(matchesIc5Name({advertisement: {localName: 'Life Fitness Indoor Bike'}}), true, 'Life Fitness indoor bike');
@@ -10,6 +10,9 @@ test('matchesIc5Name() accepts IC5 and bike-specific names only', t => {
   t.equal(matchesIc5Name({advertisement: {localName: 'Life Fitness Treadmill'}}), false, 'other Life Fitness equipment');
   t.equal(matchesIc5Name({advertisement: {localName: 'Life Fitness'}}), false, 'bare brand is ambiguous');
   t.equal(matchesIc5Name({advertisement: {localName: 'IC Bike'}}), false, 'IC4 name is not an IC5');
+  t.equal(matchesIc5Name({advertisement: {localName: 'Nordic5'}}), false, 'Nordic5 is not an IC5');
+  t.equal(matchesIc5Name({advertisement: {localName: 'Sonic5'}}), false, 'Sonic5 is not an IC5');
+  t.equal(matchesIc5Name({advertisement: {localName: 'Music5'}}), false, 'Music5 is not an IC5');
   t.equal(matchesIc5Name({advertisement: {}}), false, 'missing name');
   t.equal(matchesIc5Name(null), false, 'missing peripheral');
   t.end();

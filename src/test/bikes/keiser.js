@@ -411,6 +411,26 @@ test('KeiserBikeClient falls back to the captured payload signature when no equi
 });
 
 
+test('KeiserBikeClient does not mix factory-default equipmentId 0 consoles with distinct MACs', t => {
+  const client = new KeiserBikeClient(undefined);
+  const consoleA = fakeConsole({address: 'c0:ff:ee:00:00:01', equipmentId: 0});
+  const consoleB = fakeConsole({address: 'c0:ff:ee:00:00:02', equipmentId: 0});
+  client.peripheral = consoleA;
+  client.peripheralId = consoleA.id;
+  client.peripheralAddress = consoleA.address;
+  client.peripheralEquipmentId = 0;
+  client.peripheralName = consoleA.advertisement.localName;
+  client.peripheralSignature = '02010630';
+
+  t.ok(client.isMatchingPeripheral(consoleA), 'accepts the connected console');
+  t.notOk(client.isMatchingPeripheral(consoleB), 'rejects another factory-default console on a different MAC');
+  t.ok(client.isMatchingPeripheral({...consoleB, address: 'unknown'}),
+    'still allows the equipmentId fallback when no usable address exists');
+  client.peripheral = fakeConsole({address: 'unknown'});
+  t.equal(client.address, 'unknown', 'unknown address getter is safe instead of throwing');
+  t.end();
+});
+
 test('createKeiserSpeedEstimator() computes and holds speed after two observed distance changes', t => {
   t.plan(6);
   let time = 0;

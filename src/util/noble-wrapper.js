@@ -13,6 +13,17 @@ const NOBLE_REQUEST = '@abandonware/noble';
 
 export const CONNECT_TIMEOUT_MS = 10000;
 const connectionCancellations = new WeakMap();
+const connectionAttempts = new WeakMap();
+
+/** Mark the start of a new connection attempt so stale cleanup cannot touch it. */
+export function beginPeripheralConnection(peripheral) {
+  if (!peripheral || (typeof peripheral !== 'object' && typeof peripheral !== 'function')) {
+    return 0;
+  }
+  const next = (connectionAttempts.get(peripheral) || 0) + 1;
+  connectionAttempts.set(peripheral, next);
+  return next;
+}
 
 /** Release a link, including noble's pending or queued LE connection attempts. */
 export function disconnectPeripheral(peripheral, timeoutMs = 1000) {
@@ -33,6 +44,7 @@ export function disconnectPeripheral(peripheral, timeoutMs = 1000) {
   }
 
   const pending = Boolean(bindings && id && peripheral.state !== 'connected' && bindings._pendingConnectionUuid === id);
+  const attemptToken = connectionAttempts.get(peripheral) || 0;
   let operation;
   const releaseCache = () => {
     // The cache only coordinates in-flight requests. A timeout/failure must
@@ -85,8 +97,12 @@ export function disconnectPeripheral(peripheral, timeoutMs = 1000) {
     };
     const onConnect = error => {
       // LE Create Connection Cancel races a successful connection. Keep this
-      // listener even after the cleanup budget expires to release that late link.
+      // listener even after the cleanup budget expires to release that late link,
+      // unless a newer connection attempt now owns the reusable peripheral object.
       peripheral.removeListener?.('connect', onConnect);
+      if ((connectionAttempts.get(peripheral) || 0) !== attemptToken) {
+        return;
+      }
       if (error) {
         finish(true);
       } else if (settled) {
@@ -144,9 +160,12 @@ export async function connectWithTimeout(peripheral, timeoutMs = CONNECT_TIMEOUT
     }, timeoutMs);
   });
 
+  const attemptToken = beginPeripheralConnection(peripheral);
   const connection = peripheral.connectAsync();
   connection.then(() => {
-    if (abandoned) void disconnectPeripheral(peripheral);
+    if (abandoned && (connectionAttempts.get(peripheral) || 0) === attemptToken) {
+      void disconnectPeripheral(peripheral);
+    }
   }, () => {});
   try {
     await Promise.race([connection, deadline]);
@@ -472,6 +491,7 @@ export const initializeBluetooth = async (adapter = 'hci0', options = {}) => {
     const connect = async (peripheral, retries = 3) => {
       for (let i = 0; i < retries; i++) {
         try {
+          beginPeripheralConnection(peripheral);
           await peripheral.connectAsync();
           return true;
         } catch (err) {

@@ -12,7 +12,7 @@ import {HeartRateClient} from '../../hr/heart-rate-client.js';
 import {BleServer} from '../../util/ble-server.js';
 import {stopBluetoothStack} from '../../util/bluetooth-shutdown.js';
 import {BluetoothConnectionManager} from '../../util/connection-manager.js';
-import {disconnectPeripheral} from '../../util/noble-wrapper.js';
+import {beginPeripheralConnection, disconnectPeripheral} from '../../util/noble-wrapper.js';
 import {Logger} from '../../util/logger.js';
 
 test('Logger exposes warn so recovery paths do not throw unhandled TypeErrors', t => {
@@ -77,6 +77,70 @@ test('disconnectPeripheral retries after a timeout instead of caching false', as
   t.equal(second, true, 'a later force-drop retries and succeeds');
   t.equal(disconnectCalls, 2, 'disconnect was attempted again after the timeout');
   t.equal(peripheral.state, 'disconnected', 'the link is released');
+  t.end();
+});
+
+test('disconnectPeripheral late-connect cleanup cannot detach a newer connection attempt', async t => {
+  const peripheral = new EventEmitter();
+  peripheral.id = 'device-reused';
+  peripheral.state = 'connecting';
+  peripheral._noble = {
+    _bindings: {
+      _pendingConnectionUuid: 'device-reused',
+      _hci: {_socket: {write() {}}},
+    },
+  };
+  let disconnectCalls = 0;
+  peripheral.disconnect = () => {
+    disconnectCalls += 1;
+    peripheral.state = 'disconnected';
+    peripheral.emit('disconnect');
+  };
+
+  t.equal(await disconnectPeripheral(peripheral, 10), false, 'pending cancellation times out');
+  t.equal(peripheral.listenerCount('connect'), 1, 'late-connect guard is held after the timeout');
+  beginPeripheralConnection(peripheral);
+  peripheral.state = 'connected';
+  peripheral.emit('connect', null);
+  await new Promise(resolve => setImmediate(resolve));
+  t.equal(disconnectCalls, 0, 'stale cleanup does not disconnect the newer healthy link');
+  t.equal(peripheral.listenerCount('connect'), 0, 'stale listener removes itself');
+  t.end();
+});
+
+test('BluetoothConnectionManager preserves BLE_CONNECTION_CLEANUP_FAILED and honors retries: 0', async t => {
+  const pending = new EventEmitter();
+  pending.id = 'stuck-link';
+  pending.state = 'connecting';
+  pending.connectAsync = () => new Promise(() => {});
+  const manager = new BluetoothConnectionManager(null, {timeout: 5, maxRetries: 2});
+  manager.cancelConnectionAttempt = async () => false;
+  try {
+    await manager.connect(pending);
+    t.fail('connection should fail');
+  } catch (error) {
+    t.equal(error.code, 'BLE_CONNECTION_CLEANUP_FAILED', 'cleanup failure code survives the wrapper');
+    t.equal(error.retryable, false, 'retryable flag survives');
+    t.ok(error.cause, 'original error is retained as the cause');
+    t.match(error.message, /cleanup failed/, 'message explains cleanup failure');
+  }
+
+  const retryPeripheral = new EventEmitter();
+  retryPeripheral.id = 'no-retries';
+  let attempts = 0;
+  retryPeripheral.connectAsync = async () => {
+    attempts += 1;
+    throw new Error('connect denied');
+  };
+  retryPeripheral.disconnectAsync = async () => {};
+  const zeroManager = new BluetoothConnectionManager(null, {timeout: 20, maxRetries: 0});
+  try {
+    await zeroManager.connect(retryPeripheral);
+    t.fail('connection should fail');
+  } catch (error) {
+    t.match(error.message, /after 0 retries/, 'reports zero retries');
+  }
+  t.equal(attempts, 1, 'connectionRetries: 0 still performs exactly one initial attempt');
   t.end();
 });
 
@@ -285,6 +349,8 @@ test('manual installer documentation installs node-gyp before deriving its path'
   t.ok(useIndex > verifyIndex, 'verified node-gyp path is used by npm install');
 
   t.match(readme, /npm install --production/, 'manual install uses --production (honored by npm 6 on Node 14)');
+  t.match(readme, /npm install --production --unsafe-perm/, 'manual install passes --unsafe-perm for npm 6 lifecycle scripts');
+  t.match(readme, /npm install -g node-gyp@9 --unsafe-perm/, 'manual node-gyp install passes --unsafe-perm');
   t.match(readme, /npm_config_python=\/usr\/bin\/python3/, 'manual install keeps npm_config_python');
   t.match(readme, /CXXFLAGS=-std=gnu\+\+14/, 'manual install keeps CXXFLAGS');
   t.end();
@@ -402,9 +468,10 @@ test('boot guard units avoid ExecCondition for systemd 241 compatibility', t => 
   t.match(mods, /\/boot\/firmware\/gymnasticon\.json/, 'mods gate checks the Bookworm boot path');
   t.match(mods, /\/boot\/gymnasticon\.json/, 'mods gate checks the Buster boot path');
   const modsGuardIndex = mods.indexOf('exit 0');
-  const modsInstallIndex = mods.indexOf('install -o pi -g pi -m 644');
+  const modsInstallIndex = mods.indexOf('install -m 644 "$src" /etc/gymnasticon.json');
   t.ok(modsGuardIndex >= 0 && modsInstallIndex > modsGuardIndex, 'mods gate skips the copy when no boot config exists');
-  t.match(mods, /install -o pi -g pi -m 644 "\$src" \/etc\/gymnasticon\.json/, 'mods gate still copies the user config');
+  t.match(mods, /install -m 644 "\$src" \/etc\/gymnasticon\.json/, 'mods gate still copies the user config');
+  t.notOk(/-o pi -g pi/.test(mods), 'mods gate no longer hardcodes the pi user');
   t.end();
 });
 

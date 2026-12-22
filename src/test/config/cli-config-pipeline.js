@@ -151,7 +151,7 @@ test('JSON antAuto false/true/undefined and CLI overrides resolve coherently', a
 
   await withConfig(JSON.stringify({antEnabled: 'false'}), async file => {
     const invalid = await pipeline(['--config', file]);
-    t.equal(invalid.options.antEnabled, false, 'quoted antEnabled falls back to default false, not ANT+ on');
+    t.equal(invalid.options.antEnabled, true, 'quoted antEnabled falls back to antAuto (enabled)');
     t.ok(invalid.loaded.invalidKeys.antEnabled, 'quoted antEnabled flagged invalid');
   });
   t.end();
@@ -232,7 +232,7 @@ test('invalid JSON value types warn and fall back per key through the pipeline',
     t.equal(result.options.bikeReceiveTimeout, 10, 'quoted receive timeout falls back to default 10');
     t.equal(result.options.bikeDisconnectTimeout, 60, 'quoted disconnect timeout falls back to default');
     t.equal(result.options.serverReconnectGrace, 60, 'quoted grace falls back to default');
-    t.equal(result.options.antEnabled, false, 'quoted antEnabled does not leave ANT+ on');
+    t.equal(result.options.antEnabled, true, 'quoted antEnabled falls back to antAuto (enabled)');
     t.equal(result.options.bike, 'autodetect', 'unknown bike falls back safely');
     t.equal(result.options.heartRateSource, 'auto', 'unknown heartRateSource falls back');
     t.equal(result.options.ic4Address, undefined, 'invalid MAC is unset');

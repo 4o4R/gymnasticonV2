@@ -22,11 +22,19 @@ function clearDependencyCache(request) {
   }
 }
 
-function guardSharedAdapter(bleno) {
+export function guardSharedAdapter(bleno) {
   const bindings = bleno._bindings;
   if (!bindings || bleno.__gymnasticonAdvertising) return;
   const gap = bindings._gap;
   const hci = bindings._hci;
+  if (!gap || !hci ||
+      typeof gap.restartAdvertising !== 'function' ||
+      typeof gap.stopAdvertising !== 'function' ||
+      typeof hci.once !== 'function' ||
+      typeof hci.removeListener !== 'function' ||
+      typeof bindings.onDisconnComplete !== 'function') {
+    return;
+  }
   const health = {restartAt: null, error: null};
   bleno.__gymnasticonAdvertising = health;
 
