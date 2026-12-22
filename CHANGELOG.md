@@ -1,5 +1,16 @@
 # Changelog
 
+## [3.5.2] - 2026-12-22
+### Fixed
+- Recovery and logging paths now run through a logger that actually has `warn()`. Failed BLE advertising at ride start no longer throws and drops the bike, and sensor warnings/timeouts no longer cause an uncaught `TypeError`.
+- FTMS split-record assembly discards an expired More Data fragment instead of merging stale power/cadence into a later record (an old 200 W fragment can no longer flash back after the bike stops).
+- IC8 CSC speed and cadence reject implausible counter-reset deltas, so a console counter reset cannot broadcast an enormous speed or RPM spike.
+- Peloton keeps a serial error sink while closing a failed port; late write-error events are absorbed instead of terminating the process.
+- A combined wheel+crank BLE sensor can be shared even when it stops advertising after the first client connects: the second CSC client joins the live GATT link without waiting for another discovery event.
+- Adapter roles derived by CLI hardware detection are marked as derived and recomputed when a USB radio is unplugged; explicit `serverAdapter`/`serverAdapters` settings remain sticky.
+- Configuration accepts the legacy quoted `antDeviceId` spelling (e.g. `"34567"`) while still validating the integer range.
+- The bootfs SSH opt-in service queues `systemctl stop/restart ssh` with `--no-block` to avoid a systemd ordering deadlock.
+
 ## [3.5.1] - 2026-12-22
 ### Fixed
 - Restored `tape` as a devDependency and lockfile entry. The test harness imports it, so removing it as an unused production dependency broke `npm ci` in CI (`Cannot find module 'tape'`). All runtime dependencies are unchanged.

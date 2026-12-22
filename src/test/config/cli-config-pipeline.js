@@ -365,6 +365,21 @@ test('mixed kebab-case and camelCase JSON covers every option group', async t =>
   t.end();
 });
 
+test('adapter role metadata distinguishes CLI-derived output lists from explicit ones', async t => {
+  const auto = await pipeline([]);
+  t.deepEqual(auto.options.serverAdapters, ['hci0'], 'derived list is populated');
+  t.equal(auto.options.serverAdaptersExplicit, false, 'derived list stays recomputable');
+
+  const explicitFlag = await pipeline(['--server-adapters', 'hci0']);
+  t.equal(explicitFlag.options.serverAdaptersExplicit, true, 'CLI list is explicit');
+
+  await withConfig(JSON.stringify({serverAdapters: ['hci0']}), async file => {
+    const fromConfig = await pipeline(['--config', file]);
+    t.equal(fromConfig.options.serverAdaptersExplicit, true, 'config list is explicit');
+  });
+  t.end();
+});
+
 test('ConfigManager logs clear warnings for malformed and invalid settings', async t => {
   const defaults = {bike: 'autodetect', defaultBike: 'keiser', serverName: 'GymnasticonV2'};
   await withConfig('{"powerOffset": "5", "bike": "ic4"}', async file => {

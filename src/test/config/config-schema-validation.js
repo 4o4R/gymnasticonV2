@@ -188,6 +188,13 @@ test('validateConfigValues enforces integer ranges for ports, IDs and retries', 
   t.equal(result.config.connectionRetries, defaults.connectionRetries, 'negative retries fall back');
   t.equal(result.config.powerSmoothing, defaults.powerSmoothing, 'smoothing > 1 falls back');
 
+  const quoted = validate({antDeviceId: '34567'});
+  t.equal(quoted.config.antDeviceId, 34567, 'legacy quoted ANT+ device ID still works');
+  t.deepEqual(quoted.warnings, [], 'valid quoted ANT+ device ID does not warn');
+  const badQuoted = validate({antDeviceId: '34567x'});
+  t.equal(badQuoted.config.antDeviceId, defaults.antDeviceId, 'non-numeric quoted ANT+ device ID falls back');
+  t.ok(badQuoted.invalidKeys.antDeviceId, 'non-numeric quoted ANT+ device ID is recorded invalid');
+
   const fractions = validate({keiserEquipmentId: 1.5, botPort: 3000.5, connectionRetries: 1.5, powerSmoothing: 0.5});
   t.notOk('keiserEquipmentId' in fractions.config, 'fractional equipment ID rejected');
   t.equal(fractions.config.botPort, defaults.botPort, 'fractional port rejected');

@@ -6,8 +6,8 @@ import {decodePeloton, PelotonBikeClient, validatePelotonFrame} from '../../bike
 const CADENCE_FRAME = Buffer.from('f14103323930d0', 'hex');
 const POWER_FRAME = Buffer.from('f14405363333323038', 'hex');
 
-function createSerialHarness({openPending = false} = {}) {
-  const harness = {port: null, ports: [], parser: null, delimiterOptions: null};
+function createSerialHarness({openPending = false, failWrites = false} = {}) {
+  const harness = {port: null, ports: [], parser: null, delimiterOptions: null, failWrites};
 
   class FakePort extends EventEmitter {
     constructor(path, opts) {
@@ -39,6 +39,10 @@ function createSerialHarness({openPending = false} = {}) {
     }
     write(data, callback) {
       this.writes.push(data);
+      if (harness.failWrites) {
+        if (callback) callback(new Error('EIO'));
+        return;
+      }
       if (callback) callback();
     }
     drain(callback) {
@@ -150,6 +154,21 @@ test('PelotonBikeClient routes serial errors and closes instead of crashing', as
   t.equal(client.state, 'disconnected', 'client disconnects after a serial error');
   t.equal(disconnects, 1, 'disconnect emitted once');
   t.notOk(client.intervalHandles.poll, 'polling stopped');
+  t.end();
+});
+
+test('PelotonBikeClient write failures do not leave an unhandled serial error', async t => {
+  const {harness, createClient} = createSerialHarness({failWrites: true});
+  const client = createClient();
+  let disconnects = 0;
+  client.on('disconnect', () => disconnects++);
+  await client.connect();
+
+  t.doesNotThrow(() => client.pollMetric(harness.port), 'a failed write is handled');
+  t.equal(client.state, 'disconnected', 'write failure tears down the link');
+  t.equal(disconnects, 1, 'one disconnect is emitted');
+  t.doesNotThrow(() => harness.port.emit('error', new Error('late serial write error')),
+    'a late error event from the closing port is absorbed instead of crashing');
   t.end();
 });
 

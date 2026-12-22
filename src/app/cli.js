@@ -304,6 +304,7 @@ export function buildRuntimeOptions({
     }
 
     const explicitServerAdapters = normalizeAdapterList(merged.serverAdapters);
+    const serverAdaptersExplicit = explicitServerAdapters.length > 0;
     const serverAdapterExplicit = provided.has('serverAdapter') || Boolean(config.serverAdapter);
     const serverAdapters = buildServerAdapters({
         explicit: explicitServerAdapters,
@@ -319,6 +320,7 @@ export function buildRuntimeOptions({
         merged.serverAdapter = serverAdapters[0];
     }
     merged.serverAdapterExplicit = serverAdapterExplicit;
+    merged.serverAdaptersExplicit = serverAdaptersExplicit;
 
     const cliAntAuto = provided.has('antAuto') ? argv.antAuto : undefined;
     let effectiveAntAuto;

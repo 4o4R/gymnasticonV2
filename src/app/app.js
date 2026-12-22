@@ -277,7 +277,11 @@ export class App {
 
     this.multiRoleInfo = opts.multiRoleInfo || isSingleAdapterMultiRoleCapable();
     // A user-supplied adapter list (or pinned primary) must survive hotplug refreshes.
-    this.serverAdaptersExplicit = normalizeAdapterList(opts.serverAdapters).length > 0 || Boolean(opts.serverAdapterExplicit);
+    // A list derived from hardware detection (opts.serverAdaptersExplicit === false)
+    // must stay recomputable when a dongle is added or removed.
+    this.serverAdaptersExplicit = opts.serverAdaptersExplicit === true ||
+      (opts.serverAdaptersExplicit !== false && normalizeAdapterList(opts.serverAdapters).length > 0) ||
+      Boolean(opts.serverAdapterExplicit);
     this.serverAdapters = resolveServerAdapters(opts, this.multiRoleInfo);
     if (this.serverAdapters.length) {
       this.opts.serverAdapters = this.serverAdapters;

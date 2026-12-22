@@ -13,6 +13,23 @@ import {BleServer} from '../../util/ble-server.js';
 import {stopBluetoothStack} from '../../util/bluetooth-shutdown.js';
 import {BluetoothConnectionManager} from '../../util/connection-manager.js';
 import {disconnectPeripheral} from '../../util/noble-wrapper.js';
+import {Logger} from '../../util/logger.js';
+
+test('Logger exposes warn so recovery paths do not throw unhandled TypeErrors', t => {
+  const calls = [];
+  const logger = new Logger({
+    log: (...args) => calls.push(['log', ...args]),
+    warn: (...args) => calls.push(['warn', ...args]),
+    error: (...args) => calls.push(['error', ...args]),
+    debug: (...args) => calls.push(['debug', ...args]),
+  });
+  t.equal(typeof logger.warn, 'function', 'warn method exists');
+  t.doesNotThrow(() => logger.warn('recovery warning', new Error('boom')), 'warn does not throw');
+  t.equal(calls[0][0], 'warn', 'warning routed to console.warn');
+  t.match(calls[0][1], /^\[\d{4}-/, 'warning keeps the timestamped prefix');
+  t.equal(calls[0][2], 'recovery warning', 'warning message preserved');
+  t.end();
+});
 
 test('BluetoothConnectionManager cancels a timed-out physical connection', async t => {
   const peripheral = new EventEmitter();

@@ -29,6 +29,8 @@ function resolveNoble() {
 const CSC_SERVICE_UUID = '1816'; // Cycling Speed and Cadence service for cadence data.
 const CSC_MEASUREMENT_UUID = '2a5b'; // CSC Measurement characteristic.
 const WHEEL_CIRCUMFERENCE_DEFAULT_M = 2.1; // 28" wheel circumference used for CSC speed fallback.
+const MAX_IC8_WHEEL_SPEED_MPS = 60; // Reject counter resets/wrap errors as implausible sprint speed.
+const MAX_IC8_CADENCE_RPM = 300; // Reject counter resets/wrap errors as implausible cadence.
 
 function normalizeUuid(uuid) { // Accept both 16-bit and full Bluetooth SIG base UUIDs.
   const text = String(uuid).toLowerCase();
@@ -366,9 +368,17 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     }
     const seconds = deltaTime / 1024; // CSC timestamps use 1/1024 second resolution.
     const circumference = this.config.wheelCircumferenceM ?? WHEEL_CIRCUMFERENCE_DEFAULT_M;
+    const speed = (deltaRevs * circumference) / seconds;
+    if (!Number.isFinite(speed) || speed > MAX_IC8_WHEEL_SPEED_MPS) {
+      // A console counter reset or wrap mistake must not become a huge speed.
+      this.lastWheelChangeAt = this.now();
+      this.wheelSpeed = undefined;
+      this.wheelIntervalMs = 0;
+      return;
+    }
     this.lastWheelChangeAt = this.now();
     this.wheelIntervalMs = (seconds * 1000) / deltaRevs;
-    this.wheelSpeed = (deltaRevs * circumference) / seconds;
+    this.wheelSpeed = speed;
   }
 
   updateCadence(crankRevolutions, crankTimestamp) { // Derive RPM from cumulative crank data per CSC specification.
@@ -390,6 +400,12 @@ export class Ic8BikeClient extends EventEmitter { // Schwinn IC8 / Bowflex C6 cl
     const seconds = deltaTime / 1024; // CSC timestamps use 1/1024 second resolution.
     const rpm = (deltaRevs / seconds) * 60;
     this.lastCrankChangeAt = this.now();
+    if (!Number.isFinite(rpm) || rpm > MAX_IC8_CADENCE_RPM) {
+      // Treat a counter reset as a new baseline instead of broadcasting an RPM spike.
+      this.crankIntervalMs = 0;
+      this.state.rpm = 0;
+      return;
+    }
     this.crankIntervalMs = (seconds * 1000) / deltaRevs;
     this.state.rpm = Math.max(0, Math.round(rpm));
   }

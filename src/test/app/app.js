@@ -1079,6 +1079,30 @@ test('App.refreshRadioRoles() moves derived advertising off a removed adapter', 
   t.end();
 });
 
+test('App.refreshRadioRoles() recomputes a serverAdapters list derived by the CLI', async t => {
+  let detected = ['hci0', 'hci1'];
+  const app = new App({
+    noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
+    bikeAdapter: 'hci0', serverAdapter: 'hci1', serverAdapters: ['hci1', 'hci0'],
+    serverAdaptersExplicit: false,
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
+    healthMonitor: {on() {}, stop() {}},
+    detectAdapters: () => ({adapters: detected}),
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  try {
+    t.equal(app.serverAdaptersExplicit, false, 'CLI-derived adapter list is not marked explicit');
+    detected = ['hci0']; // USB dongle removed
+    const changed = await app.refreshRadioRoles({reason: 'test', force: true});
+    t.equal(changed, true, 'removing the derived USB advertising adapter changes roles');
+    t.deepEqual(app.serverAdapters, ['hci0'], 'derived output list moves to the surviving radio');
+    t.equal(app.opts.serverAdapter, 'hci0', 'primary server adapter follows the surviving radio');
+  } finally {
+    await app.stop().catch(() => {});
+  }
+  t.end();
+});
+
 test('App.refreshRadioRoles() keeps a user-supplied serverAdapters list sticky', async t => {
   const app = new App({
     noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
@@ -1096,6 +1120,29 @@ test('App.refreshRadioRoles() keeps a user-supplied serverAdapters list sticky',
     t.equal(changed, false, 'hotplug does not replace an explicit list');
     t.deepEqual(app.serverAdapters, ['hci0'], 'the explicit list is not recomputed');
   } finally {
+    await app.stop().catch(() => {});
+  }
+  t.end();
+});
+
+test('App.startAdvertisingForRide() logs through the real Logger and keeps the bike connected', async t => {
+  const app = new App({
+    noble: new EventEmitter(), bike: 'bot', antEnabled: false, heartRateEnabled: false,
+    multiRoleInfo: TEST_MULTI_ROLE_INFO,
+    healthMonitor: {on() {}, stop() {}},
+    detectAdapters: () => ({adapters: []}),
+  });
+  const originalWarn = console.warn;
+  const warnings = [];
+  console.warn = (...args) => warnings.push(args.join(' '));
+  try {
+    app.ensureServerStarted = async () => { throw new Error('adapter busy'); };
+    const started = await app.startAdvertisingForRide('test');
+    t.equal(started, false, 'advertising failure is reported instead of throwing');
+    t.equal(app.serverStarted, false, 'advertising remains stopped');
+    t.ok(warnings.some(line => /adapter busy/.test(line)), 'warning is logged with the failure reason');
+  } finally {
+    console.warn = originalWarn;
     await app.stop().catch(() => {});
   }
   t.end();

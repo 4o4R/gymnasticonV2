@@ -4,7 +4,8 @@
 //
 // JSON has no types of its own beyond string/number/boolean/object, and these
 // values bypass yargs entirely. Keep validation strict: strings are never
-// coerced to numbers or booleans. An invalid setting is reported clearly and
+// coerced to numbers or booleans (the legacy quoted antDeviceId spelling is
+// the one compatibility exception). An invalid setting is reported clearly and
 // replaced with its documented default, so one typo cannot disable timers,
 // concatenate a power offset, or silently turn ANT+ on.
 //
@@ -37,7 +38,7 @@ const nonNegative = {type: 'number', min: 0};
 const nonEmptyString = {type: 'string', nonEmpty: true};
 const boolean = {type: 'boolean'};
 const address = {type: 'address'};
-const integerIn = (min, max) => ({type: 'number', integer: true, min, max});
+const integerIn = (min, max, options = {}) => ({type: 'number', integer: true, min, max, ...options});
 
 const SPEED_FIELD_DESCRIPTORS = Object.freeze({
   circumferenceM: {...positive, defaultValue: defaults.speedFallback.circumferenceM},
@@ -85,7 +86,9 @@ export const CONFIG_SCHEMA = Object.freeze({
   serverName: {...nonEmptyString, defaultValue: defaults.serverName},
   serverPingInterval: {...positive, defaultValue: defaults.serverPingInterval},
 
-  antDeviceId: {...integerIn(0, 65535), defaultValue: defaults.antDeviceId},
+  // Older configs stored the ANT+ ID as a quoted decimal string; keep accepting
+  // that spelling while still rejecting non-numeric or out-of-range values.
+  antDeviceId: {...integerIn(0, 65535, {coerceNumericString: true}), defaultValue: defaults.antDeviceId},
   antAuto: {...boolean, defaultValue: defaults.antAuto},
   antPlus: {...boolean, defaultValue: undefined},
   antEnabled: {...boolean, defaultValue: defaults.antEnabled},
@@ -175,22 +178,29 @@ function validateValue(descriptor, value) {
     case 'boolean':
       return typeof value === 'boolean' ? {ok: true, value} : fail('boolean', value);
     case 'number': {
-      if (typeof value !== 'number' || !Number.isFinite(value)) {
+      let candidate = value;
+      if (descriptor.coerceNumericString && typeof value === 'string') {
+        const trimmed = value.trim();
+        if (/^[+-]?\d+$/.test(trimmed)) {
+          candidate = Number(trimmed);
+        }
+      }
+      if (typeof candidate !== 'number' || !Number.isFinite(candidate)) {
         return fail('finite number', value);
       }
-      if (descriptor.integer && !Number.isInteger(value)) {
+      if (descriptor.integer && !Number.isInteger(candidate)) {
         return fail('integer', value);
       }
-      if (descriptor.minExclusive !== undefined && !(value > descriptor.minExclusive)) {
+      if (descriptor.minExclusive !== undefined && !(candidate > descriptor.minExclusive)) {
         return fail(`number greater than ${descriptor.minExclusive}`, value);
       }
-      if (descriptor.min !== undefined && value < descriptor.min) {
+      if (descriptor.min !== undefined && candidate < descriptor.min) {
         return fail(`number >= ${descriptor.min}`, value);
       }
-      if (descriptor.max !== undefined && value > descriptor.max) {
+      if (descriptor.max !== undefined && candidate > descriptor.max) {
         return fail(`number <= ${descriptor.max}`, value);
       }
-      return {ok: true, value};
+      return {ok: true, value: candidate};
     }
     case 'string':
       if (typeof value !== 'string') {

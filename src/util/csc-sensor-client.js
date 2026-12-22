@@ -250,8 +250,20 @@ export class CscSensorClient extends EventEmitter {
       const timeoutMs = Number.isFinite(this.connectTimeout) && this.connectTimeout > 0
         ? Math.round(this.connectTimeout * 1000)
         : 0;
-      const peripheral = await this.scanForPeripheral(timeoutMs);
-      if (generation !== this.connectionGeneration) return;
+      // A combined wheel+crank sensor often stops advertising once the first
+      // client connects. Join that live GATT link before scanning for it again.
+      let peripheral = this.findJoinableEndpoint()?.peripheral || null;
+      if (peripheral) {
+        this.logger.log(`[${this.label}] Reusing active CSC link for ${peripheral?.advertisement?.localName || 'Unknown'}`);
+      } else {
+        peripheral = await this.scanForPeripheral(timeoutMs);
+        if (generation !== this.connectionGeneration) return;
+        if (!peripheral) {
+          // Re-check after the scan: the other client may have connected while
+          // we were waiting for an advertisement that will never arrive.
+          peripheral = this.findJoinableEndpoint()?.peripheral || null;
+        }
+      }
       this.peripheral = peripheral;
 
       if (!this.shouldReconnect) {
@@ -515,6 +527,28 @@ export class CscSensorClient extends EventEmitter {
       return hasService && nameMatches;
     }
     return Boolean(hasService);
+  }
+
+  findJoinableEndpoint() {
+    const registry = registryFor(this.noble);
+    if (!registry) {
+      return null;
+    }
+    for (const entry of registry.values()) {
+      if (entry.serviceUuid !== this.serviceUuid || entry.characteristicUuid !== this.characteristicUuid) {
+        continue;
+      }
+      if (entry.state !== 'ready' || !entry.characteristic || !entry.peripheral) {
+        continue;
+      }
+      if (!entry.members || entry.members.size === 0) {
+        continue;
+      }
+      if (this.matchesFilter(entry.peripheral)) {
+        return entry;
+      }
+    }
+    return null;
   }
 
   isExcludedLocalName(peripheral) {

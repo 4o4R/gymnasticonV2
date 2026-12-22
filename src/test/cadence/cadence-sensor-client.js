@@ -275,3 +275,38 @@ test('combined wheel+crank sensor is shared by speed and cadence clients', async
   t.equal(characteristic.listenerCount('data'), 0, 'no listeners remain');
   t.end();
 });
+
+test('combined wheel+crank sensor joins the live link after it stops advertising', async t => {
+  const noble = new FakeGattNoble();
+  const peripheral = noble.createPeripheral({localName: 'Wahoo Combined'});
+  const coordinator = {acquire: async () => true, release: async () => false};
+  const connectionManager = new BluetoothConnectionManager(noble, {timeout: 1000, maxRetries: 1});
+  const options = {
+    logger: silentLogger,
+    scanCoordinator: coordinator,
+    connectionManager,
+    statTimeout: 0,
+    connectTimeout: 0.05,
+    retryDelay: 60000,
+  };
+  const speed = new SpeedSensorClient(noble, options);
+  const cadence = new CadenceSensorClient(noble, options);
+
+  const speedConnecting = speed.connect();
+  await flush();
+  noble.emit('discover', peripheral);
+  await speedConnecting;
+  t.equal(speed.isConnected, true, 'speed client connected while the sensor advertised');
+
+  // Do not emit another discover event: the combined sensor has gone silent on
+  // the advertising channels now that the physical link is open.
+  const started = Date.now();
+  await cadence.connect();
+  t.equal(cadence.isConnected, true, 'cadence client joins the existing CSC link without scanning');
+  t.ok(Date.now() - started < 40, 'cadence does not wait for a discover timeout');
+  t.equal(noble.connectCalls.get(peripheral.id), 1, 'one physical connection is used for both sensors');
+
+  await speed.disconnect();
+  await cadence.disconnect();
+  t.end();
+});

@@ -143,6 +143,12 @@ export class PelotonBikeClient extends EventEmitter {
     if (!port) return;
     port.removeListener('close', this.onSerialClose);
     port.removeListener('error', this.onSerialError);
+    // SerialPort emits a late 'error' event for an in-flight failed write
+    // after we detach our handler; without a listener EventEmitter throws and
+    // terminates the whole process. The port is discarded here, so keep a sink.
+    if (typeof port.on === 'function') {
+      port.on('error', ignoreSerialError);
+    }
     try {
       await new Promise((resolve) => port.close(resolve));
     } catch (err) {
@@ -377,6 +383,8 @@ export class PelotonBikeClient extends EventEmitter {
   }
 
 }
+
+function ignoreSerialError() {}
 
 function inspectPelotonFrame(data) {
   if (!data || typeof data.length !== 'number' || data.length < 5) {

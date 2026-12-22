@@ -182,8 +182,8 @@ export function parseIndoorBikeDataDetailed(data) {
  *  - A field flag repeated across notifications can only mean a new record
  *    started, so the pending record is emitted and the new frame begins the
  *    next one.
- *  - If a fragment is older than timeoutMs, the next notification flushes the
- *    pending record instead of discarding telemetry forever.
+ *  - If a fragment is older than timeoutMs, it is discarded before the next
+ *    notification is parsed so old fields cannot leak into a later record.
  */
 export class IndoorBikeDataAssembler {
   constructor({now = () => performance.now(), timeoutMs = 2000} = {}) {
@@ -210,12 +210,15 @@ export class IndoorBikeDataAssembler {
     const now = this.now();
 
     if (this.pending && now - this.startedAt >= this.timeoutMs) {
-      const pending = this.pending;
+      // A stalled fragment must never be merged into a much later record:
+      // that would resurrect a stale power/cadence value after the rider stopped.
       this.reset();
-      if (!more && sharesFields(pending.flags, flags)) {
-        return fields;
+      if (more) {
+        this.pending = {flags, fields};
+        this.startedAt = now;
+        return null;
       }
-      return {...pending.fields, ...fields};
+      return fields;
     }
 
     if (!this.pending) {

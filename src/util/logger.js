@@ -11,6 +11,10 @@ export class Logger {
     return this._cons.log(this.prefix, ...args);
   }
 
+  warn(...args) {
+    return this._cons.warn(this.prefix, ...args);
+  }
+
   error(...args) {
     return this._cons.error(this.prefix, ...args);
   }

@@ -318,15 +318,18 @@ test('IndoorBikeDataAssembler does not stall when bit0 stays set on self-contain
   t.end();
 });
 
-test('IndoorBikeDataAssembler flushes a stale fragment on the next notification', t => {
+test('IndoorBikeDataAssembler discards a stale fragment instead of reviving old fields', t => {
   let now = 0;
   const assembler = new IndoorBikeDataAssembler({now: () => now, timeoutMs: 100});
-  t.equal(assembler.push(frame(0x0045, u16(150), s16(100))), null, 'fragment buffered at t=0');
+  t.equal(assembler.push(frame(0x0045, u16(150), s16(200))), null, 'fragment buffered at t=0');
   now = 150;
-  const record = assembler.push(frame(0x0000, u16(1800))); // 5 m/s completion
-  t.equal(record.cadence, 75, 'stale fragment is flushed instead of held forever');
-  t.equal(record.power, 100, 'power preserved');
-  t.equal(record.speed, 5, 'new frame fields included');
+  const record = assembler.push(frame(0x0000, u16(0))); // stopped bike, speed 0
+  t.deepEqual(record, {}, 'stale power/cadence from the expired fragment is not restored');
+  t.notOk('power' in record, 'older power does not reappear after the bike stopped');
+  t.notOk('cadence' in record, 'older cadence does not reappear');
+  t.equal(assembler.pending, null, 'expired fragment was cleared');
+  t.equal(assembler.push(frame(0x0045, u16(150), s16(100))), null, 'a fresh fragment buffers normally');
+  t.deepEqual(assembler.push(frame(0x0000, u16(1800))), {cadence: 75, power: 100, speed: 5}, 'fresh split record still merges');
   t.end();
 });
 

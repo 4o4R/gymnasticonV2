@@ -109,6 +109,18 @@ export class GymnasticonApp {
     mergedOptions.metricsProcessor = this.metricsProcessor;
     mergedOptions.healthMonitor = this.healthMonitor;
     mergedOptions.connectionManager = this.connectionManager;
+    // Preserve whether the adapter roles came from the user or from hardware
+    // detection. Derived lists must be recomputed when a dongle is unplugged.
+    mergedOptions.serverAdaptersExplicit =
+      providedOptionKeys.has('serverAdapters') ||
+      normalizeAdapterList(fileConfig.serverAdapters).length > 0 ||
+      this.options.serverAdaptersExplicit === true ||
+      (this.options.serverAdaptersExplicit !== false && normalizeAdapterList(this.options.serverAdapters).length > 0);
+    mergedOptions.serverAdapterExplicit =
+      providedOptionKeys.has('serverAdapter') ||
+      Boolean(fileConfig.serverAdapter) ||
+      this.options.serverAdapterExplicit === true ||
+      mergedOptions.serverAdapterExplicit === true;
     // Teaching note: configs can get stale if hardware changes (for example,
     // moving from dual-adapter to single-adapter). We validate adapters here
     // so Gymnasticon keeps running without manual edits.

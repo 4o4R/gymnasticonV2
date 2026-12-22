@@ -16,6 +16,7 @@ INSTALLER = REPO / "deploy/install.sh"
 INSTALL_STAGE = REPO / "deploy/pi-sdcard/stage-gymnasticon/00-install-gymnasticon/01-run.sh"
 LOCK_UNIT = REPO / "deploy/pi-sdcard/stage-gymnasticon/00-install-gymnasticon/files/lockrootfs.service"
 SERVICE_UNIT = REPO / "deploy/gymnasticon.service"
+STAGE_FILES = REPO / "deploy/pi-sdcard/stage-gymnasticon/00-install-gymnasticon/files"
 
 
 class DeploymentChecks(unittest.TestCase):
@@ -235,6 +236,14 @@ class DeploymentChecks(unittest.TestCase):
         self.assertIn("usermod -p '!' root", stage)
         self.assertIn("--production", stage)
         self.assertNotIn("--omit=dev", stage)
+
+    def test_ssh_setup_does_not_block_on_ordering_after_its_own_unit(self):
+        unit = (STAGE_FILES / "gymnasticon-ssh-setup.service").read_text()
+        script = (STAGE_FILES / "gymnasticon-ssh-setup.sh").read_text()
+        self.assertIn("Before=lockrootfs.service", unit)
+        self.assertNotRegex(script, r"(?m)^\s*systemctl\s+(restart|stop)\s+ssh")
+        self.assertRegex(script, r"systemctl\s+--no-block\s+restart\s+ssh")
+        self.assertRegex(script, r"systemctl\s+--no-block\s+stop\s+ssh")
 
     def test_image_stage_fixes_console_and_firmware_paths(self):
         stage = INSTALL_STAGE.read_text()

@@ -72,7 +72,9 @@ main() {
 
   if [ "$SSH_ENABLE" != "1" ]; then
     systemctl disable ssh >/dev/null 2>&1 || true
-    systemctl stop ssh >/dev/null 2>&1 || true
+    # This unit is ordered Before=ssh.service; waiting for a blocking stop or
+    # restart here deadlocks until systemd's job timeout. Queue it asynchronously.
+    systemctl --no-block stop ssh >/dev/null 2>&1 || true
     log "SSH is disabled; create ${CONFIG_FILE} with SSH_ENABLE=1 on bootfs to enable it."
     exit 0
   fi
@@ -102,7 +104,9 @@ main() {
   fi
 
   systemctl enable ssh >/dev/null 2>&1 || true
-  systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+  # Avoid a blocking restart while ordered Before=ssh.service; the queued job
+  # starts ssh after this unit exits, with the password/key already applied.
+  systemctl --no-block restart ssh 2>/dev/null || systemctl --no-block restart sshd 2>/dev/null || true
   log "SSH enabled for ${USER_NAME} from bootfs configuration."
 }
 

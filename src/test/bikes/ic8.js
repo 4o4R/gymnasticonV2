@@ -191,6 +191,28 @@ test('IC8 derives speed from CSC wheel data when FTMS speed is absent', t => {
   t.end();
 });
 
+test('IC8 rejects CSC counter resets instead of broadcasting impossible speed or cadence', t => {
+  let now = 0;
+  const client = new Ic8BikeClient({noble: {}, now: () => now});
+  const stats = [];
+  client.on('stats', value => stats.push(value));
+
+  client.onCscData(combinedPacket({wheelRevolutions: 100, wheelTime: 1024, crankRevolutions: 65000, crankTimestamp: 1024}));
+  client.onCscData(combinedPacket({wheelRevolutions: 102, wheelTime: 2048, crankRevolutions: 65001, crankTimestamp: 2048}));
+  t.ok(Math.abs(stats[stats.length - 1].speed - 4.2) < 1e-9, 'normal CSC speed still works before the reset');
+
+  client.onCscData(combinedPacket({wheelRevolutions: 0, wheelTime: 3072, crankRevolutions: 1, crankTimestamp: 3072}));
+  const afterReset = stats[stats.length - 1];
+  t.notOk('speed' in afterReset, 'a huge wheel-counter delta does not become a BLE speed spike');
+  t.equal(afterReset.cadence, 0, 'a huge crank-counter delta does not become an RPM spike');
+
+  client.onCscData(combinedPacket({wheelRevolutions: 1, wheelTime: 4096, crankRevolutions: 2, crankTimestamp: 4096}));
+  const resumed = stats[stats.length - 1];
+  t.ok(Math.abs(resumed.speed - 2.1) < 1e-9, 'speed resumes from the reset baseline');
+  t.equal(resumed.cadence, 60, 'cadence resumes from the reset baseline');
+  t.end();
+});
+
 test('IC8 parses two-byte resistance payloads and falls back to one byte', t => {
   const client = createClient();
   client.onResistance(Buffer.from([0x64, 0x00]));
