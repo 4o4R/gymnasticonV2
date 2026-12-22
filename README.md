@@ -14,7 +14,7 @@ Gymnasticon turns supported indoor bikes into standards-based cycling sensors. I
 - Optionally broadcasts ANT+ Bicycle Power, Bicycle Speed and Cadence, Heart Rate Monitor, and FE-C indoor trainer profiles with a compatible USB ANT+ stick (set up automatically; no extra flags needed).
 - Optionally uses external BLE heart-rate straps/watches and standard BLE Cycling Speed and Cadence (CSC) sensors for heart rate, wheel speed, and crank cadence.
 - Includes Raspberry Pi images, a one-line installer, and manual Linux install instructions.
-- Supports dual Bluetooth adapters for more reliable scanning, advertising, and heart-rate rebroadcast.
+- Supports dual Bluetooth adapters for more reliable scanning and advertising.
 
 Gymnasticon is not affiliated with Zwift, Peloton, Garmin, Wahoo, Apple, or the bike manufacturers listed here.
 
@@ -81,7 +81,7 @@ Requirements:
 
 - Node.js 14.21.3. The native Bluetooth and serial stack is pinned to Node 14 for Raspberry Pi Zero compatibility.
 - Debian packages for Bluetooth, USB, build tools, Python 3, `pkg-config`, and `usbutils` (`lsusb` is available for diagnostics).
-- A Bluetooth LE adapter (dual adapters are recommended when scanning for a bike and a BLE heart-rate strap at the same time). ANT+ output also requires a compatible USB ANT+ stick.
+- A Bluetooth LE adapter (dual adapters are recommended if you opt into external BLE heart-rate scanning while scanning for a bike). ANT+ output also requires a compatible USB ANT+ stick.
 
 Install:
 
@@ -165,9 +165,9 @@ Common options:
 | `powerSmoothing` | Exponential smoothing factor for reported power (`0`–`1`, default `0.8`; higher is smoother/slower, `0` disables smoothing). Values at or above `1` are capped just below `1` so power never freezes at the first sample. Zero power always resets the filter immediately. |
 | `speedFallback` | Optional object (`circumferenceM`, `gearFactor`, `min`, `max`) for the cadence-based speed estimate used when a bike has no native speed, and for the wheel circumference of an enabled external BLE CSC speed sensor. The same values can be passed as `--speed-circumference`, `--speed-gear-factor`, `--speed-min`, and `--speed-max`; explicit flags override the JSON object. |
 | `keiserAddress` / `keiserEquipmentId` | Isolate one Keiser console by MAC address or by the equipment ID printed on the console (0–200). The equipment ID keeps working when the adapter reports no usable address. |
-| `heartRateEnabled` / `heartRateAdapter` | Control heart-rate output and optional external BLE heart-rate scanning. `heartRateEnabled: false` disables both BLE HR and ANT+ HRM entirely. Explicit configuration (`heartRateEnabled: true`, a non-empty `heartRateDevice`, `heartRateSource: "sensor"`, or `heartRateSource: "bike"` on a Keiser/FTMS bike) enables the BLE Heart Rate service (`0x180D`) and ANT+ HRM from startup. In auto mode (`heartRateSource: "auto"` with `heartRateEnabled` unset and no `heartRateDevice`), a single-adapter setup does not expose BLE `0x180D`; dual-adapter auto still exposes it and scans for a BLE strap. In auto mode the ANT+ HRM channel opens lazily on the first valid heart rate above 0 (console or BLE) and stays open until ANT+ stops. This avoids Garmin Edge devices classifying the bridge as HR-only; `heartRateEnabled: false` remains a manual fallback. |
+| `heartRateEnabled` / `heartRateAdapter` | Control heart-rate output and optional external BLE heart-rate scanning. `heartRateEnabled: false` disables both BLE HR and ANT+ HRM entirely. Explicit configuration (`heartRateEnabled: true`, a non-empty `heartRateDevice`, `heartRateSource: "sensor"`, or `heartRateSource: "bike"` on a Keiser/FTMS bike) enables the BLE Heart Rate service (`0x180D`) and ANT+ HRM from startup. In auto mode (`heartRateSource: "auto"` with `heartRateEnabled` unset and no `heartRateDevice`), the bridge never exposes BLE `0x180D` or scans for a BLE strap, on any number of adapters. In auto mode the ANT+ HRM channel opens lazily on the first valid console heart rate above 0 and stays open until ANT+ stops. This avoids Garmin Edge devices classifying the bridge as HR-only; `heartRateEnabled: false` remains a manual fallback. |
 | `heartRateSource` | `auto` (default: fresh BLE strap/watch reading, then console broadcast), `bike` (console broadcast only), or `sensor` (BLE strap/watch only). |
-| `heartRateDevice` | Optional case-insensitive name filter for the BLE heart-rate strap or watch. Setting it also opts into BLE heart-rate scanning on a single-adapter system. |
+| `heartRateDevice` | Optional case-insensitive name filter for the BLE heart-rate strap or watch. Setting it also opts into BLE heart-rate scanning and enables BLE HR output from startup. |
 | `speedSensorEnabled` / `speedSensorName` | Opt into an external BLE Cycling Speed and Cadence (CSC `0x1816` / `0x2a5b`) wheel sensor; disabled by default to avoid extra scanning on single-radio Pi Zero systems. The wheel sensor supplies speed when the bike reports none. `speedSensorName` narrows discovery to a matching advertised name on a CSC device. |
 | `cadenceSensorEnabled` / `cadenceSensorName` | Opt into an external BLE CSC crank sensor (same standard service); disabled by default. The sensor supplies cadence when the bike reports none. `cadenceSensorName` narrows discovery to a matching advertised name on a CSC device. |
 | `sensorConnectTimeout` | Initial scan/connect window in seconds for an enabled external BLE sensor, including a heart-rate strap/watch (default 8). Failed scans are retried with backoff while the bike stays connected. |
@@ -201,7 +201,7 @@ Gymnasticon presents the bike as standard fitness sensors:
 
 - Bluetooth LE Cycling Power Service
 - Bluetooth LE Cycling Speed and Cadence Service
-- Bluetooth LE Heart Rate Service (config-driven: explicit HR settings enable it from startup, dual-adapter auto exposes it, and single-adapter auto hides it; fed by console broadcast heart rate, a BLE strap, or a watch's heart-rate broadcast)
+- Bluetooth LE Heart Rate Service (opt-in: explicit HR settings enable it from startup and auto mode hides it; fed by console broadcast heart rate, a BLE strap, or a watch's heart-rate broadcast)
 - Optional ANT+ Bicycle Power profile (device id = `antDeviceId`)
 - Optional ANT+ Bicycle Speed and Cadence profile (next device id after power)
 - Additive ANT+ Heart Rate Monitor profile (device type `0x78`, next device id; eager with explicit HR config, or opens lazily on the first valid HR above 0 in auto mode)
@@ -216,7 +216,7 @@ Compatible apps and devices include Zwift, TrainerRoad, Rouvy, FulGaz, mPaceline
 
 - The HEADWIND should pair to the watch's own ANT+ heart-rate broadcast. Turn on **Broadcast During Activity** on the watch and keep the Raspberry Pi a few metres away while pairing the fan.
 - Pair only the bridge's ANT+ Power and Speed/Cadence sensors on the watch — not its HR sensor or FE-C trainer.
-- Strap riders who want BLE heart rate from the bridge should set `heartRateEnabled: true` (or configure `heartRateSource`/`heartRateDevice`).
+- No heart-rate configuration is needed for this setup on any Pi: auto mode does not expose BLE HR or scan for a Bluetooth strap. Strap riders who want the bridge to relay BLE heart rate should set `heartRateEnabled: true` (or configure `heartRateSource`/`heartRateDevice`).
 
 ## Apple Watch Heart Rate
 
@@ -228,13 +228,13 @@ Known bridge options include:
 - BlueHeart
 - Echo Heart Rate
 
-Once the bridge is advertising, Gymnasticon can detect the standard heart-rate peripheral and forward the value alongside bike metrics.
+Once the bridge is advertising, Gymnasticon can detect the standard heart-rate peripheral and forward the value alongside bike metrics, but relaying it is opt-in: set `heartRateEnabled: true` or `heartRateDevice` (or `heartRateSource: "sensor"`).
 
 ## Optional BLE Sensors
 
 Gymnasticon can use an external BLE strap/watch for heart rate and optional standard Cycling Speed and Cadence (CSC) sensors for wheel speed or crank cadence:
 
-- **Heart rate:** a BLE strap or a watch that broadcasts the Heart Rate Service (`0x180D`) can feed the BLE HR output (when BLE HR is enabled) and the ANT+ HRM channel. `heartRateSource: "auto"` prefers a fresh BLE reading and falls back to console heart rate (for example Keiser's 5 kHz strap) when the BLE reading is missing or older than 10 seconds. Gymnasticon excludes its own `serverName` advertisement from HR discovery. Readings from a sensor that stops notifying are dropped after a stale timeout, and failed devices are backed off before rediscovery.
+- **Heart rate:** the external BLE strap or watch path is opt-in (`heartRateEnabled: true`, `heartRateDevice`, or `heartRateSource: "sensor"`). A BLE strap or watch broadcasting the Heart Rate Service (`0x180D`) then feeds the BLE HR output and the ANT+ HRM channel. `heartRateSource: "auto"` prefers a fresh BLE reading and falls back to console heart rate (for example Keiser's 5 kHz strap) when the BLE reading is missing or older than 10 seconds. Gymnasticon excludes its own `serverName` advertisement from HR discovery. Readings from a sensor that stops notifying are dropped after a stale timeout, and failed devices are backed off before rediscovery.
 - **Speed/cadence sensors:** standard CSC service `0x1816` / characteristic `0x2a5b`. Scanning is opt-in (`speedSensorEnabled`, `cadenceSensorEnabled`) to avoid unnecessary radio use on single-adapter systems. When enabled, an external wheel speed reading is used only when the bike does not report native speed; an external cadence reading is used when the bike does not report cadence. Readings older than 5 seconds are ignored; duplicate notifications and implausible counter jumps are ignored. A combined wheel+crank sensor is shared by both enabled clients instead of each client fighting for the link.
 - **Precedence:** native bike speed first, then external CSC wheel speed, then the cadence-based speed estimate; native bike cadence first, then external CSC cadence.
 
@@ -248,11 +248,11 @@ Gymnasticon detects available Bluetooth adapters and assigns radio roles automat
 - Multi-output mode can mirror BLE advertising across multiple suitable adapters.
 - Each advertising adapter accepts one training app or watch connection at a time. To use two devices at once (for example a watch plus a phone), enable multi-output across two adapters; both advertise the same data and each can host one connection. On Pi 3, Pi 4, Pi 400, and CM4 with a USB dongle, automatic roles advertise on both the onboard adapter and the dongle. On a Pi Zero 2 W, automatic roles advertise only on the USB dongle (the onboard radio is reserved for bike scanning); to advertise on both radios there, set `"serverAdapters": ["hci1", "hci0"]` explicitly. This makes the onboard radio scan for the bike and advertise at the same time, which Gymnasticon avoids by default on the Zero 2 W; use it only on the Bookworm image, and remove it if Bluetooth drops mid-ride.
 - While a bike is connected, Gymnasticon resumes advertising automatically when the app or watch disconnects, so a watch can leave and reconnect without restarting the service.
-- For adapters chosen automatically, radio roles follow the hardware: a USB adapter that appears after boot (or after the app has started) becomes the advertising radio, removed/replaced adapters are re-evaluated, and a failed advertising output is retried/recreated while the ride continues so plugging a dongle in later does not require a reboot. Explicit `serverAdapter`/`serverAdapters` settings and `bleMultiOutput: false` keep roles pinned. Mid-ride adapter hotplug probing is throttled to once every 60 seconds to avoid blocking the event loop. A dongle that enumerates after startup is used for advertising without a reboot, but the startup-time `multiAdapter` decision is not recomputed: heart-rate gating and the automatic BLE HR scan stay in single-adapter mode until the service is restarted.
+- For adapters chosen automatically, radio roles follow the hardware: a USB adapter that appears after boot (or after the app has started) becomes the advertising radio, removed/replaced adapters are re-evaluated, and a failed advertising output is retried/recreated while the ride continues so plugging a dongle in later does not require a reboot. Explicit `serverAdapter`/`serverAdapters` settings and `bleMultiOutput: false` keep roles pinned. Mid-ride adapter hotplug probing is throttled to once every 60 seconds to avoid blocking the event loop.
 - A pause keeps the connection: after `bikeReceiveTimeout` seconds without telemetry the outputs report zero; after `bikeDisconnectTimeout` seconds the bike is treated as lost and Gymnasticon starts reconnecting it. Once the bike is lost, the app or watch stays connected for `serverReconnectGrace` seconds while Gymnasticon rediscovers the bike (so receivers can remain connected for up to the sum of the two timeouts, 120 seconds by default).
 - ANT+ uses a separate USB ANT+ stick and does not consume a Bluetooth adapter.
 
-On single-adapter Pi Zero / Zero W systems, power/cadence/speed output still works. In auto mode the BLE Heart Rate service (`0x180D`) is not advertised on a single adapter, even with a Keiser or FTMS bike, so Garmin Edge and similar devices keep pairing as power/cadence sensors; if you see the bridge offered only as a heart-rate sensor, set `heartRateEnabled: false`. Explicit HR configuration (`heartRateEnabled: true`, a non-empty `heartRateDevice`, `heartRateSource: "sensor"`, or `heartRateSource: "bike"` on a Keiser/FTMS bike) exposes BLE HR from startup; strap riders who want BLE HR should set `heartRateEnabled: true`. In auto mode the ANT+ HRM channel opens lazily on the first valid heart rate above 0 and stays open until ANT+ stops. The USB ANT+ stick only broadcasts outputs; Gymnasticon does not receive heart rate from ANT+. External BLE heart-rate scanning is disabled by default on a single adapter to avoid unstable scan/advertise switching; set `heartRateEnabled: true` or configure `heartRateDevice` to force it on.
+On single-adapter Pi Zero / Zero W systems, power/cadence/speed output still works. In auto mode the BLE Heart Rate service (`0x180D`) is not advertised on any number of adapters, even with a Keiser or FTMS bike, so Garmin Edge and similar devices keep pairing as power/cadence sensors. Explicit HR configuration (`heartRateEnabled: true`, a non-empty `heartRateDevice`, `heartRateSource: "sensor"`, or `heartRateSource: "bike"` on a Keiser/FTMS bike) exposes BLE HR from startup; if you use an explicit HR config and a BLE-paired Garmin Edge or similar device sees unwanted HR, set `heartRateEnabled: false` or pair over ANT+. Strap riders who want BLE HR should set `heartRateEnabled: true`. In auto mode the ANT+ HRM channel opens lazily on the first valid console heart rate above 0 and stays open until ANT+ stops. The USB ANT+ stick only broadcasts outputs; Gymnasticon does not receive heart rate from ANT+. External BLE heart-rate scanning is disabled by default everywhere; set `heartRateEnabled: true` or configure `heartRateDevice` to opt in.
 
 ## Development
 
