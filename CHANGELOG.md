@@ -1,8 +1,16 @@
 # Changelog
 
-## [Unreleased]
+## [3.5.4] - 2026-12-22
 ### Changed
 - Heart-rate output is now split between BLE and ANT+. In auto mode (`heartRateSource: "auto"`, `heartRateEnabled` unset, no `heartRateDevice`) a single-adapter setup no longer advertises the BLE Heart Rate service for Keiser/FTMS console heart rate; the ANT+ HRM channel opens lazily on the first valid heart rate above 0 and stays open until ANT+ stops. Explicit HR configuration (`heartRateEnabled: true`, `heartRateDevice`, `heartRateSource: "sensor"`, or `heartRateSource: "bike"` on a Keiser/FTMS bike) keeps the existing eager BLE/ANT+ behavior, and dual-adapter auto still exposes BLE HR. Strap riders who want BLE heart rate on a single-adapter setup should set `heartRateEnabled: true`.
+
+### Fixed
+- Peloton autodetect now identifies USB ANT+ sticks by sysfs USB vendor ID (`0fcf`) instead of mistaking them for Peloton consoles.
+- ANT+ resilience and spec fixes: `SYNC missing` framing errors keep broadcasting instead of suspending channels, with a rate-limited warning and a stick reset after three errors within 10 seconds (at most one reset per 30 seconds); mid-ride maintenance probes stick presence every 10 seconds to recover a plugged or unplugged stick; `DynamicAntStick` exposes `reset()` and presence probing; `gd-ant-plus` loads lazily so a native load failure leaves BLE working; FE-C page 25 flags use `0x30`; `antDeviceId: 0` now produces a schema warning.
+- ANT+ HRM now sends manufacturer information (page 2) and product information (page 3), rotating background pages 1 → 2 → 3; Bicycle Power common pages are interleaved on a 100-write cycle within the 121-message rule, and its update event count and accumulated power advance only on power-data pages.
+- Keiser review-mode packets (data types 1–99 and 255) are ignored during discovery and autodetect so a sleeping console in review mode cannot cause reconnect churn; identity matching still accepts all documented data types and connected clients emit no stats for review packets.
+- BLE lifecycle fixes: queued rebuilds defer while a central is connected (applying after disconnect, session end, or immediately if the live adapter disappears); every rebuild allocates a fresh patched bleno instance instead of reusing a retired singleton; autodetect gets a 5-second watchdog margin; dead `BLENO_MAX_CONNECTIONS` assignments were removed; idle bike discovery logs “waiting for the bike” once and throttles repeat summaries to one every 10 minutes with the scan count while keeping first-failure diagnostic hints.
+- README corrections: Pi Zero 2 W multi-output requires explicit `"serverAdapters": ["hci1", "hci0"]`, and late-enumerating dongles are documented as not recalculating `multiAdapter` until restart.
 
 ## [3.5.3] - 2026-12-22
 ### Fixed
