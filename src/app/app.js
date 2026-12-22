@@ -11,6 +11,7 @@
 
 // Core server components
 import {execFileSync} from 'child_process'; // Spawn lightweight system probes (hciconfig) without a shell.
+import {existsSync} from 'fs';
 import {GymnasticonServer} from '../servers/ble/index.js';
 import {MultiBleServer} from '../servers/ble/multi-server.js';
 import {AntServer} from '../servers/ant/index.js';
@@ -54,7 +55,7 @@ const DEFAULT_SENSOR_RETRY_DELAY_MS = 60000;
 const DEFAULT_SENSOR_MAX_RETRY_DELAY_MS = 300000;
 const MAX_INTEGRATION_SECONDS = 30; // Longest cadence/speed gap we integrate in one step (guard against unit mistakes and clock jumps).
 const ADAPTER_PROBE_MIN_INTERVAL_MS = 15000; // How often idle maintenance re-detects radios, so a late USB dongle is picked up.
-const ADAPTER_PROBE_RIDE_INTERVAL_MS = 60000; // Throttle the synchronous sysfs/hciconfig/lsusb probe while a ride is live.
+const ADAPTER_PROBE_RIDE_INTERVAL_MS = 60000; // Throttle the synchronous sysfs/hciconfig probe while a ride is live.
 const SERVER_RETRY_MIN_INTERVAL_MS = 15000; // Floor between automatic attempts to restore a missing BLE output.
 const ANT_PRESENCE_PROBE_INTERVAL_MS = 10000; // Throttle mid-ride ANT+ USB stick presence checks.
 const ANT_STARTUP_TIMEOUT_MS = 15000; // Close and retry a stick whose init handshake never completes.
@@ -535,19 +536,22 @@ export class App {
     if (!current.length) {
       return true;
     }
-    let detected;
-    try {
-      const detect = typeof this.opts.detectAdapters === 'function' ? this.opts.detectAdapters : detectAdapters;
-      const result = detect();
-      detected = Array.isArray(result?.adapters) ? result.adapters : (Array.isArray(result) ? result : null);
-    } catch (_error) {
-      return true; // Cannot prove the live adapter vanished; keep the receiver attached.
+    if (typeof this.opts.adapterExists === 'function') {
+      try {
+        return current.every(adapter => Boolean(this.opts.adapterExists(adapter)));
+      } catch (_error) {
+        return true; // Probe errors cannot prove the adapter vanished.
+      }
     }
-    if (!detected) {
+    const sysfsDir = '/sys/class/bluetooth';
+    if (!existsSync(sysfsDir)) {
+      return true; // Dev machine without sysfs; cannot prove the adapter vanished.
+    }
+    try {
+      return current.every(adapter => existsSync(`${sysfsDir}/${adapter}`));
+    } catch (_error) {
       return true;
     }
-    const present = new Set(detected.map(adapter => normalizeAdapterName(adapter) || String(adapter)));
-    return current.every(adapter => present.has(adapter));
   }
 
   shouldDeferServerRebuild() {
@@ -764,7 +768,7 @@ export class App {
       return false;
     }
     const message = String(error.message || error);
-    return /unable to find .*bike/i.test(message) || /bike (?:discovery|connect) watchdog expired/i.test(message);
+    return /unable to find .*bike/i.test(message) || /bike discovery watchdog expired/i.test(message);
   }
 
   logBikeWaiting(error, retryDelayMs) {
@@ -957,7 +961,7 @@ export class App {
    * boot. The roles resolved at startup would then stay pinned to a radio set
    * that no longer matches the hardware, so the appliance would advertise on
    * the onboard UART forever instead of using the dongle. Probing is rate
-   * limited because detection shells out to hciconfig/lsusb.
+   * limited because detection shells out to hciconfig.
    *
    * @param {object} [options]
    * @param {string} [options.reason] - short reason for the log line.
@@ -966,7 +970,7 @@ export class App {
    */
   async refreshRadioRoles({reason = 'unspecified', force = false} = {}) {
     const now = Date.now();
-    // detection runs synchronous hciconfig/lsusb probes; probe less often while
+    // detection runs synchronous hciconfig probes; probe less often while
     // a ride is live so a Pi Zero event loop is not stalled every 15 seconds.
     const probeIntervalMs = this.bikeConnected ? ADAPTER_PROBE_RIDE_INTERVAL_MS : ADAPTER_PROBE_MIN_INTERVAL_MS;
     if (!force && now - this.lastAdapterProbeAt < probeIntervalMs) return false;

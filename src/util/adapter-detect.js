@@ -1,4 +1,4 @@
-// Detect available Bluetooth adapters and ANT+ sticks so the CLI can auto-configure itself on Pi hardware.
+// Detect available Bluetooth adapters so the CLI can auto-configure itself on Pi hardware.
 
 import {execFileSync} from 'child_process';
 import fs from 'fs';
@@ -69,7 +69,6 @@ export function detectAdapters() {
   const summary = {
     bikeAdapter: 'hci0',
     serverAdapter: 'hci0',
-    antPresent: false,
     multiAdapter: false,
     adapters: [],
   };
@@ -77,15 +76,6 @@ export function detectAdapters() {
   const adapters = discoverAdapters();
   bringUpAdapters(adapters);
   Object.assign(summary, chooseAdapterRoles(adapters));
-
-  try {
-    const usbList = execFileSync('lsusb', [], { stdio: ['ignore', 'pipe', 'ignore'] })
-      .toString()
-      .toLowerCase();
-    summary.antPresent = /\b0fcf:10(06|08|09)\b/.test(usbList);
-  } catch (_error) {
-    // leave antPresent false if lsusb fails.
-  }
 
   return summary;
 }

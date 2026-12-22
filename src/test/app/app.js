@@ -528,6 +528,109 @@ test('App.run() logs waiting for the bike once and throttles repeated idle failu
   t.end();
 });
 
+test('App.run() logs bike connect-watchdog failures every time', async (t) => {
+  const logs = [];
+  const errors = [];
+  let attempts = 0;
+  const app = createTestApp();
+  try {
+    app.createBikeClient = async () => {
+      attempts += 1;
+      const bike = new EventEmitter();
+      bike.address = 'AA:BB:CC:DD:EE:FF';
+      bike.connect = async () => {
+        throw new Error('bike connect watchdog expired');
+      };
+      bike.disconnect = async () => {};
+      return bike;
+    };
+    app.sleep = async () => {
+      if (attempts >= 2) {
+        app.keepRunning = false;
+      }
+    };
+    app.minimumRetryDelayMs = 0;
+    app.opts.connectionRetryDelay = 25;
+    app.logger = {
+      log: (...args) => logs.push(args.join(' ')),
+      warn: () => {},
+      error: (...args) => errors.push(args.join(' ')),
+    };
+    app.attachNobleDiagnostics = () => {};
+    app.ensureBluetoothPoweredOn = async () => {};
+
+    await app.run();
+
+    t.equal(attempts, 2, 'connect-watchdog failures keep retrying');
+    t.equal(errors.filter(line => line.includes('bike connect watchdog expired')).length, 2,
+      'connect-watchdog failure is logged in full every time');
+    t.equal(logs.filter(line => line.includes('waiting for the bike')).length, 0,
+      'connect-watchdog failure is not treated as quiet waiting');
+    t.equal(logs.filter(line => line.includes('retrying connection in')).length, 2,
+      'retry delay is logged for each connect-watchdog failure');
+  } finally {
+    app.keepRunning = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.run() resets the waiting-log throttle after a successful connection', async (t) => {
+  const logs = [];
+  let attempts = 0;
+  let sleeps = 0;
+  const app = createTestApp();
+  try {
+    app.createBikeClient = async () => {
+      const attempt = ++attempts;
+      const bike = new EventEmitter();
+      bike.address = 'AA:BB:CC:DD:EE:FF';
+      bike.connect = async () => {
+        if (attempt !== 2) {
+          throw new Error('Unable to find Keiser bike - check bike power and BLE signal');
+        }
+      };
+      bike.disconnect = async () => {};
+      return bike;
+    };
+    app.sleep = async () => {
+      sleeps += 1;
+      if (sleeps >= 2) {
+        app.keepRunning = false;
+      }
+    };
+    app.minimumRetryDelayMs = 0;
+    app.opts.connectionRetryDelay = 25;
+    app.logger = {
+      log: (...args) => logs.push(args.join(' ')),
+      warn: () => {},
+      error: (...args) => logs.push(`error:${args.join(' ')}`),
+    };
+    app.attachNobleDiagnostics = () => {};
+    app.ensureBluetoothPoweredOn = async () => {};
+    app.ensureServerStarted = async () => {};
+    app.startOptionalSensors = async () => {};
+    app.waitForRestartSignal = async () => {};
+
+    await app.run();
+
+    t.equal(attempts, 3, 'waiting, connection, then waiting again');
+    t.equal(sleeps, 2, 'retry sleeps surround the successful connection');
+    const waitingLines = logs.filter(line => line.includes('waiting for the bike'));
+    t.equal(waitingLines.length, 2, 'waiting is logged immediately again after a connection resets the throttle');
+    t.ok(waitingLines[1].includes('Unable to find Keiser bike'),
+      'second waiting log is a fresh first-failure line rather than a summary');
+  } finally {
+    app.keepRunning = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
 test('App.run() retries cold-start bike discovery until a bike appears, then starts advertising', async (t) => {
   const logs = [];
   const sleepCalls = [];
@@ -2733,6 +2836,67 @@ test('App.maintainConnections() defers a queued rebuild for a connected central,
   t.end();
 });
 
+test('App.maintainConnections() checks deferred rebuild adapters without per-tick detectAdapters probes', async (t) => {
+  const clock = sinon.useFakeTimers({now: 1700000000000});
+  let detectCalls = 0;
+  let adapterPresent = true;
+  let adapterChecks = 0;
+  const app = createTestApp({
+    heartRateEnabled: false,
+    detectAdapters: () => {
+      detectCalls += 1;
+      return {adapters: adapterPresent ? ['hci0'] : []};
+    },
+    adapterExists: (adapter) => {
+      adapterChecks += 1;
+      return adapter === 'hci0' && adapterPresent;
+    },
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  let resets = 0;
+  let starts = 0;
+  app.bikeConnected = true;
+  app.serverStarted = true;
+  app.pendingServerRebuild = true;
+  app.server = {
+    entries: [{adapter: 'hci0', server: {state: 'started', connectionCount: 1}}],
+    degraded: false,
+    stop: async () => {},
+  };
+  app.resetBleServers = async () => {
+    resets += 1;
+    app.serverStarted = false;
+  };
+  app.ensureServerStarted = async () => {
+    starts += 1;
+    app.serverStarted = true;
+  };
+  try {
+    app.lastAdapterProbeAt = 0;
+    for (let i = 0; i < 12; i++) {
+      await app.maintainConnections();
+      clock.tick(5000);
+    }
+    t.equal(detectCalls, 1, 'detectAdapters runs once for the normal 60s probe, not every maintenance tick');
+    t.equal(resets, 0, 'deferred rebuild remains blocked while the adapter exists and a central is connected');
+    t.equal(app.pendingServerRebuild, true, 'queued rebuild remains pending');
+    t.ok(adapterChecks >= 12, 'sysfs adapter existence check runs cheaply on each tick');
+
+    adapterPresent = false;
+    await app.maintainConnections();
+    t.equal(resets, 1, 'removing the live adapter triggers the rebuild on the next tick');
+    t.equal(starts, 1, 'advertising starts on the replacement output');
+    t.equal(app.pendingServerRebuild, false, 'queued rebuild is consumed');
+  } finally {
+    app.bikeConnected = false;
+    clock.restore();
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
 test('App.startServerOnce() defers a queued rebuild for a connected central', async (t) => {
   const app = createTestApp({
     heartRateEnabled: false,
@@ -2773,6 +2937,7 @@ test('App.maintainConnections() rebuilds immediately when the live BLE adapter d
   const app = createTestApp({
     heartRateEnabled: false,
     detectAdapters: () => ({adapters: ['hci1']}),
+    adapterExists: adapter => adapter !== 'hci0',
   });
   const logs = [];
   app.logger = {log: (...args) => logs.push(args.join(' ')), warn() {}, error() {}};
