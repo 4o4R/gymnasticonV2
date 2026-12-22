@@ -11,7 +11,7 @@
 
 ### Fixed
 - FTMS Indoor Bike Data flags bit 0 ("More Data") is treated as "instantaneous speed absent" rather than a fragmented record, so consoles that set it no longer stall telemetry.
-- FTMS `ftms` connect budget now includes `ftmsConsoleSleep` and `ftmsConsoleQuiet` when waiting for a console to sleep; the idle-rest scan goes through the shared scan coordinator and is always stopped.
+- The `ftms` connect budget now includes the console-sleep wait when waiting for a console to sleep; the idle-rest scan goes through the shared scan coordinator and is always stopped.
 - Peloton serial handling: malformed/truncated frames and invalid digits are ignored, power and cadence expire independently, serial errors close the port and emit a single disconnect instead of crashing, and a connect attempt can be cancelled while the port is opening.
 - IC4 no longer requires the FTMS service UUID in the advertisement, falls back to `subscribeAsync()` when the manual CCCD write is unavailable, and handles cancelled connects.
 - IC5 autodetection is limited to IC5/bike-specific names instead of matching broad "Life Fitness" equipment; IC8 nameless detection requires both CSC and FTMS UUIDs; IC8 optional service failures no longer abort the connection; IC8 resistance accepts one- or two-byte payloads; native power/cadence is forwarded without extra smoothing; disconnect resets runtime state.
