@@ -146,6 +146,8 @@ Common options:
 | --- | --- |
 | `bike` | Select a fixed profile such as `flywheel`, `peloton`, `ic4`, `ic5`, `ic8`, `ftms`, `keiser`, `bot`, or `autodetect`. |
 | `ftmsAddress` | Pin the `ftms` profile to one bike by MAC address. |
+| `ftmsIdleTimeout` | Seconds without pedalling before the `ftms` profile releases the bike so its console can sleep (`0` disables; default 600). |
+| `ftmsConsoleSleep` | Seconds the console stays awake after that release; the profile waits for it before reconnecting (default 240). |
 | `defaultBike` | Fallback profile when autodetect does not find a supported bike. |
 | `serverName` | Bluetooth advertisement name shown to training apps. |
 | `bikeReceiveTimeout` | Seconds without bike telemetry before the outputs report zero (`0` disables). |
