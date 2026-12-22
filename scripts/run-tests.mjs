@@ -19,6 +19,7 @@ import '../src/test/bikes/ic5.js';
 import '../src/test/bikes/ic8.js';
 import '../src/test/bikes/keiser.js';
 import '../src/test/bikes/peloton.js';
+import '../src/test/bikes/peloton-detect.js';
 import '../src/test/cadence/cadence-sensor-client.js';
 import '../src/test/hr/heart-rate-client.js';
 import '../src/test/servers/ant-checksum.js';

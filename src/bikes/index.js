@@ -1,4 +1,5 @@
 import fs from 'fs'; // Check for Peloton USB serial presence during autodetect.
+import path from 'path';
 import {BikeAutoDetector} from './auto-detect.js'; // Helper that centralizes BLE scan + classification logic.
 import {FlywheelBikeClient, FLYWHEEL_LOCALNAME} from './flywheel.js'; // Flywheel BLE profile.
 import {PelotonBikeClient} from './peloton.js'; // Peloton USB profile.
@@ -76,31 +77,40 @@ function createBotBikeClient(options) { // Factory for the simulation/bot profil
   return new BotBikeClient(options.botPower, options.botCadence, options.botHost, options.botPort);
 }
 
-function isAntUsbStick(devicePath) { // Heuristic to avoid misclassifying ANT+ sticks as Peloton consoles.
+export function classifyUsbSerialDevice(devicePath, options = {}) { // Find the USB device attributes above a tty in sysfs.
+  const fsApi = options.fs || fs;
+  const ttyClassDir = options.ttyClassDir || '/sys/class/tty';
+  const p = path.posix;
   try {
-    const real = fs.realpathSync(devicePath); // Resolve /dev/serial/by-id links when present.
-    const tty = real.replace('/dev/', '');
-    const devDir = `/sys/class/tty/${tty}/device`;
-    const vendorPath = `${devDir}/../idVendor`;
-    const productPath = `${devDir}/../idProduct`;
-    if (!fs.existsSync(vendorPath) || !fs.existsSync(productPath)) {
-      return false;
+    const real = fsApi.realpathSync(devicePath); // Resolve /dev/serial/by-id links when present.
+    const tty = p.basename(real);
+    const deviceDir = fsApi.realpathSync(p.join(ttyClassDir, tty, 'device'));
+    let dir = deviceDir;
+    for (let climbs = 0; climbs <= 4; climbs += 1) {
+      const vendorPath = p.join(dir, 'idVendor');
+      const productPath = p.join(dir, 'idProduct');
+      if (fsApi.existsSync(vendorPath) && fsApi.existsSync(productPath)) {
+        const vendor = String(fsApi.readFileSync(vendorPath, 'utf8')).trim().toLowerCase();
+        const product = String(fsApi.readFileSync(productPath, 'utf8')).trim().toLowerCase();
+        return {ant: vendor === '0fcf', vendor, product}; // Garmin/Dynastream vendor is always an ANT+ stick.
+      }
+      if (dir === '/sys/devices' || dir === '/' || dir === '.') {
+        break;
+      }
+      const parent = p.dirname(dir);
+      if (parent === dir) {
+        break;
+      }
+      dir = parent;
     }
-    const vendor = fs.readFileSync(vendorPath, 'utf8').trim().toLowerCase();
-    const product = fs.readFileSync(productPath, 'utf8').trim().toLowerCase();
-    const antPairs = new Set([
-      '0fcf:1008', // Garmin/ANT USB-m (common)
-      '0fcf:1009',
-      '0fcf:1019',
-      '0fcf:101f',
-      '0fcf:1021',
-      '0fcf:1025',
-      '0fcf:1031',
-    ]);
-    return antPairs.has(`${vendor}:${product}`);
   } catch (_err) {
-    return false;
+    // Missing sysfs nodes or unreadable device paths are simply not ANT+ sticks.
   }
+  return {ant: false, vendor: null, product: null};
+}
+
+export function isAntUsbStick(devicePath, options = {}) {
+  return classifyUsbSerialDevice(devicePath, options).ant;
 }
 
 const factories = { // Map CLI bike types to factory functions.
@@ -134,9 +144,15 @@ export function createBikeClient(options, noble) { // Main factory selector used
 
 async function autodetectBikeClient(options, noble) { // Attempt to identify the connected bike automatically.
   console.log('[gym-cli] Autodetect mode selected; scanning for supported bikes...');
-  if (options.pelotonPath && fs.existsSync(options.pelotonPath) && !isAntUsbStick(options.pelotonPath)) { // If the Peloton USB serial device is present, prefer that profile immediately unless it's an ANT+ stick.
-    console.log('[gym-cli] Peloton USB detected at', options.pelotonPath);
-    return createPelotonBikeClient(options, noble);
+  const fsApi = options.fs || fs;
+  if (options.pelotonPath && fsApi.existsSync(options.pelotonPath)) {
+    const usb = classifyUsbSerialDevice(options.pelotonPath, {fs: fsApi, ttyClassDir: options.ttyClassDir});
+    if (usb.ant) {
+      console.log(`[gym-cli] Ignoring ${options.pelotonPath}: ANT+ stick ${usb.vendor}:${usb.product}, not a Peloton console`);
+    } else {
+      console.log('[gym-cli] Peloton USB detected at', options.pelotonPath);
+      return createPelotonBikeClient(options, noble);
+    }
   }
 
   // A console released by the FTMS idle timeout may already be asleep, so a
