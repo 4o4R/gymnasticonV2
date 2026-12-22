@@ -2170,9 +2170,17 @@ test('App resolves BLE HR exposure and ANT+ HRM mode independently', (t) => {
     t.equal(sensorSource.heartRateBleOutputEnabled, true, 'sensor source exposes BLE HR on one adapter');
     t.equal(sensorSource.antHrmMode, 'eager', 'sensor source makes HRM eager');
     t.ok(sensorSource.hrClient, 'sensor source opts into BLE HR scanning on one adapter');
-    t.equal(dualAuto.heartRateBleOutputEnabled, true, 'dual-adapter auto keeps BLE HR exposed');
+    t.equal(dualAuto.heartRateBleOutputEnabled, false, 'dual-adapter auto hides BLE HR');
     t.equal(dualAuto.antHrmMode, 'lazy', 'dual-adapter auto keeps ANT+ HRM lazy');
-    t.ok(dualAuto.hrClient, 'dual-adapter auto creates the external HR client');
+    t.equal(dualAuto.hrClient, null, 'dual-adapter auto creates no external HR client');
+    t.equal(dualAuto.heartRateAutoPreference, false, 'dual-adapter auto does not scan for BLE HR');
+    const autoPolicy = (app) => ({
+      heartRateBleOutputEnabled: app.heartRateBleOutputEnabled,
+      antHrmMode: app.antHrmMode,
+      hrClient: app.hrClient,
+      heartRateAutoPreference: app.heartRateAutoPreference,
+    });
+    t.deepEqual(autoPolicy(dualAuto), autoPolicy(singleAuto), 'single- and dual-adapter auto behave identically');
     t.equal(antHrmDisabled.heartRateBleOutputEnabled, true, 'antHrmEnabled false leaves BLE HR enabled');
     t.equal(antHrmDisabled.antHrmMode, 'off', 'antHrmEnabled false disables ANT+ HRM');
   } finally {
@@ -2296,51 +2304,95 @@ test('App opens the lazy ANT+ HRM once on the first positive console heart rate'
   t.end();
 });
 
-test('App opens the lazy ANT+ HRM from an external BLE heart-rate reading', (t) => {
-  const app = createTestApp({multiAdapter: true, heartRateEnabled: undefined, heartRateSource: 'auto'});
-  const ant = createFakeAntServer();
-  const ble = createFakeBleServer();
-  app.antServer = ant;
-  app.server = ble;
-  try {
-    t.equal(app.antHrmMode, 'lazy', 'dual-adapter auto keeps ANT+ HRM lazy');
-    app.onHeartRate(88);
-    t.equal(ant.hrmEnabled, true, 'external HR opens the HRM');
-    t.deepEqual(ant.setHrmEnabledCalls, [true], 'HRM enabled once');
-    t.equal(ant.hrUpdates[ant.hrUpdates.length - 1], 88, 'ANT+ receives the external HR');
-    t.equal(ble.heartRates[ble.heartRates.length - 1], 88, 'BLE receives the external HR');
-
-    app.onHeartRate(0);
-    t.equal(ant.hrmEnabled, true, 'latch stays open through gaps');
-    t.equal(ant.hrUpdates[ant.hrUpdates.length - 1], 0, 'ANT+ sends 0 through the gap');
-    app.onHeartRate(92);
-    t.deepEqual(ant.setHrmEnabledCalls, [true], 'no further enable calls');
-    t.equal(ant.hrUpdates[ant.hrUpdates.length - 1], 92, 'ANT+ resumes HR');
-  } finally {
-    destroyTestApp(app);
-  }
-  t.end();
-});
-
 test('App resets the lazy ANT+ HRM latch when ANT+ stops', (t) => {
-  const app = createTestApp({multiAdapter: true, heartRateEnabled: undefined, heartRateSource: 'auto'});
+  const app = createTestApp({heartRateEnabled: undefined, heartRateSource: 'auto'});
   const ant = createFakeAntServer();
   app.antServer = ant;
   try {
-    app.onHeartRate(95);
+    app.onBikeStats({power: 120, cadence: 80, speed: 5, heartRate: 95});
     t.equal(app.antHrmLatchOpen, true, 'latch opened');
     app.stopAnt();
     t.equal(app.antHrmLatchOpen, false, 'stop resets the latch');
     t.equal(ant.hrmEnabled, false, 'stop disables the HRM');
     t.deepEqual(ant.setHrmEnabledCalls, [true, false], 'stop calls setHrmEnabled(false)');
 
-    app.onHeartRate(0);
+    app.onBikeStats({power: 120, cadence: 80, speed: 5, heartRate: 0});
     t.equal(ant.hrmEnabled, false, 'next session starts closed');
-    app.onHeartRate(80);
+    app.onBikeStats({power: 120, cadence: 80, speed: 5, heartRate: 80});
     t.equal(ant.hrmEnabled, true, 'positive HR in the next session opens it again');
     t.deepEqual(ant.setHrmEnabledCalls, [true, false, true], 'latch can open once per session');
   } finally {
     destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App two-adapter auto sends Keiser console HR through lazy ANT+ HRM only', (t) => {
+  const app = createTestApp({bike: 'keiser', multiAdapter: true});
+  const ant = createFakeAntServer();
+  const ble = createFakeBleServer();
+  app.antServer = ant;
+  app.server = ble;
+  try {
+    t.equal(app.heartRateBleOutputEnabled, false, 'two-adapter auto disables BLE HR output (used as includeHeartRate)');
+    t.equal(app.antHrmMode, 'lazy', 'two-adapter auto keeps ANT+ HRM lazy');
+    t.equal(app.hrClient, null, 'two-adapter auto creates no external HR client');
+    const before = app.antHrmLatchOpen;
+    t.equal(before, false, 'latch starts closed');
+    app.onBikeStats({power: 150, cadence: 85, speed: 5, heartRate: 140});
+    t.equal(app.antHrmLatchOpen, true, 'console HR opens the lazy ANT+ HRM');
+    t.equal(ant.hrmEnabled, true, 'ANT+ HRM is enabled');
+    t.equal(ant.hrUpdates[ant.hrUpdates.length - 1], 140, 'ANT+ receives console HR');
+    t.ok(ble.heartRates.length > 0, 'BLE server receives HR updates');
+    t.ok(ble.heartRates.every(value => value === 0), 'BLE server receives only 0');
+  } finally {
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App explicit heart-rate opt-ins stay enabled on two adapters', (t) => {
+  const enabled = [
+    createTestApp({heartRateEnabled: true, multiAdapter: true}),
+    createTestApp({heartRateDevice: 'TICKR', multiAdapter: true}),
+    createTestApp({heartRateSource: 'sensor', multiAdapter: true}),
+  ];
+  const disabled = createTestApp({heartRateEnabled: false, multiAdapter: true});
+  try {
+    for (const app of enabled) {
+      t.equal(app.heartRateBleOutputEnabled, true, 'explicit opt-in exposes BLE HR');
+      t.equal(app.antHrmMode, 'eager', 'explicit opt-in makes ANT+ HRM eager');
+      t.ok(app.hrClient, 'explicit opt-in creates the external HR client');
+    }
+    t.equal(disabled.heartRateBleOutputEnabled, false, 'heartRateEnabled false disables BLE HR');
+    t.equal(disabled.antHrmMode, 'off', 'heartRateEnabled false disables ANT+ HRM');
+    t.equal(disabled.hrClient, null, 'heartRateEnabled false creates no HR client');
+  } finally {
+    for (const app of [...enabled, disabled]) {
+      destroyTestApp(app);
+    }
+  }
+  t.end();
+});
+
+test('App auto-mode log explains the default and how to opt in', (t) => {
+  const logs = [];
+  const originalLog = console.log;
+  let app;
+  console.log = (...args) => logs.push(args.join(' '));
+  try {
+    app = createTestApp({heartRateEnabled: undefined, multiAdapter: true});
+  } finally {
+    console.log = originalLog;
+  }
+  try {
+    const output = logs.join('\n');
+    t.ok(output.includes('Heart-rate auto mode: console heart rate goes to ANT+ when present; set heartRateEnabled: true or heartRateDevice to relay a Bluetooth strap'), 'auto-mode log explains the default and opt-in');
+    t.notOk(output.includes('requires two adapters'), 'auto-mode log no longer mentions adapter count');
+  } finally {
+    if (app) {
+      destroyTestApp(app);
+    }
   }
   t.end();
 });
@@ -2406,7 +2458,7 @@ test('App never enables ANT+ HRM when antHrmEnabled is false', (t) => {
 
 test('App.resolveHeartRate prioritizes fresh sensor HR over console HR and falls back', (t) => {
   let clock = 100;
-  const app = createTestApp({monotonicNow: () => clock, heartRateSource: 'auto', multiAdapter: true});
+  const app = createTestApp({monotonicNow: () => clock, heartRateSource: 'auto', heartRateEnabled: true});
   try {
     t.equal(app.resolveHeartRate(), 0, 'both sources absent returns 0');
     app.onHeartRate(155);
@@ -2471,7 +2523,7 @@ test('App merges console and BLE heart rate according to heartRateSource', (t) =
   let clock = 100;
   const updates = [];
   const latest = () => updates[updates.length - 1];
-  const app = createTestApp({monotonicNow: () => clock, heartRateSource: 'auto', multiAdapter: true});
+  const app = createTestApp({monotonicNow: () => clock, heartRateSource: 'auto', heartRateEnabled: true});
   app.server = {
     ensureCscCapabilities() {},
     updatePower() {},

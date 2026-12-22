@@ -246,19 +246,20 @@ export class App {
     this.simulation = new Simulation({now: () => this.monotonicNow() * 1000}); // Pedal times share the kinematics clock.
     this.simulation.on('pedal', this.onPedalStroke.bind(this));
 
-    // Heart-rate capture: enable automatically only when we know two adapters are present.
+    // Heart-rate capture: opt-in only, since the bridge cannot tell whether
+    // receivers already get heart rate directly.
     // Teaching note: keep a bound handler so we can reuse it when rebuilding the HR client.
     this.onHeartRateBound = this.onHeartRate.bind(this);
     this.onSpeedSensorStatsBound = this.onSpeedSensorStats.bind(this);
     this.onCadenceSensorStatsBound = this.onCadenceSensorStats.bind(this);
     const heartRatePreference = this.heartRatePreference;
-    const autoAllowed = Boolean(opts.multiAdapter); // Only dual-radio setups auto-enable BLE HR scanning by default.
+    const multiAdapter = Boolean(opts.multiAdapter);
     const externalAllowedBySource = this.heartRateSource !== 'bike';
     const heartRateClientEnabled = this.heartRateBleOutputEnabled && externalAllowedBySource &&
-      (heartRatePreference === null ? (autoAllowed || this.heartRateSource === 'sensor') : heartRatePreference);
+      (heartRatePreference === true || this.heartRateSource === 'sensor');
     this.heartRateAutoPreference = heartRateClientEnabled;
     if (heartRateClientEnabled) {
-      if (!autoAllowed && (heartRatePreference === true || this.heartRateSource === 'sensor')) {
+      if (!multiAdapter && (heartRatePreference === true || this.heartRateSource === 'sensor')) {
         this.logger.log('Heart-rate rebroadcast forced on single adapter; expect BLE contention');
       }
       const hrNoble = this.heartRateNoble;
@@ -281,7 +282,7 @@ export class App {
       } else if (!externalAllowedBySource) {
         this.logger.log('Heart-rate source pinned to bike broadcast; BLE sensor scan disabled');
       } else {
-        this.logger.log('Heart-rate sensor scan disabled (auto mode requires two adapters or supported hardware)');
+        this.logger.log('Heart-rate auto mode: console heart rate goes to ANT+ when present; set heartRateEnabled: true or heartRateDevice to relay a Bluetooth strap');
       }
     }
 
@@ -395,10 +396,11 @@ export class App {
         antHrmMode: bleEnabled && antHrmAllowed ? 'eager' : 'off',
       };
     }
-    // Auto mode: BLE stays config-driven; ANT+ HRM opens lazily on the first
-    // valid heart rate so a strapless console never advertises a 0 bpm sensor.
+    // Auto mode exposes no BLE HR service and runs no BLE HR scan, whatever the
+    // adapter count: the bridge cannot tell whether the rider's receivers already
+    // get heart rate directly. Console HR still reaches ANT+ via the lazy HRM.
     return {
-      bleEnabled: Boolean(this.opts.multiAdapter),
+      bleEnabled: false,
       antHrmMode: antHrmAllowed ? 'lazy' : 'off',
     };
   }
