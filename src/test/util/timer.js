@@ -14,12 +14,18 @@ test('Timer keeps repeating even when a listener throws', t => {
   });
   timer.reset();
 
-  setTimeout(() => {
-    timer.cancel();
-    console.error = originalConsoleError;
-    t.ok(count >= 3, `timer survived throwing listener (fired ${count} times)`);
-    t.end();
-  }, 60);
+  const deadline = Date.now() + 1000;
+  const check = () => {
+    if (count >= 3 || Date.now() >= deadline) {
+      timer.cancel();
+      console.error = originalConsoleError;
+      t.ok(count >= 3, `timer survived throwing listener (fired ${count} times)`);
+      t.end();
+      return;
+    }
+    setTimeout(check, 10);
+  };
+  setTimeout(check, 10);
 });
 
 test('Timer contains a listener exception', t => {

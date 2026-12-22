@@ -8,7 +8,7 @@ const stickListeners = new WeakMap();
 
 function getDefaultAnt() {
   if (!defaultAnt) {
-    defaultAnt = toDefaultExport(loadDependency('gd-ant-plus', '../stubs/gd-ant-plus.cjs', import.meta));
+    defaultAnt = toDefaultExport(loadDependency('gd-ant-plus', '../../stubs/gd-ant-plus.cjs', import.meta));
   }
   return defaultAnt;
 }

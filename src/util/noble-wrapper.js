@@ -454,7 +454,7 @@ export const initializeBluetooth = async (adapter = 'hci0', options = {}) => {
 
   const nobleModule = typeof loadModule === 'function'
     ? loadModule()
-    : loadDependency(NOBLE_REQUEST, '../stubs/noble.cjs', import.meta);
+    : loadDependency(NOBLE_REQUEST, '../../stubs/noble.cjs', import.meta);
   const usingStub = Boolean(nobleModule && nobleModule.__isStub);
   let noble = toDefaultExport(nobleModule);
 

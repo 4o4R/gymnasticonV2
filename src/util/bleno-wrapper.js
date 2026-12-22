@@ -107,7 +107,7 @@ export const initializeBleno = async (adapter = 'hci0', options = {}) => {
     }
   }
 
-  const blenoModule = loadDependency(BLENO_REQUEST, '../stubs/bleno.cjs', import.meta);
+  const blenoModule = loadDependency(BLENO_REQUEST, '../../stubs/bleno.cjs', import.meta);
   const usingStub = Boolean(blenoModule && blenoModule.__isStub);
   let bleno = toDefaultExport(blenoModule);
 

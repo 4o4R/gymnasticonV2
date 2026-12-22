@@ -587,6 +587,7 @@ console.warn = (...args) => warnings.push(args.map(String).join(' '));
 
 (async () => {
   const {App} = await import(${JSON.stringify(appUrl)});
+  Object.defineProperty(process, 'platform', {value: 'linux'});
   const app = new App({
     noble: new EventEmitter(),
     antEnabled: true,
@@ -606,9 +607,12 @@ console.warn = (...args) => warnings.push(args.map(String).join(' '));
 });
 `);
   try {
+    const childEnv = {...process.env};
+    delete childEnv.GYMNASTICON_ALLOW_STUBS;
+    delete childEnv.NODE_ENV;
     const result = spawnSync(process.execPath, [scriptPath], {
       cwd,
-      env: {...process.env, GYMNASTICON_ALLOW_STUBS: '1'},
+      env: childEnv,
       encoding: 'utf8',
       timeout: 10000,
     });
