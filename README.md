@@ -155,7 +155,6 @@ Common options:
 | `serverName` | Bluetooth advertisement name shown to training apps. |
 | `bikeReceiveTimeout` | Seconds without bike telemetry before the outputs report zero (`0` disables). |
 | `bikeDisconnectTimeout` | Seconds without bike telemetry before Gymnasticon reconnects the bike (`0` disables). |
-| `connectionRetryDelay` | Milliseconds before retrying a failed bike scan/connect attempt (default 5000). After 20 minutes of continuous waiting for the bike, retries slow to a 20-second gap to reduce radio listening; a successful connection restores the configured delay. |
 | `serverReconnectGrace` | Seconds an app or watch stays connected while the bike reconnects (`0` drops it immediately). |
 | `bikeAdapter` | Bluetooth adapter used to connect to the bike, for example `hci0`. |
 | `serverAdapter` / `serverAdapters` | Bluetooth adapter or adapters used to advertise Gymnasticon. On a Pi Zero 2 W with a USB dongle, set `"serverAdapters": ["hci1", "hci0"]` to enable multi-output on both adapters. This makes the onboard radio scan for the bike and advertise at the same time, which Gymnasticon avoids by default on the Zero 2 W; use it only on the Bookworm image, and remove it if Bluetooth drops mid-ride. |

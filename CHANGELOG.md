@@ -3,7 +3,6 @@
 ## [3.5.5] - 2026-12-22
 ### Changed
 - Documented that the Pi Zero 2 W dual-adapter `serverAdapters` advice makes the onboard radio scan and advertise simultaneously, and added the full set of causes for the `Heart-rate rebroadcast disabled` log line.
-- Reduced idle radio use: adapter-role probes slow from 15 seconds to 60 seconds after 10 minutes without a bike, and bike scanning slows to a 20-second gap after 20 minutes of continuous waiting (configurable `connectionRetryDelay` resumes on connect).
 
 ### Fixed
 - ANT+ no longer resets the stick on framing errors; outbound broadcasting continues while the driver's broken inbound parser is left alone.

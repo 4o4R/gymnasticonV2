@@ -631,60 +631,6 @@ test('App.run() resets the waiting-log throttle after a successful connection', 
   t.end();
 });
 
-test('App.run() slows bike scanning after 20 minutes of continuous waiting and resets on connect', async (t) => {
-  const delays = [];
-  let attempts = 0;
-  let waitCalls = 0;
-  let now = 1700000000000;
-  const realDateNow = Date.now;
-  const app = createTestApp();
-  try {
-    Date.now = () => now;
-    app.createBikeClient = async () => {
-      const attempt = ++attempts;
-      const bike = new EventEmitter();
-      bike.address = 'AA:BB:CC:DD:EE:FF';
-      bike.connect = async () => {
-        if (attempt !== 3) {
-          throw new Error('Unable to find Keiser bike - check bike power and BLE signal');
-        }
-      };
-      bike.disconnect = async () => {};
-      return bike;
-    };
-    app.sleep = async (ms) => {
-      delays.push(ms);
-      if (delays.length === 1) {
-        now += 20 * 60 * 1000;
-      } else if (delays.length === 3) {
-        app.keepRunning = false;
-      }
-    };
-    app.minimumRetryDelayMs = 0;
-    app.opts.connectionRetryDelay = 5;
-    app.logger = {log() {}, warn() {}, error() {}};
-    app.attachNobleDiagnostics = () => {};
-    app.ensureBluetoothPoweredOn = async () => {};
-    app.ensureServerStarted = async () => {};
-    app.startOptionalSensors = async () => {};
-    app.waitForRestartSignal = async () => { waitCalls += 1; };
-
-    await app.run();
-
-    t.equal(attempts, 4, 'waiting, long-idle waiting, connected ride, then waiting again');
-    t.equal(waitCalls, 1, 'successful connection reaches the restart wait');
-    t.deepEqual(delays, [5, 20000, 5],
-      'retry gap grows to 20s after 20 minutes of waiting and resets to configured delay on connect');
-  } finally {
-    Date.now = realDateNow;
-    app.keepRunning = false;
-    app.maintenanceInterval.cancel();
-    await app.stop().catch(() => {});
-    destroyTestApp(app);
-  }
-  t.end();
-});
-
 test('App.run() retries cold-start bike discovery until a bike appears, then starts advertising', async (t) => {
   const logs = [];
   const sleepCalls = [];
@@ -3169,58 +3115,6 @@ test('App.maintainConnections() runs adapter hotplug and noble rebind between ri
     t.equal(app.pendingNobleReinit, false, 'the rebind request is consumed');
   } finally {
     app.maintenanceInterval.cancel();
-    await app.stop().catch(() => {});
-    destroyTestApp(app);
-  }
-  t.end();
-});
-
-test('App.refreshRadioRoles() slows idle adapter probes after 10 minutes without a bike', async (t) => {
-  const clock = sinon.useFakeTimers({now: 1700000000000});
-  let probes = 0;
-  const app = createTestApp({
-    bikeAdapter: 'hci0',
-    serverAdapter: 'hci0',
-    detectAdapters: () => {
-      probes += 1;
-      return {adapters: ['hci0']};
-    },
-  });
-  app.logger = {log() {}, warn() {}, error() {}};
-  const start = Date.now();
-  try {
-    app.lastBikeDisconnectedAt = start;
-    app.lastAdapterProbeAt = 0;
-    await app.refreshRadioRoles({reason: 'idle-start'});
-    t.equal(probes, 1, 'first idle probe runs');
-    clock.tick(14999);
-    await app.refreshRadioRoles({reason: 'idle-under-15s'});
-    t.equal(probes, 1, 'fast idle probes are still throttled at 15s');
-    clock.tick(1);
-    await app.refreshRadioRoles({reason: 'idle-15s'});
-    t.equal(probes, 2, 'fast idle probe runs after 15s');
-
-    app.lastBikeDisconnectedAt = Date.now() - (10 * 60 * 1000 - 1);
-    app.lastAdapterProbeAt = Date.now() - 15000;
-    await app.refreshRadioRoles({reason: 'just-before-long-idle'});
-    t.equal(probes, 3, '15s interval still applies just before 10 minutes');
-
-    app.lastBikeDisconnectedAt = Date.now() - 10 * 60 * 1000;
-    app.lastAdapterProbeAt = Date.now() - 59999;
-    await app.refreshRadioRoles({reason: 'long-idle-early'});
-    t.equal(probes, 3, 'long-idle probes wait for 60s');
-    app.lastAdapterProbeAt = Date.now() - 60000;
-    await app.refreshRadioRoles({reason: 'long-idle-due'});
-    t.equal(probes, 4, 'long-idle probe runs after 60s');
-
-    app.lastBikeDisconnectedAt = 0;
-    app.bikeConnected = true;
-    app.onBikeUnavailable('test-disconnect');
-    t.equal(app.lastBikeDisconnectedAt, Date.now(), 'bike disconnect restarts the fast idle window');
-  } finally {
-    app.bikeConnected = false;
-    app.maintenanceInterval.cancel();
-    clock.restore();
     await app.stop().catch(() => {});
     destroyTestApp(app);
   }

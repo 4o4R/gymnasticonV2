@@ -55,8 +55,6 @@ const DEFAULT_SENSOR_RETRY_DELAY_MS = 60000;
 const DEFAULT_SENSOR_MAX_RETRY_DELAY_MS = 300000;
 const MAX_INTEGRATION_SECONDS = 30; // Longest cadence/speed gap we integrate in one step (guard against unit mistakes and clock jumps).
 const ADAPTER_PROBE_MIN_INTERVAL_MS = 15000; // How often idle maintenance re-detects radios, so a late USB dongle is picked up.
-const ADAPTER_PROBE_IDLE_FAST_WINDOW_MS = 10 * 60 * 1000; // Keep fast idle probes for 10 minutes after the last bike disconnect.
-const ADAPTER_PROBE_IDLE_INTERVAL_MS = 60000; // Slower idle radio probe after a long break.
 const ADAPTER_PROBE_RIDE_INTERVAL_MS = 60000; // Throttle the synchronous sysfs/hciconfig probe while a ride is live.
 const SERVER_RETRY_MIN_INTERVAL_MS = 15000; // Floor between automatic attempts to restore a missing BLE output.
 const ANT_PRESENCE_PROBE_INTERVAL_MS = 10000; // Throttle mid-ride ANT+ USB stick presence checks.
@@ -64,8 +62,6 @@ const ANT_STARTUP_TIMEOUT_MS = 15000; // Close and retry a stick whose init hand
 const ANT_RETRY_MAX_DELAY_MS = 5 * 60 * 1000; // Cap exponential ANT+ retry backoff at 5 minutes.
 const ANT_RETRY_SUMMARY_INTERVAL_MS = 10 * 60 * 1000; // Throttle repeated ANT+ failure summaries.
 const BIKE_WAIT_LOG_INTERVAL_MS = 10 * 60 * 1000; // Repeat idle bike-wait summaries at most every 10 minutes.
-const BIKE_WAIT_LONG_IDLE_MS = 20 * 60 * 1000; // Slow bike scans after 20 minutes of continuous waiting.
-const BIKE_WAIT_LONG_RETRY_DELAY_MS = 20000; // Long-idle gap between bike scans.
 const DISCOVERY_WATCHDOG_MARGIN_MS = 5000; // Give autodetect fallback a margin for event-loop stalls after its scan window.
 const DEFAULT_BIKE_CONNECT_TIMEOUT_SECONDS = 30; // Safe fallback when bikeConnectTimeout is 0/negative/invalid.
 const HEART_RATE_STALE_SECONDS = 10; // External BLE heart-rate readings older than this fall back to console heart rate in auto mode.
@@ -232,13 +228,11 @@ export class App {
     this.maintenanceOperation = null;
     this.bikeScanAttempts = 0;
     this.bikeWaitLogged = false;
-    this.bikeWaitStartedAt = 0;
     this.lastBikeWaitLogAt = 0;
     this.hrStartOperation = null;
     this.hrRetryAt = 0;
     this.hrRetryDelayMs = 5000;
     this.lastAdapterProbeAt = 0;
-    this.lastBikeDisconnectedAt = Date.now();
     this.nextServerRetryAt = 0;
     this.pendingNobleReinit = false;
     this.pendingServerRebuild = false;
@@ -782,7 +776,6 @@ export class App {
     const now = Date.now();
     if (!this.bikeWaitLogged) {
       this.bikeWaitLogged = true;
-      this.bikeWaitStartedAt = now;
       this.lastBikeWaitLogAt = now;
       this.logger.log(
         `waiting for the bike: ${error.message || error}; retrying in ${retryDelayMs / 1000}s (adjust with --connection-retry-delay)`
@@ -979,11 +972,7 @@ export class App {
     const now = Date.now();
     // detection runs synchronous hciconfig probes; probe less often while
     // a ride is live so a Pi Zero event loop is not stalled every 15 seconds.
-    const idleForMs = now - this.lastBikeDisconnectedAt;
-    const idleIntervalMs = idleForMs >= ADAPTER_PROBE_IDLE_FAST_WINDOW_MS
-      ? ADAPTER_PROBE_IDLE_INTERVAL_MS
-      : ADAPTER_PROBE_MIN_INTERVAL_MS;
-    const probeIntervalMs = this.bikeConnected ? ADAPTER_PROBE_RIDE_INTERVAL_MS : idleIntervalMs;
+    const probeIntervalMs = this.bikeConnected ? ADAPTER_PROBE_RIDE_INTERVAL_MS : ADAPTER_PROBE_MIN_INTERVAL_MS;
     if (!force && now - this.lastAdapterProbeAt < probeIntervalMs) return false;
     this.lastAdapterProbeAt = now;
 
@@ -1130,11 +1119,7 @@ export class App {
   async stopBikeConnection({ stopServer = false, discardBike = false } = {}) {
     // Teaching note: this cleans up the bike connection and optionally stops
     // advertising when we should not broadcast without a bike.
-    const wasConnected = this.bikeConnected;
     this.bikeConnected = false;
-    if (wasConnected) {
-      this.lastBikeDisconnectedAt = Date.now();
-    }
     this.bikeSession += 1;
     this.statsTimeout.cancel();
     this.bikeDisconnectTimeout.cancel();
@@ -1679,7 +1664,6 @@ export class App {
           this.bikeConnected = true;
           this.bikeScanAttempts = 0;
           this.bikeWaitLogged = false;
-          this.bikeWaitStartedAt = 0;
           this.lastBikeWaitLogAt = 0;
           this.receiverGraceActive = false;
           this.receiverGrace.cancel();
@@ -1725,13 +1709,7 @@ export class App {
           if (!this.keepRunning) {
             break;
           }
-          const longIdle = waiting &&
-            this.bikeWaitStartedAt > 0 &&
-            Date.now() - this.bikeWaitStartedAt >= BIKE_WAIT_LONG_IDLE_MS;
-          const sleepDelayMs = longIdle
-            ? Math.max(retryDelayMs, BIKE_WAIT_LONG_RETRY_DELAY_MS)
-            : retryDelayMs;
-          await this.sleep(sleepDelayMs); // Wait before the next attempt to avoid hammering the Bluetooth stack.
+          await this.sleep(retryDelayMs); // Wait before the next attempt to avoid hammering the Bluetooth stack.
         }
       }
     } catch (e) {
@@ -2290,9 +2268,6 @@ export class App {
 
   onBikeUnavailable(reason) {
     if (!this.keepRunning) return;
-    if (this.bikeConnected) {
-      this.lastBikeDisconnectedAt = Date.now();
-    }
     this.bikeConnected = false;
     this.bikeSession += 1;
     this.statsTimeout.cancel();
