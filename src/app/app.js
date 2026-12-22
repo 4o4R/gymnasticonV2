@@ -56,6 +56,7 @@ const MAX_INTEGRATION_SECONDS = 30; // Longest cadence/speed gap we integrate in
 const ADAPTER_PROBE_MIN_INTERVAL_MS = 15000; // How often idle maintenance re-detects radios, so a late USB dongle is picked up.
 const ADAPTER_PROBE_RIDE_INTERVAL_MS = 60000; // Throttle the synchronous sysfs/hciconfig/lsusb probe while a ride is live.
 const SERVER_RETRY_MIN_INTERVAL_MS = 15000; // Floor between automatic attempts to restore a missing BLE output.
+const ANT_PRESENCE_PROBE_INTERVAL_MS = 10000; // Throttle mid-ride ANT+ USB stick presence checks.
 const DEFAULT_BIKE_CONNECT_TIMEOUT_SECONDS = 30; // Safe fallback when bikeConnectTimeout is 0/negative/invalid.
 const HEART_RATE_STALE_SECONDS = 10; // External BLE heart-rate readings older than this fall back to console heart rate in auto mode.
 const EXTERNAL_SENSOR_STALE_SECONDS = 5; // Optional BLE speed/cadence readings older than this are ignored.
@@ -166,6 +167,7 @@ export class App {
     this.antStartPending = false;
     this.antStartQueued = false;
     this.antStickReleasePromise = null;
+    this.lastAntPresenceCheck = 0;
     if (this.antEnabled) { // Only create ANT+ resources when needed to avoid probing hardware unnecessarily.
       try {
         this.antStick = createAntStick(); // Create the lazy ANT+ stick interface (falls back to stubs during development).
@@ -701,6 +703,42 @@ export class App {
     }
   }
 
+  async maintainAntOutput() {
+    if (!this.antEnabled || !this.antStick || !this.antServer) return;
+    const now = Date.now();
+    if (now - this.lastAntPresenceCheck < ANT_PRESENCE_PROBE_INTERVAL_MS) return;
+    this.lastAntPresenceCheck = now;
+    if (this.antServer.isRunning) {
+      let present = true;
+      try {
+        present = typeof this.antStick.probePresence === 'function'
+          ? this.antStick.probePresence()
+          : this.antStick.is_present();
+      } catch (error) {
+        this.logger.warn(`ANT+ presence probe failed: ${error.message}`);
+        return;
+      }
+      if (!present) {
+        this.logger.warn('[gym-app] ANT+ stick disappeared; stopping ANT+ output');
+        this.stopAnt();
+      }
+      return;
+    }
+    if (this.antStartPending || this.antStartQueued || this.antStickReleasePromise) {
+      return;
+    }
+    let present = false;
+    try {
+      present = Boolean(this.antStick.is_present());
+    } catch (error) {
+      this.logger.warn(`ANT+ presence probe failed: ${error.message}`);
+      return;
+    }
+    if (!present) return;
+    this.logger.log('[gym-app] ANT+ stick appeared; starting ANT+ output');
+    this.startAnt();
+  }
+
   async maintainConnections() {
     if (!this.keepRunning || this.maintenanceOperation) return;
     const operation = (async () => {
@@ -746,6 +784,8 @@ export class App {
           await this.ensureServerStarted('maintenance-recovery');
         }
       }
+      if (!this.keepRunning || !this.bikeConnected) return;
+      await this.maintainAntOutput();
       if (!this.keepRunning || !this.bikeConnected) return;
       const hr = this.hrClient;
       if (hr && !hr.connected && !hr.connecting && !hr.isScanning && Date.now() >= this.hrRetryAt) {

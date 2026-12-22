@@ -1,8 +1,14 @@
 import {Timer} from '../../util/timer.js';
 import {loadDependency, toDefaultExport} from '../../util/optional-deps.js';
 
-const antModule = loadDependency('gd-ant-plus', '../../../stubs/gd-ant-plus.cjs', import.meta);
-const Ant = toDefaultExport(antModule);
+let antModule = null;
+function getAnt() {
+  if (!antModule) {
+    antModule = toDefaultExport(loadDependency('gd-ant-plus', '../../../stubs/gd-ant-plus.cjs', import.meta));
+  }
+  return antModule;
+}
+
 const debugModule = loadDependency('debug', '../../../stubs/debug.cjs', import.meta);
 const debuglog = toDefaultExport(debugModule)('gym:servers:ant');
 
@@ -36,6 +42,10 @@ const FEC_PERIOD = 8192; // 8192/32768 4hz
 const FEC_BROADCAST_INTERVAL = FEC_PERIOD / 32768; // seconds
 
 const EVENT_TIME_SCALE = 1024; // ANT+ event times are in 1/1024 s units
+const SYNC_ERROR_WINDOW_MS = 10000;
+const SYNC_RESET_THRESHOLD = 3;
+const SYNC_RESET_MIN_INTERVAL_MS = 30000;
+const SYNC_WARNING_MIN_INTERVAL_MS = 10000;
 
 // Common page 0x50/0x51 identity defaults. manufacturerId 0xFFFF is an
 // unassigned/development ANT+ manufacturer ID, and modelNumber/serialNumber 1
@@ -102,6 +112,10 @@ function describeStickError(error) {
     }
   }
   return String(error);
+}
+
+function isSyncMissingError(error) {
+  return /\bsync missing\b/i.test(describeStickError(error));
 }
 
 function le16(value) {
@@ -305,7 +319,7 @@ export function buildFeGeneralPage({
  * @param {number} [options.accumulatedPower] - accumulated power (16-bit counter)
  * @param {number} [options.power] - instantaneous power in watts (12-bit)
  * @param {number} [options.status] - trainer status nibble (0 = OK)
- * @param {number} [options.flags] - page flags (default 0x33)
+ * @param {number} [options.flags] - page flags (default 0x30: flags nibble 0 = no target, FE state 3 = In Use)
  * @returns {number[]} 8 data-page bytes
  */
 export function buildFeTrainerPage({
@@ -314,7 +328,7 @@ export function buildFeTrainerPage({
   accumulatedPower = 0,
   power = 0,
   status = 0,
-  flags = 0x33,
+  flags = 0x30,
 } = {}) {
   const cadenceByte = clampRound(cadence, 0, 0xfe, 0xff);
   const power12 = clampRound(power, 0, 0x0fff, 0);
@@ -325,7 +339,9 @@ export function buildFeTrainerPage({
     cadenceByte,
     ...le16(clampRound(accumulatedPower, 0, 0xffff, 0)),
     ...le16(powerAndStatus),
-    byte(flags, 0x33),
+    // FE-C profile page 25 byte 7: low nibble target-power flags (0 = no
+    // target), high nibble FE state (3 = In Use).
+    byte(flags, 0x30),
   ];
 }
 
@@ -493,6 +509,10 @@ export class AntServer {
     this._wantRunning = false;
     this._faulted = false;
     this._suspended = false;
+    this._now = typeof options.now === 'function' ? options.now : () => Date.now();
+    this._syncErrorTimes = [];
+    this._lastSyncWarningAt = -Infinity;
+    this._lastSyncResetAt = -Infinity;
     this._listenersAttached = false;
     this._onStickError = this.handleStickError.bind(this);
     this._onStickStartup = this.handleStickStartup.bind(this);
@@ -570,9 +590,50 @@ export class AntServer {
    */
   handleStickError(error) {
     try {
+      if (isSyncMissingError(error)) {
+        this.handleSyncMissing(error);
+        return;
+      }
       this.handleStickFault(error);
     } catch (handlingError) {
       debuglog(`ANT+ stick error handler failed: ${describeStickError(handlingError)}`);
+    }
+  }
+
+  /**
+   * gd-ant-plus emits "SYNC missing" for a framing glitch and keeps reading;
+   * the radio is still usable, so do not suspend broadcasting. Repeated
+   * errors within a short window can indicate a wedged stick, so reset it at
+   * a rate-limited cadence and let the startup event reprogram channels.
+   * @private
+   */
+  handleSyncMissing(error) {
+    if (!this._wantRunning || !this._isRunning || this._faulted || this._suspended) {
+      return;
+    }
+    const now = this._now();
+    this._syncErrorTimes = this._syncErrorTimes.filter(timestamp => now - timestamp < SYNC_ERROR_WINDOW_MS);
+    this._syncErrorTimes.push(now);
+    if (now - this._lastSyncWarningAt >= SYNC_WARNING_MIN_INTERVAL_MS) {
+      this._lastSyncWarningAt = now;
+      console.warn(`[gym-ant] ANT+ framing warning: ${describeStickError(error)}; keeping channels active`);
+    }
+    if (this._syncErrorTimes.length < SYNC_RESET_THRESHOLD) {
+      return;
+    }
+    if (now - this._lastSyncResetAt < SYNC_RESET_MIN_INTERVAL_MS) {
+      return;
+    }
+    this._lastSyncResetAt = now;
+    this._syncErrorTimes = [];
+    if (typeof this.stick?.reset !== 'function') {
+      return;
+    }
+    debuglog('ANT+ stick reset after repeated SYNC-missing errors');
+    try {
+      this.stick.reset();
+    } catch (resetError) {
+      this.handleStickFault(resetError);
     }
   }
 
@@ -728,6 +789,7 @@ export class AntServer {
    * @param {boolean} enabled
    */
   setHrmEnabled(enabled) {
+    const Ant = getAnt();
     const next = Boolean(enabled);
     if (next === this.hrmEnabled) {
       return;
@@ -794,6 +856,7 @@ export class AntServer {
       this._suspended = false;
       return;
     }
+    const Ant = getAnt();
     for (const channel of this.activeChannels()) {
       if (!this.safeWrite(Ant.Messages.closeChannel(channel))) {
         break;
@@ -875,6 +938,7 @@ export class AntServer {
     if (this._suspended) {
       return;
     }
+    const Ant = getAnt();
     const {channel, power, cadence} = this;
     const accumulatedSample = clampRound(power, 0, 0xffff, 0) & 0xffff;
     this.accumulatedPower = (this.accumulatedPower + accumulatedSample) & 0xffff;
@@ -908,6 +972,7 @@ export class AntServer {
     if (this._suspended) {
       return;
     }
+    const Ant = getAnt();
     const {speedCadenceChannel} = this;
     const {crankEventTime, crankRevolutions, wheelEventTime, wheelRevolutions} = this.speedCadence;
     const data = [
@@ -937,6 +1002,7 @@ export class AntServer {
     if (this._suspended) {
       return;
     }
+    const Ant = getAnt();
     const tickStart = this.hrmElapsedSeconds;
     this.hrmElapsedSeconds += HRM_BROADCAST_INTERVAL;
     this.hrmOperatingTimeAccumulator += HRM_BROADCAST_INTERVAL;
@@ -991,6 +1057,7 @@ export class AntServer {
     if (this._suspended) {
       return;
     }
+    const Ant = getAnt();
     this.fecTickCount++;
     const tick = this.fecTickCount;
     let page;
@@ -1052,6 +1119,7 @@ export function resolveDeviceId(value) {
 }
 
 function openChannelMessages(channel, deviceId, deviceType, period) {
+  const Ant = getAnt();
   return [
     Ant.Messages.assignChannel(channel, 'transmit'),
     Ant.Messages.setDevice(channel, deviceId, deviceType, TRANSMISSION_TYPE),

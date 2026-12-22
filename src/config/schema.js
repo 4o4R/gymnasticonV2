@@ -90,7 +90,8 @@ export const CONFIG_SCHEMA = Object.freeze({
 
   // Older configs stored the ANT+ ID as a quoted decimal string; keep accepting
   // that spelling while still rejecting non-numeric or out-of-range values.
-  antDeviceId: {...integerIn(0, 65535, {coerceNumericString: true}), defaultValue: defaults.antDeviceId},
+  // ANT+ device number 0 is the wildcard and cannot be transmitted as an ID.
+  antDeviceId: {...integerIn(1, 65535, {coerceNumericString: true}), defaultValue: defaults.antDeviceId},
   antAuto: {...boolean, defaultValue: defaults.antAuto},
   antPlus: {...boolean, defaultValue: undefined},
   antEnabled: {...boolean, defaultValue: defaults.antEnabled},

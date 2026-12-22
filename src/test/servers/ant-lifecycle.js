@@ -8,6 +8,7 @@ class FakeStick extends EventEmitter {
     super();
     this.writes = [];
     this.closeCalls = 0;
+    this.resetCalls = 0;
     this.failWrites = false;
     this.failClose = false;
   }
@@ -17,6 +18,10 @@ class FakeStick extends EventEmitter {
       throw new Error('USB endpoint unavailable');
     }
     this.writes.push(message);
+  }
+
+  reset() {
+    this.resetCalls++;
   }
 
   close() {
@@ -38,11 +43,20 @@ class FakeUsbAntStick extends EventEmitter {
     this.present = present;
     this.log = log;
     this.closeCalls = 0;
+    this.resetCalls = 0;
     this.opened = false;
   }
 
   is_present() {
     return this.present;
+  }
+
+  getDevices() {
+    return this.present ? [{}] : [];
+  }
+
+  reset() {
+    this.resetCalls += 1;
   }
 
   open() {
@@ -209,7 +223,60 @@ test('AntServer waits for app start on initial stick startup event', t => {
   t.end();
 });
 
-test('AntServer contains stick SYNC-missing errors and recovers on startup', t => {
+test('DynamicAntStick resets and probes hardware presence without trusting the open flag', async t => {
+  let listDevicesCalls = 0;
+  class StaticProbeStick extends EventEmitter {
+    constructor() {
+      super();
+      this.idVendor = 0x0fcf;
+      this.idProduct = 0x1009;
+      this.resetCalls = 0;
+      StaticProbeStick.last = this;
+    }
+    is_present() { return true; }
+    getDevices() { return []; }
+    open() { return true; }
+    reset() { this.resetCalls += 1; }
+    close() { this.emit('shutdown'); }
+    static listDevices(filterFn) {
+      listDevicesCalls += 1;
+      return [{deviceDescriptor: {idVendor: 0x0fcf, idProduct: 0x1009}}].filter(filterFn || (() => true));
+    }
+  }
+  const dynamic = new DynamicAntStick({GarminStick3: StaticProbeStick});
+  t.equal(dynamic.probePresence(), false, 'presence probe is false before open');
+  t.equal(dynamic.reset(), false, 'reset before open is a no-op');
+  t.equal(dynamic.open(), true, 'stick opens');
+  t.equal(dynamic.probePresence(), true, 'static listDevices detects the open device despite deviceInUse filtering');
+  t.equal(listDevicesCalls, 1, 'probe queried the static device list');
+  t.equal(dynamic.reset(), true, 'reset forwards to the open stick');
+  t.equal(StaticProbeStick.last.resetCalls, 1, 'underlying reset called once');
+  await dynamic.close();
+  t.equal(dynamic.reset(), false, 'reset after close is a no-op');
+
+  let devicePresent = true;
+  class DeviceProbeStick extends EventEmitter {
+    constructor() {
+      super();
+      this.resetCalls = 0;
+      DeviceProbeStick.last = this;
+    }
+    is_present() { return devicePresent; }
+    getDevices() { return devicePresent ? [{}] : []; }
+    open() { return true; }
+    reset() { this.resetCalls += 1; }
+    close() { this.emit('shutdown'); }
+  }
+  const fallback = new DynamicAntStick({GarminStick3: DeviceProbeStick});
+  t.equal(fallback.open(), true, 'second stick opens');
+  t.equal(fallback.probePresence(), true, 'fallback getDevices detects presence');
+  devicePresent = false;
+  t.equal(fallback.probePresence(), false, 'probe reports a vanished device');
+  await fallback.close();
+  t.end();
+});
+
+test('AntServer keeps broadcasting after one SYNC-missing error without resetting', t => {
   const stick = new FakeStick();
   const server = new AntServer(stick);
   server.start();
@@ -217,19 +284,76 @@ test('AntServer contains stick SYNC-missing errors and recovers on startup', t =
   t.equal(stick.writes.length, 30, 'six channels configured');
   t.doesNotThrow(() => stick.emit('error', {error: 'SYNC missing', context: Buffer.from([0])}),
     'stick error event is caught by the error listener');
-  t.equal(server.isRunning, false, 'faulted stick marks the server stopped');
-  const writesAfterFault = stick.writes.length;
+  t.equal(server.isRunning, true, 'a single framing glitch does not suspend the server');
+  t.equal(stick.resetCalls, 0, 'a single glitch does not reset the stick');
   server.onBroadcastInterval();
   server.onSpeedCadenceInterval();
   server.onHrmInterval();
   server.onFecInterval();
-  t.equal(stick.writes.length, writesAfterFault, 'ticks do not write to a faulted stick');
+  t.equal(stick.writes.length, 36, 'all profile ticks keep writing after the glitch');
+  server.close();
+  t.end();
+});
 
-  t.doesNotThrow(() => stick.emit('startup'), 'restart event is handled');
-  t.ok(server.isRunning, 'server recovers after stick startup');
-  t.equal(stick.writes.length, writesAfterFault + 30, 'channel setup is resent on recovery');
+test('AntServer resets the stick after repeated SYNC-missing errors and reprograms channels on startup', t => {
+  let now = 1000;
+  const stick = new FakeStick();
+  const server = new AntServer(stick, {now: () => now});
+  server.start();
+  const initialWrites = stick.writes.length;
+  t.equal(initialWrites, 30, 'initial channel setup written');
+
+  stick.emit('error', {error: 'SYNC missing', context: Buffer.from([0])});
+  now += 1000;
+  stick.emit('error', {error: 'SYNC missing', context: Buffer.from([1])});
+  t.equal(stick.resetCalls, 0, 'two errors do not trigger a reset');
+  t.equal(server.isRunning, true, 'server remains running between glitches');
+  now += 1000;
+  stick.emit('error', {error: 'SYNC missing', context: Buffer.from([2])});
+  t.equal(stick.resetCalls, 1, 'third error inside 10s resets the stick once');
+  t.equal(server.isRunning, true, 'reset does not mark the server stopped');
   server.onBroadcastInterval();
-  t.equal(stick.writes.length, writesAfterFault + 31, 'broadcasts resume after recovery');
+  t.equal(stick.writes.length, initialWrites + 1, 'broadcasts continue while the stick restarts');
+
+  t.doesNotThrow(() => stick.emit('startup'), 'reset startup event is handled');
+  t.equal(stick.writes.length, initialWrites + 31, 'all channel setup messages are resent after reset startup');
+  const resent = stick.writes.slice(initialWrites + 1, initialWrites + 31);
+  t.equal(messageId(resent[0]), 0x42, 'resent sequence starts with assign channel');
+  server.onBroadcastInterval();
+  t.equal(stick.writes.length, initialWrites + 32, 'broadcasts resume after channel reprogramming');
+  server.close();
+  t.end();
+});
+
+test('AntServer rate-limits SYNC-missing resets to one per 30 seconds', t => {
+  let now = 5000;
+  const stick = new FakeStick();
+  const server = new AntServer(stick, {now: () => now});
+  server.start();
+  const glitch = () => stick.emit('error', {error: 'SYNC missing', context: Buffer.from([0])});
+
+  glitch();
+  now += 1000;
+  glitch();
+  now += 1000;
+  glitch();
+  t.equal(stick.resetCalls, 1, 'initial burst triggers one reset');
+
+  now += 1000;
+  glitch();
+  now += 500;
+  glitch();
+  now += 500;
+  glitch();
+  t.equal(stick.resetCalls, 1, 'a second burst inside 30s is suppressed');
+
+  now = 5000 + 30000;
+  glitch();
+  now += 1000;
+  glitch();
+  now += 1000;
+  glitch();
+  t.equal(stick.resetCalls, 2, 'reset allowed again after the 30s cooldown');
   server.close();
   t.end();
 });

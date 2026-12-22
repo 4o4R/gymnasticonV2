@@ -422,10 +422,12 @@ test('buildFeGeneralPage encodes elapsed time, distance, speed, heart rate, and 
 test('buildFeTrainerPage encodes event count, cadence, power, status, and flags', t => {
   const page = buildFeTrainerPage({eventCount: 0x107, cadence: 90.6, accumulatedPower: 0x1234, power: 250});
   t.equal(page.length, 8, 'trainer FE page is 8 bytes');
-  t.deepEqual(page, [0x19, 0x07, 91, 0x34, 0x12, 0xfa, 0x00, 0x33], 'trainer page fields encoded correctly');
+  // ANT+ FE-C profile page 25 flags: low nibble 0 (no target power), high
+  // nibble 3 (FE state In Use) = 0x30.
+  t.deepEqual(page, [0x19, 0x07, 91, 0x34, 0x12, 0xfa, 0x00, 0x30], 'trainer page fields encoded correctly');
   t.deepEqual(
     buildFeTrainerPage({cadence: NaN, power: 5000, status: 0}),
-    [0x19, 0, 0xff, 0, 0, 0xff, 0x0f, 0x33],
+    [0x19, 0, 0xff, 0, 0, 0xff, 0x0f, 0x30],
     'cadence uses 0xff when non-finite and power clamps to 12 bits',
   );
   t.deepEqual(
@@ -569,7 +571,7 @@ test('AntServer FE-C alternates data pages and sends identity pages occasionally
     t.equal(message[2], 0, 'first trainer event count is 0');
     t.equal(message[3], 90, 'cadence broadcast');
     t.deepEqual([message[6], message[7]], [0xfa, 0x00], 'instantaneous power little-endian');
-    t.equal(message[8], 0x33, 'trainer page flags');
+    t.equal(message[8], 0x30, 'trainer page flags: no target, FE state In Use');
 
     server.onFecInterval();
     message = stick.writes[stick.writes.length - 1];

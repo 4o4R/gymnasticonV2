@@ -783,6 +783,158 @@ test('App.stopAnt() closes a reopened stick before its startup event fires', (t)
   t.end();
 });
 
+test('App.maintainConnections() opens an ANT+ stick that appears mid-ride', async t => {
+  const app = createTestApp({
+    antEnabled: true,
+    heartRateEnabled: false,
+    detectAdapters: () => ({adapters: ['hci0']}),
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  let present = false;
+  let opens = 0;
+  let starts = 0;
+  app.antStick = {
+    is_present: () => present,
+    open: () => { opens += 1; return true; },
+    on() {},
+    close() {},
+  };
+  app.antServer = {
+    isRunning: false,
+    start() {
+      starts += 1;
+      this.isRunning = true;
+    },
+    stop() {
+      this.isRunning = false;
+    },
+  };
+  app.bikeConnected = true;
+  app.serverStarted = true;
+  app.server = {entries: [{server: {state: 'started'}}], degraded: false};
+  app.lastAdapterProbeAt = Date.now();
+  try {
+    await app.maintainConnections();
+    t.equal(opens, 0, 'no ANT+ open while the stick is absent');
+    present = true;
+    await app.maintainConnections();
+    t.equal(opens, 0, 'presence probe is throttled inside the 10s interval');
+    app.lastAntPresenceCheck = 0;
+    await app.maintainConnections();
+    t.equal(opens, 1, 'a stick inserted mid-ride is opened');
+    t.equal(app.antStartPending, true, 'startup remains pending until the stick handshake completes');
+    t.equal(starts, 0, 'server does not start before the startup event');
+    app.onAntStickStartup();
+    t.equal(starts, 1, 'startup event starts the ANT+ server');
+    t.equal(app.antServer.isRunning, true, 'ANT+ output is running');
+  } finally {
+    app.bikeConnected = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.maintainConnections() stops a vanished ANT+ stick and reopens it when it returns', async t => {
+  const app = createTestApp({
+    antEnabled: true,
+    heartRateEnabled: false,
+    detectAdapters: () => ({adapters: ['hci0']}),
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  let available = true;
+  let probePresent = true;
+  let opens = 0;
+  let closes = 0;
+  app.antStick = {
+    is_present: () => available,
+    probePresence: () => probePresent,
+    open: () => { opens += 1; return true; },
+    on() {},
+    close() { closes += 1; },
+  };
+  app.antServer = {
+    isRunning: true,
+    start() { this.isRunning = true; },
+    stop() { this.isRunning = false; },
+  };
+  app.antStickClosed = false;
+  app.bikeConnected = true;
+  app.serverStarted = true;
+  app.server = {entries: [{server: {state: 'started'}}], degraded: false};
+  app.lastAdapterProbeAt = Date.now();
+  try {
+    probePresent = false;
+    app.lastAntPresenceCheck = 0;
+    await app.maintainConnections();
+    t.equal(app.antServer.isRunning, false, 'vanished stick stops ANT+ output');
+    t.equal(closes, 1, 'vanished stick is closed');
+    t.equal(app.antStickClosed, true, 'stick close is recorded');
+
+    available = false;
+    app.lastAntPresenceCheck = 0;
+    await app.maintainConnections();
+    t.equal(opens, 0, 'missing hardware is not reopened');
+
+    available = true;
+    probePresent = true;
+    app.lastAntPresenceCheck = 0;
+    await app.maintainConnections();
+    t.equal(opens, 1, 'stick returning mid-ride is reopened');
+    app.onAntStickStartup();
+    t.equal(app.antServer.isRunning, true, 'reopened stick resumes ANT+ output');
+  } finally {
+    app.bikeConnected = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
+test('App.maintainConnections() waits for a pending ANT+ stick close before reopening', async t => {
+  const app = createTestApp({
+    antEnabled: true,
+    heartRateEnabled: false,
+    detectAdapters: () => ({adapters: ['hci0']}),
+  });
+  app.logger = {log() {}, warn() {}, error() {}};
+  let opens = 0;
+  let releaseClose;
+  app.antStick = {
+    is_present: () => true,
+    open: () => { opens += 1; return true; },
+    on() {},
+    close() {},
+  };
+  app.antServer = {
+    isRunning: false,
+    start() {},
+    stop() {},
+  };
+  app.antStickReleasePromise = new Promise(resolve => { releaseClose = resolve; });
+  app.bikeConnected = true;
+  app.serverStarted = true;
+  app.server = {entries: [{server: {state: 'started'}}], degraded: false};
+  app.lastAdapterProbeAt = Date.now();
+  try {
+    app.lastAntPresenceCheck = 0;
+    await app.maintainConnections();
+    t.equal(opens, 0, 'no open attempt while the old stick close is pending');
+    t.equal(app.antStartQueued, false, 'maintenance does not queue a competing start');
+  } finally {
+    releaseClose();
+    await new Promise(resolve => setImmediate(resolve));
+    app.antStickReleasePromise = null;
+    app.bikeConnected = false;
+    app.maintenanceInterval.cancel();
+    await app.stop().catch(() => {});
+    destroyTestApp(app);
+  }
+  t.end();
+});
+
 test('App.logRadioMap() reports bike/advertise/hr/ant assignments in one line', (t) => {
   const app = createTestApp();
   const logs = [];

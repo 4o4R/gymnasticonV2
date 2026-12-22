@@ -1,11 +1,17 @@
 import {EventEmitter} from 'events';
 import {loadDependency, toDefaultExport} from './optional-deps.js';
 
-const antModule = loadDependency('gd-ant-plus', '../stubs/gd-ant-plus.cjs', import.meta);
-const DefaultAnt = toDefaultExport(antModule);
+let defaultAnt = null;
 const FORWARDED_EVENTS = ['read', 'error', 'startup', 'shutdown'];
 const CLOSE_FALLBACK_MS = 2000;
 const stickListeners = new WeakMap();
+
+function getDefaultAnt() {
+  if (!defaultAnt) {
+    defaultAnt = toDefaultExport(loadDependency('gd-ant-plus', '../stubs/gd-ant-plus.cjs', import.meta));
+  }
+  return defaultAnt;
+}
 
 function attachStickListeners(dynamic, stick) {
   const handlers = new Map();
@@ -44,9 +50,9 @@ function detachStickListeners(stick) {
 }
 
 class DynamicAntStick extends EventEmitter {
-  constructor(Ant = DefaultAnt, options = {}) {
+  constructor(Ant, options = {}) {
     super();
-    this.Ant = Ant;
+    this.Ant = Ant || getDefaultAnt();
     this.stick = null;
     this.opened = false;
     this.closing = null;
@@ -82,6 +88,53 @@ class DynamicAntStick extends EventEmitter {
       return true;
     }
     return Boolean(this.selectStick());
+  }
+
+  probePresence() {
+    if (!this.opened || !this.stick) {
+      return false;
+    }
+    const stick = this.stick;
+    const driverClass = [this.Ant?.GarminStick3, this.Ant?.GarminStick2].find((candidate) => {
+      if (typeof candidate !== 'function') {
+        return false;
+      }
+      try {
+        return stick instanceof candidate;
+      } catch (_error) {
+        return false;
+      }
+    });
+    if (driverClass && typeof driverClass.listDevices === 'function') {
+      try {
+        const matches = driverClass.listDevices((device) => {
+          const descriptor = device && device.deviceDescriptor;
+          return Boolean(descriptor) &&
+            descriptor.idVendor === stick.idVendor &&
+            descriptor.idProduct === stick.idProduct;
+        });
+        return Array.isArray(matches) && matches.length > 0;
+      } catch (_error) {
+        // Fall through to the driver instance probe.
+      }
+    }
+    if (typeof stick.getDevices === 'function') {
+      try {
+        const devices = stick.getDevices();
+        return Array.isArray(devices) && devices.length > 0;
+      } catch (_error) {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  reset() {
+    if (!this.opened || !this.stick || typeof this.stick.reset !== 'function') {
+      return false;
+    }
+    this.stick.reset();
+    return true;
   }
 
   open() {
@@ -190,7 +243,7 @@ class DynamicAntStick extends EventEmitter {
 }
 
 export function createAntStick(options = {}) {
-  return new DynamicAntStick(options.Ant || DefaultAnt, options);
+  return new DynamicAntStick(options.Ant || getDefaultAnt(), options);
 }
 
 export {DynamicAntStick};

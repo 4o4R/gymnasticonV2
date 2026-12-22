@@ -3,7 +3,7 @@ import {existsSync, readFileSync, mkdtempSync, writeFileSync, unlinkSync, rmdirS
 import {spawnSync} from 'child_process';
 import {tmpdir} from 'os';
 import {join} from 'path';
-import {fileURLToPath} from 'url';
+import {fileURLToPath, pathToFileURL} from 'url';
 
 import test from '../support/tape.js';
 import {App} from '../../app/app.js';
@@ -562,6 +562,60 @@ test('CLI version and help exit naturally from an unrelated project directory', 
     t.match(help.stdout, /--bike\s/, 'help displays the supported bike option without starting Bluetooth');
   } finally {
     unlinkSync(foreignManifest);
+    rmdirSync(cwd);
+  }
+  t.end();
+});
+
+test('App imports and keeps BLE available when gd-ant-plus fails to load', t => {
+  const cwd = mkdtempSync(join(tmpdir(), 'gymnasticon-ant-lazy.'));
+  const appUrl = pathToFileURL(fileURLToPath(new URL('../../app/app.js', import.meta.url))).href;
+  const scriptPath = join(cwd, 'check.mjs');
+  writeFileSync(scriptPath, `
+import Module from 'module';
+import {EventEmitter} from 'events';
+
+const originalLoad = Module._load;
+Module._load = function(request, parent, isMain) {
+  if (request === 'gd-ant-plus') {
+    throw new Error('simulated gd-ant-plus native load failure');
+  }
+  return originalLoad.call(this, request, parent, isMain);
+};
+const warnings = [];
+console.warn = (...args) => warnings.push(args.map(String).join(' '));
+
+(async () => {
+  const {App} = await import(${JSON.stringify(appUrl)});
+  const app = new App({
+    noble: new EventEmitter(),
+    antEnabled: true,
+    heartRateEnabled: false,
+    healthMonitor: {on() {}, stop() {}},
+  });
+  if (app.antEnabled !== false) throw new Error('ANT+ stayed enabled after load failure');
+  if (app.antServer !== null || app.antStick !== null) throw new Error('ANT+ resources were retained');
+  if (!warnings.some(line => line.includes('unable to initialize ANT+ support'))) {
+    throw new Error('missing ANT+ fallback warning: ' + warnings.join(' | '));
+  }
+  console.log('BLE_FALLBACK_OK');
+  process.exit(0);
+})().catch(error => {
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+`);
+  try {
+    const result = spawnSync(process.execPath, [scriptPath], {
+      cwd,
+      env: {...process.env, GYMNASTICON_ALLOW_STUBS: '1'},
+      encoding: 'utf8',
+      timeout: 10000,
+    });
+    t.equal(result.status, 0, result.stderr || 'module import and app construction succeed without gd-ant-plus');
+    t.match(result.stdout, /BLE_FALLBACK_OK/, 'app keeps running with ANT+ disabled and BLE path intact');
+  } finally {
+    unlinkSync(scriptPath);
     rmdirSync(cwd);
   }
   t.end();
