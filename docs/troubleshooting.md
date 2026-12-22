@@ -16,7 +16,7 @@ Useful signals in the log:
 - `radio map`: shows which adapter is used for bike scanning, BLE advertising, heart-rate scanning, and ANT+.
 - `bike disconnected`: confirms the bike connection dropped and Gymnasticon is restarting discovery.
 - `ANT+ mode`: shows whether ANT+ output is enabled and whether a stick is present.
-- `Heart-rate rebroadcast disabled`: heart-rate output was disabled in config (`heartRateEnabled: false`). In auto mode on a single adapter the BLE Heart Rate service is hidden and the ANT+ HRM channel opens lazily only after a valid heart rate above 0; explicit `heartRateEnabled: true`, `heartRateDevice`, or `heartRateSource: "sensor"`/`"bike"` enables output from startup.
+- `Heart-rate rebroadcast disabled`: BLE HR output and ANT+ HRM are both off. This happens with `heartRateEnabled: false`; with `antHrmEnabled: false` on a single-adapter auto setup; or with `heartRateSource: "bike"` before the bike connects, or with a bike that has no heart rate. With autodetect `heartRateSource: "bike"` shows this at startup and clears once a Keiser or FTMS bike connects. In auto mode on a single adapter the BLE Heart Rate service is hidden and the ANT+ HRM channel opens lazily only after a valid heart rate above 0; explicit `heartRateEnabled: true`, `heartRateDevice`, or `heartRateSource: "sensor"`/`"bike"` enables output from startup.
 
 ## Installation Fails During Native Module Build
 

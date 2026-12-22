@@ -1,5 +1,17 @@
 # Changelog
 
+## [Unreleased]
+### Changed
+- Documented that the Pi Zero 2 W dual-adapter `serverAdapters` advice makes the onboard radio scan and advertise simultaneously, and added the full set of causes for the `Heart-rate rebroadcast disabled` log line.
+
+### Fixed
+- ANT+ no longer resets the stick on framing errors; outbound broadcasting continues while the driver's broken inbound parser is left alone.
+- Stuck ANT+ starts that never finish are closed and retried with exponential backoff from 10 seconds up to 5 minutes.
+- A transient USB enumeration/probe error no longer makes ANT+ look unplugged and stops mid-ride output.
+- Deferred BLE rebuilds check adapter existence through sysfs instead of probing every 5 seconds.
+- Removed the unused `lsusb` probe from adapter detection.
+- Bike connect-watchdog failures are logged in full every time instead of being throttled as quiet waiting.
+
 ## [3.5.4] - 2026-12-22
 ### Changed
 - Heart-rate output is now split between BLE and ANT+. In auto mode (`heartRateSource: "auto"`, `heartRateEnabled` unset, no `heartRateDevice`) a single-adapter setup no longer advertises the BLE Heart Rate service for Keiser/FTMS console heart rate; the ANT+ HRM channel opens lazily on the first valid heart rate above 0 and stays open until ANT+ stops. Explicit HR configuration (`heartRateEnabled: true`, `heartRateDevice`, `heartRateSource: "sensor"`, or `heartRateSource: "bike"` on a Keiser/FTMS bike) keeps the existing eager BLE/ANT+ behavior, and dual-adapter auto still exposes BLE HR. Strap riders who want BLE heart rate on a single-adapter setup should set `heartRateEnabled: true`.
