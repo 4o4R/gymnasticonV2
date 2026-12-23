@@ -44,10 +44,10 @@ test('autodetect reports what the radio saw and falls back with actionable feedb
   console.warn = (...args) => { logs.push(args.join(' ')); };
 
   try {
-    // 3ms scan window: short enough for a fast test, long enough to receive
-    // the discovery events emitted on the next tick.
+    // Short scan window: keep the test fast but leave room for the discovery
+    // events emitted on the next tick on a loaded CI runner.
     const pending = createBikeClient(
-      {bike: 'autodetect', defaultBike: 'keiser', bikeConnectTimeout: 0.003, pelotonPath: undefined},
+      {bike: 'autodetect', defaultBike: 'keiser', bikeConnectTimeout: 0.05, pelotonPath: undefined},
       noble
     );
     setTimeout(() => {
@@ -128,9 +128,12 @@ test('quietDiscovery suppresses repeated autodetect scan noise', async (t) => {
       });
     }, 0);
     const client = await pending;
+    // Snapshot before asserting: tape writes assertion lines through
+    // console.log on Linux, which this test has temporarily redirected.
+    const capturedLogs = logs.slice();
     t.ok(client instanceof KeiserBikeClient, 'still falls back to the default Keiser client');
     t.equal(client.quietDiscovery, true, 'quiet flag is forwarded to the fallback client');
-    t.deepEqual(logs, [], 'autodetect emits no repeated scan lines');
+    t.deepEqual(capturedLogs, [], 'autodetect emits no repeated scan lines');
   } finally {
     console.log = originalLog;
     console.warn = originalWarn;
