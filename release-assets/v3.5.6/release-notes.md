@@ -6,7 +6,7 @@ Gymnasticon v3.5.6 makes heart-rate auto mode identical on one or two Bluetooth 
 - **Console heart rate still reaches ANT+ automatically.** Keiser and FTMS console heart rate opens the lazy ANT+ HRM channel on the first positive reading, with no configuration.
 - **Explicit BLE heart-rate relay is unchanged.** `heartRateEnabled: true`, `heartRateDevice`, and `heartRateSource: "sensor"` still enable BLE HR output from startup and scan for an external strap or watch.
 - **Why:** auto mode cannot tell whether receivers already get heart rate directly. Keeping BLE HR off by default prevents a 0 bpm BLE HR sensor confusing Garmin Edge devices on two-adapter setups (issue #21), avoids duplicate ANT+ HR sensors when a watch already broadcasts, and stops the bridge from taking a strap's Bluetooth connection.
-- **Migration:** two-adapter users who relied on the automatic BLE strap/watch relay should set `"heartRateEnabled": true` or `"heartRateDevice": "<name>"`.
+- **Migration:** two-adapter users who relied on the automatic BLE strap/watch relay should set `"heartRateEnabled": true` or `"heartRateDevice": "<name>"`. Keiser/FTMS riders who want console (chest-strap) heart rate in a Bluetooth-only app, such as Zwift on Apple TV or iPad, should set `"heartRateSource": "bike"`.
 - **Clearer startup log and docs.** The auto-mode log now explains what happens and how to opt in. README and troubleshooting guidance were updated, including Garmin watch + Wahoo KICKR HEADWIND setups (no config needed on any Pi) and Apple Watch relay opt-in.
 
 ### Also included since v3.5.2
