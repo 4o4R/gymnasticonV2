@@ -186,8 +186,12 @@ test('DynamicAntStick detaches timed-out closes so an old stick cannot finish a 
   const dynamic = new DynamicAntStick({GarminStick3: ManualStick}, {closeFallbackMs: 10});
   t.equal(dynamic.open(), true, 'first stick opens');
   const oldStick = sticks[0];
+  // close() unrefs its fallback timer; keep the event loop alive so the
+  // awaited fallback actually fires when this file runs on its own.
+  const keepAlive = setTimeout(() => {}, 1000);
   const oldClosing = dynamic.close();
   const oldResult = await oldClosing;
+  clearTimeout(keepAlive);
   t.equal(oldResult, false, 'close fallback resolves false when shutdown never arrives');
   t.equal(oldStick.closeCalls, 1, 'old close was issued');
   t.equal(oldStick.listenerCount('shutdown'), 0, 'timed-out close detaches the old shutdown listener');

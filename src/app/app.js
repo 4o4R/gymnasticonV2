@@ -44,8 +44,6 @@ import {releaseUntrackedLinks} from '../util/stale-links.js';
 import {loadDependency, toDefaultExport} from '../util/optional-deps.js'; // Optional dependency loader with stub fallback support.
 import {defaults as sharedDefaults} from './defaults.js'; // Lightweight defaults kept separate so CLI can set env vars before loading Bluetooth deps.
 
-const nobleModule = loadDependency('@abandonware/noble', '../../stubs/noble.cjs', import.meta);
-const nobleDefault = toDefaultExport(nobleModule);
 const debugModule = loadDependency('debug', '../../stubs/debug.cjs', import.meta);
 const debug = toDefaultExport(debugModule);
 
@@ -118,7 +116,9 @@ export class App {
     this.startupCancellations = new Set();
 
     this.logger = new Logger();
-    this.noble = opts.noble || nobleDefault;
+    // Load noble lazily so importing App never opens a native HCI socket; the
+    // CLI and tests inject their own instance.
+    this.noble = opts.noble || toDefaultExport(loadDependency('@abandonware/noble', '../../stubs/noble.cjs', import.meta));
     this.heartRateNoble = opts.heartRateNoble || this.noble;
     this.heartRateAdapter = normalizeAdapterName(opts.heartRateAdapter) || opts.heartRateAdapter;
     this.HeartRateClient = opts.HeartRateClient || HeartRateClient; // Injectable for tests that assert wiring.

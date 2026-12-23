@@ -2819,6 +2819,7 @@ test('App.maintainConnections() defers a queued rebuild for a connected central,
   const app = createTestApp({
     heartRateEnabled: false,
     detectAdapters: () => ({adapters: ['hci0']}),
+    adapterExists: () => true,
   });
   app.logger = {log() {}, warn() {}, error() {}};
   let resets = 0;
@@ -2953,6 +2954,7 @@ test('App.startServerOnce() defers a queued rebuild for a connected central', as
   const app = createTestApp({
     heartRateEnabled: false,
     detectAdapters: () => ({adapters: ['hci0']}),
+    adapterExists: () => true,
   });
   app.logger = {log() {}, warn() {}, error() {}};
   let resets = 0;

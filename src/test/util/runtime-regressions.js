@@ -575,8 +575,10 @@ test('App imports and keeps BLE available when gd-ant-plus fails to load', t => 
 import Module from 'module';
 import {EventEmitter} from 'events';
 
+const requested = [];
 const originalLoad = Module._load;
 Module._load = function(request, parent, isMain) {
+  requested.push(request);
   if (request === 'gd-ant-plus') {
     throw new Error('simulated gd-ant-plus native load failure');
   }
@@ -598,6 +600,10 @@ console.warn = (...args) => warnings.push(args.map(String).join(' '));
   if (app.antServer !== null || app.antStick !== null) throw new Error('ANT+ resources were retained');
   if (!warnings.some(line => line.includes('unable to initialize ANT+ support'))) {
     throw new Error('missing ANT+ fallback warning: ' + warnings.join(' | '));
+  }
+  if (!requested.includes('gd-ant-plus')) throw new Error('gd-ant-plus was never requested');
+  if (requested.includes('@abandonware/noble')) {
+    throw new Error('noble loaded even though an instance was injected');
   }
   console.log('BLE_FALLBACK_OK');
   process.exit(0);
