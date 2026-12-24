@@ -85,11 +85,11 @@ If one matters to you, [open an issue](https://github.com/4o4R/gymnasticonV2/iss
 | Schwinn IC4 | Yes | |
 | Schwinn IC8, Bowflex C6 | Yes | Uses the bike's own power reading when it has one, otherwise estimates power from cadence and resistance. |
 | Flywheel Home Bike | Yes | |
-| Peloton Bike, Bike+ | Yes, once a free app is on the Peloton tablet | No cable needed; see [Peloton](#peloton). Not yet confirmed on a real bike. Needs a version newer than 3.5.6. |
+| Peloton Bike, Bike+ | Yes, once a free app is on the Peloton tablet | No cable needed; see [Peloton](#peloton). Not yet confirmed on a real bike. Needs v3.5.7 or newer. |
 | Bikes with an iConsole+ console, such as the Abilica SP900 | Yes | |
 | Life Fitness IC5 | Yes | Sends power only if the console provides it. Not yet confirmed on a real bike. |
 | Schwinn 290 recumbent | Yes | Not yet confirmed on a real bike. |
-| Other bikes that use the Bluetooth fitness machine standard (FTMS) | Yes | Many newer bikes use this standard. If several are nearby, the closest is used. Needs a version newer than 3.5.6. |
+| Other bikes that use the Bluetooth fitness machine standard (FTMS) | Yes | Many newer bikes use this standard. If several are nearby, the closest is used. Needs v3.5.7 or newer. |
 
 ### Good to know about specific bikes
 

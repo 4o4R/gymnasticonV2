@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [3.5.7] - 2026-12-24
 ### Added
 - Autodetect now finds any bike that uses the standard Bluetooth fitness machine service (FTMS), with no `"bike": "ftms"` setting. Bikes recognized by name get a 5-second head start; after that the FTMS bike with the strongest signal is used. If nobody pedals a bike chosen this way within 3 minutes, it is released so it cannot block the rider's own bike. Machines that announce themselves as something other than a bike are skipped, and nothing is guessed when a specific bike is set by address or equipment ID.
 - Peloton Bike and Bike+ work without a cable through the Grupetto app on the Peloton tablet, which autodetect recognizes. Checked against Grupetto's published data format; not yet confirmed on a real bike.
