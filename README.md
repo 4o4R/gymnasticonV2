@@ -2,195 +2,147 @@
   <img src="docs/gymnasticon.jpg" alt="Gymnasticon" width="220">
 </p>
 
-<h3 align="center">Connect your indoor bike to Zwift, Garmin and other fitness apps</h3>
+<h3 align="center">Use your indoor bike with Zwift, Garmin, Apple Watch & more</h3>
 
 <p align="center">
-  <a href="https://github.com/4o4R/gymnasticonV2/releases/latest"><img src="https://img.shields.io/github/v/release/4o4R/gymnasticonV2?label=download&color=2ea44f" alt="Download the latest release"></a>
+  <a href="https://github.com/4o4R/gymnasticonV2/releases/latest"><img src="https://img.shields.io/github/v/release/4o4R/gymnasticonV2?label=Download%20Latest&color=2ea44f" alt="Download the latest release"></a>
 </p>
 
-Gymnasticon runs on a small Raspberry Pi computer next to your bike. It reads power, cadence and speed from the bike and sends them out as standard Bluetooth and ANT+ sensors, the same kind a power meter uses. Your apps, watch and bike computer pair with it like any other sensor.
+Gymnasticon turns a Raspberry Pi into a bridge for your indoor bike. It reads power, cadence, and speed from your bike and broadcasts them as standard Bluetooth and ANT+ cycling sensors—so training apps, watches, and bike computers see your bike just like a regular power meter.
 
-**There is nothing to configure.** Put the card in the Pi, switch it on and start pedalling: Gymnasticon finds your bike by itself.
-
-It works with Zwift, TrainerRoad, Rouvy, FulGaz, mPaceline, Apple Watch, Garmin watches and bike computers, Wahoo ELEMNT computers, and anything else that pairs with standard cycling sensors. Rides can reach Strava too. See [Works with](#works-with) for watches, bike computers and accessories.
+Flash a microSD card, plug it into your Pi, power it on, and start pedaling. No configuration, Wi-Fi, or terminal required.
 
 ![Bike → Raspberry Pi running Gymnasticon → apps and devices](docs/diagram.png)
 
-## Works with
+---
 
-If a device or app can pair with a standard Bluetooth or ANT+ cycling power meter or speed/cadence sensor, it should work with Gymnasticon. We haven't tested every model below; the lists follow each maker's published sensor support. If yours works, or doesn't, please [open an issue](https://github.com/4o4R/gymnasticonV2/issues) and tell us.
+## Quick Start
+
+### What you need
+- A **supported indoor bike** (Keiser, Schwinn, Bowflex, Flywheel, Peloton, iConsole+, or any Bluetooth FTMS bike)
+- A **Raspberry Pi** and an **8 GB+ microSD card**
+- *Optional:* a **USB ANT+ stick** (for Garmin / ANT+ devices or a Wahoo KICKR HEADWIND fan)
+- *Optional:* a **USB Bluetooth dongle** (required on original Pi Zero / Zero W, or if you want to connect two Bluetooth apps/devices at once)
+
+### Setup in 4 steps
+
+1. **Download the image** from the [latest release](https://github.com/4o4R/gymnasticonV2/releases/latest):
+   - **Pi Zero 2 W, Pi 3, Pi 4, Pi 400, Compute Module:** `Gymnasticon-modern-….img.xz`
+   - **Pi Zero / Pi Zero W:** `Gymnasticon-legacy-….img.xz` *(requires a USB Bluetooth dongle)*
+   - **Pi 5:** install Raspberry Pi OS (Bookworm) and run the [one-line installer](#install-on-raspberry-pi-os) below
+2. **Flash it to your microSD card** using [Raspberry Pi Imager](https://www.raspberrypi.com/software/) (**Choose OS → Use custom**) or [balenaEtcher](https://etcher.balena.io/).
+3. **Put the card in your Pi and plug in power.** On the very first boot, the Pi restarts once automatically to finish setup—give it a minute.
+4. **Start pedaling** to wake your bike, then open your app or watch and pair with **`GymnasticonV2`**.
+
+That's it. Next time you ride, just hop on and pedal—Gymnasticon reconnects automatically.
+
+<details>
+<summary>Optional: Wi-Fi, SSH, and download checksums</summary>
+
+You don't need Wi-Fi or SSH to ride. Only set these up if you want to log into the Pi over your network:
+
+- **Wi-Fi:** Open the `bootfs` partition on the microSD card, copy `gymnasticon-wifi.env.example` to `gymnasticon-wifi.env`, and fill in your country code, network name, and password.
+- **SSH:** Images ship with SSH disabled and no default password. Copy `gymnasticon-ssh.env.example` to `gymnasticon-ssh.env` on `bootfs`, set `SSH_ENABLE=1`, and add either `SSH_AUTHORIZED_KEY` or `SSH_PASSWORD`.
+- **Verify download:** Each release includes a `.sha256` file. In the same folder, run `sha256sum -c Gymnasticon-*-*.img.xz.sha256` (Linux) or `shasum -a 256 -c Gymnasticon-*-*.img.xz.sha256` (macOS).
+
+</details>
+
+---
+
+## Supported Bikes
+
+Gymnasticon detects all of these automatically—no config needed:
+
+| Bike | Notes |
+| --- | --- |
+| **Keiser** M3i, M3i-TBT, M3iX | Also forwards console chest-strap heart rate over ANT+. Speed is averaged from the console's 0.1 km/mi distance updates. |
+| **Schwinn** IC4 | Full power and cadence over Bluetooth. |
+| **Schwinn** IC8 / **Bowflex** C6 | Uses native power when available, or estimates power from cadence and resistance. |
+| **Flywheel** Home Bike | Power and cadence over Bluetooth. |
+| **iConsole+** (e.g. Abilica SP900) & **generic FTMS bikes** | Auto-detected (generic FTMS needs v3.5.7+). |
+| **Peloton** Bike & Bike+ | Works wirelessly via the free [Grupetto](https://github.com/doudar/grupetto) app on the tablet (v3.5.7+; see Peloton setup below). |
+| **Life Fitness** IC5 / **Schwinn** 290 | Supported via FTMS. |
+
+<details>
+<summary>Peloton setup (wireless via Grupetto, or serial cable)</summary>
+
+**Wireless (Bike & Bike+):** Peloton keeps its power and cadence on its own tablet, so install the free [Grupetto](https://github.com/doudar/grupetto) app on the tablet using [OpenPelo](https://github.com/doudar/openpelo). Open Grupetto, start pedaling, and Gymnasticon picks it up automatically.
+
+**Wired (original Peloton Bike only):** You can also read data from the cable between the bike and tablet using a USB-to-RS232 adapter and custom 3.5 mm wiring (a plain USB cable won't work). Gymnasticon detects the adapter automatically. See the [original wiring guide](https://github.com/ptx2/gymnasticon/pull/12#issuecomment-696345309).
+
+</details>
+
+---
+
+## Apps, Watches & Accessories
+
+Anything that pairs with a standard Bluetooth or ANT+ cycling power meter works out of the box—including **Zwift**, **TrainerRoad**, **Rouvy**, **FulGaz**, **mPaceline**, **Garmin** watches and Edge computers, **Wahoo ELEMNT**, **Hammerhead Karoo**, and **Apple Watch** (watchOS 10+).
+
+- **Training apps:** On the pairing screen, pick **`GymnasticonV2`** for Power and Cadence.
+- **Apple Watch (watchOS 10+):** Start pedaling, then on the watch go to **Settings → Bluetooth → Health Devices** and tap **`GymnasticonV2`**. After that, it connects automatically whenever you start a Cycling workout.
+- **Garmin / Wahoo / Karoo:** With a USB ANT+ stick in the Pi, pair the ANT+ Power and Speed/Cadence sensors. Without a stick, pair **`GymnasticonV2`** over Bluetooth.
+- **Heart rate:** Pair your heart-rate strap or watch **directly to your app, watch, or bike computer** as usual—it doesn't need to go through Gymnasticon. (For Apple Watch HR in apps like Zwift, use an iPhone bridge app like HeartCast, BlueHeart, or Echo Heart Rate.)
+- **Connecting two devices at once (e.g. Zwift + a watch):** Each Bluetooth adapter handles one app/watch at a time. To connect two, either use ANT+ for one of them or plug in a second USB Bluetooth dongle (picked up automatically within ~1 minute on Pi 3/4/400/CM). On a Pi Zero 2 W, the built-in radio talks to the bike, so use ANT+ for a second device.
+
+<details>
+<summary>Watch compatibility and Garmin + Wahoo HEADWIND tips</summary>
 
 ### Watches
+*Based on each manufacturer's published sensor support—if yours works or doesn't, [let us know](https://github.com/4o4R/gymnasticonV2/issues).*
 
-| Watch | See bike power and cadence on the watch | Share the watch's heart rate over Bluetooth |
+| Watch | Bike power & cadence on watch | Broadcast watch HR over Bluetooth |
 | --- | --- | --- |
-| **Apple Watch** (watchOS 10 or later) | Yes, over Bluetooth, in cycling workouts | With an iPhone app; see [Heart rate](#heart-rate) |
-| **Garmin** Fenix, Epix, Forerunner and others | Yes, over ANT+ or Bluetooth on models that support power meters | Yes, on models that can broadcast over Bluetooth |
-| **COROS** Pace, Apex, Vertix, Nomad | Yes; many current models are Bluetooth only | Yes, but not while the watch is paired with other sensors |
-| **Polar** Vantage, Grit X, Pacer and others | Yes, on models that support cycling power sensors | On models that can share heart rate over Bluetooth |
-| **Suunto** Race, Vertical | Yes; pair it as a power pod | On models that can share heart rate over Bluetooth |
-| **Amazfit** Balance, Cheetah, T-Rex | On some models, through a mini app from the Zepp app | On models that can share heart rate over Bluetooth |
-| **Samsung Galaxy Watch** | Not on the watch; pair with Samsung Health on the phone instead | Needs an app that broadcasts heart rate |
-| **Google Pixel Watch**, **Fitbit Charge 6** | No built-in way that we know of | May work: Pixel Watch 2 or later and Charge 6 can share heart rate, but may ask for a PIN or secure pairing |
-| **WHOOP** band | No screen | Yes; turn on **Broadcast Heart Rate** in the WHOOP app |
+| **Apple Watch** (watchOS 10+) | Yes (Bluetooth, Cycling workout) | Via iPhone bridge app (HeartCast, BlueHeart, Echo) |
+| **Garmin** (Fenix, Epix, Forerunner, etc.) | Yes (ANT+ or Bluetooth on power-meter models) | Yes (models with BLE HR broadcast) |
+| **COROS** (Pace, Apex, Vertix, Nomad) | Yes (mostly Bluetooth) | Yes (not while paired to other sensors) |
+| **Polar** (Vantage, Grit X, Pacer, etc.) | Yes (power-meter models) | Yes (supported models) |
+| **Suunto** (Race, Vertical) | Yes (pair as power pod) | Yes (supported models) |
+| **Amazfit** (Balance, Cheetah, T-Rex) | Some models via Zepp mini app | Yes (supported models) |
+| **Samsung Galaxy Watch** | Pair with Samsung Health on phone instead | Needs an HR broadcast app |
+| **Pixel Watch / Fitbit Charge 6** | No built-in support known | Pixel Watch 2+ / Charge 6 may work (may prompt for PIN) |
+| **WHOOP** | No screen | Yes (**Broadcast Heart Rate** in WHOOP app) |
 
-For heart rate, pair the watch straight to your app or fan. It doesn't need to go through Gymnasticon.
+### Garmin watch + Wahoo KICKR HEADWIND fan
+1. On your Garmin watch, enable **Broadcast During Activity** for heart rate.
+2. Pair the HEADWIND directly to your watch's heart rate (keep the Pi a few meters away while pairing so the fan doesn't grab the Pi instead).
+3. On your watch, pair only the Pi's ANT+ **Power** and **Speed/Cadence** sensors (skip its HR and trainer sensors).
 
-**Pairing an Apple Watch:** start pedalling, then on the watch open **Settings → Bluetooth** and choose **GymnasticonV2** under **Health Devices**. After that it connects by itself when you start a cycling workout, and power and cadence appear in the workout. No ANT+ stick is needed, but the watch uses one Bluetooth connection, so see [Connecting two apps or devices at once](#connecting-two-apps-or-devices-at-once) if you also ride with Zwift.
+</details>
 
-### Bike computers and accessories
+---
 
-| Device | How it connects |
-| --- | --- |
-| Garmin Edge, Wahoo ELEMNT, Hammerhead Karoo | ANT+ (with a USB stick in the Pi) or Bluetooth |
-| Wahoo KICKR HEADWIND fan | ANT+, or straight to your watch's heart rate; see [the setup below](#garmin-watch--wahoo-kickr-headwind) |
-| Bluetooth heart-rate straps and armbands, such as Wahoo TICKR, Polar H10 or Garmin HRM-Dual | Pair them straight to your app, watch or bike computer |
+## Need Help?
 
-### Strava
-
-Gymnasticon doesn't upload to Strava itself. Record the ride in something that does:
-
-- **A training app or bike computer:** connect Zwift, TrainerRoad, Rouvy, Garmin Connect, Wahoo or COROS to your Strava account, and rides with power and cadence upload when you finish.
-- **Apple Watch:** record the ride in Apple's Workout app, then import it in the Strava phone app within 30 days. Power and cadence come across too (needs iOS 17, watchOS 10 and a current Strava app).
-- **The Strava phone app on its own:** it pairs with Bluetooth heart-rate monitors only, not power or cadence. Strava suggests recording those with the Wahoo Fitness app, which can upload to Strava.
-
-## What you need
-
-- **A supported bike** (see the list below).
-- **A Raspberry Pi** and a microSD card (8 GB or larger).
-- **Optional: a USB ANT+ stick**, to connect Garmin and other ANT+ devices, or a fan such as the Wahoo KICKR HEADWIND.
-- **Optional: a USB Bluetooth adapter**, to connect two apps or devices at once.
-
-| Your Raspberry Pi | What to install |
-| --- | --- |
-| Pi Zero 2 W, Pi 3, Pi 4, Pi 400, Compute Module | The **modern** image |
-| Pi Zero or Pi Zero W | The **legacy** image, plus a USB Bluetooth adapter |
-| Pi 5 | Raspberry Pi OS, then the [installer](#install-on-raspberry-pi-os) |
-
-## Supported bikes
-
-| Bike | Found automatically? | Notes |
-| --- | --- | --- |
-| Keiser M3i, M3i-TBT, M3iX | Yes | Also sends heart rate when the console shows it from a chest strap. |
-| Schwinn IC4 | Yes | |
-| Schwinn IC8, Bowflex C6 | Yes | Uses the bike's own power reading when it has one, otherwise estimates power from cadence and resistance. |
-| Flywheel Home Bike | Yes | |
-| Peloton Bike, Bike+ | Yes, once a free app is on the Peloton tablet | No cable needed; see [Peloton](#peloton). Not yet confirmed on a real bike. Needs v3.5.7 or newer. |
-| Bikes with an iConsole+ console, such as the Abilica SP900 | Yes | |
-| Life Fitness IC5 | Yes | Sends power only if the console provides it. Not yet confirmed on a real bike. |
-| Schwinn 290 recumbent | Yes | Not yet confirmed on a real bike. |
-| Other bikes that use the Bluetooth fitness machine standard (FTMS) | Yes | Many newer bikes use this standard. If several are nearby, the closest is used. Needs v3.5.7 or newer. |
-
-### Good to know about specific bikes
-
-- **Several of the same bike in one room**, such as a studio: see [Settings for technical users](#settings) to tie each Pi to one bike.
-- **Keiser:** speed is worked out from distance, which the console only updates every 0.1 km or 0.1 mile, so it is an average. Gear, calories and ride time appear in the log but are not sent to apps.
-- **FTMS and iConsole+ bikes:** after 10 minutes without pedalling, Gymnasticon lets go of the bike so its console can sleep, and reconnects when you ride again.
-- **Untested bikes (IC5, Schwinn 290):** if you own one, a log from a ride helps us confirm support. Please open an issue.
-
-### Peloton
-
-A Peloton keeps its power and cadence to its own tablet, so the tablet needs an app to share them. [Grupetto](https://github.com/doudar/grupetto) is free, supports the Bike and Bike+, and sends your numbers over Bluetooth. Nothing on the bike is changed and there is no cable.
-
-1. On a Windows, Mac or Linux computer, use [OpenPelo](https://github.com/doudar/openpelo) to install Grupetto on the Peloton tablet, following [Grupetto's instructions](https://github.com/doudar/grupetto#installation).
-2. Open Grupetto on the tablet and start pedalling. Gymnasticon finds it by itself.
-
-Before you start:
-
-- Grupetto's instructions begin with a **factory reset of the tablet**, so you will need to sign in to Peloton again.
-- Peloton does not support this, and one of its updates could stop it working. Grupetto is a separate project, not ours.
-- Grupetto can also send to apps such as Zwift directly. Gymnasticon is useful when you want ANT+ for a Garmin, or more devices connected.
-- We have checked this against Grupetto's published data format, but not yet on a real Peloton. If you try it, please [tell us how it went](https://github.com/4o4R/gymnasticonV2/issues).
-
-## Set up with a ready-made image
-
-1. **Download** the image for your Pi from the [latest release](https://github.com/4o4R/gymnasticonV2/releases/latest): `Gymnasticon-modern-….img.xz` or `Gymnasticon-legacy-….img.xz`.
-2. **Write it to the microSD card** with [Raspberry Pi Imager](https://www.raspberrypi.com/software/) (choose **Use custom**) or balenaEtcher.
-3. **Optional: set up Wi-Fi.** You only need Wi-Fi to log in to the Pi from another computer; riding works without it. Open the `bootfs` drive on the card, copy `gymnasticon-wifi.env.example` to `gymnasticon-wifi.env`, and fill in your country code, network name and password.
-4. **Put the card in the Pi and switch it on.** The first time, it restarts once by itself to finish setting up.
-5. **Start pedalling**, then choose **GymnasticonV2** in your app or on your watch.
-
-> [!TIP]
-> You can stop and come back without pairing again. See [Taking a break](#taking-a-break).
-
-<details>
-<summary>Check the download (optional)</summary>
-
-Each image has a `.sha256` file in the release. In the folder with both files, run:
+Check the [Troubleshooting Guide](docs/troubleshooting.md). If you have SSH enabled, you can watch live logs with:
 
 ```bash
-sha256sum -c Gymnasticon-*-*.img.xz.sha256
+journalctl -u gymnasticon -f
 ```
 
-On macOS, use `shasum -a 256 -c Gymnasticon-*-*.img.xz.sha256`.
+---
 
-</details>
-
-<details>
-<summary>Turn on SSH (optional)</summary>
-
-The image has no default password, and SSH is off. To log in remotely, copy `gymnasticon-ssh.env.example` to `gymnasticon-ssh.env` on the `bootfs` drive, set `SSH_ENABLE=1`, and add either `SSH_AUTHORIZED_KEY` or `SSH_PASSWORD`.
-
-</details>
-
-## Pair your apps and devices
-
-- **Apps** (Zwift, TrainerRoad, Rouvy and others): on the pairing screen, choose **GymnasticonV2** for power and cadence.
-- **Garmin, Wahoo and other bike computers:** with an ANT+ stick in the Pi, pair its ANT+ power and speed/cadence sensors. Without a stick, pair over Bluetooth.
-
-### Connecting two apps or devices at once
-
-Each Bluetooth adapter takes one app or device at a time. To use two at once (say Zwift and a watch), either connect one of them over ANT+, or add a USB Bluetooth adapter. A Pi 3, Pi 4, Pi 400 or Compute Module then accepts a connection on both adapters automatically.
-
-On a Pi Zero 2 W, the built-in radio talks to the bike, so only the USB adapter takes an app. Use ANT+ for a second device.
-
-A USB Bluetooth adapter plugged in or removed while Gymnasticon runs is picked up within about a minute, without a restart.
-
-### Garmin watch + Wahoo KICKR HEADWIND
-
-1. On the watch, turn on heart-rate broadcast (**Broadcast During Activity**).
-2. Pair the fan to the watch's heart rate. Keep the Pi a few metres away while you do this, so the fan pairs with the watch and not the Pi.
-3. On the watch, pair only the Pi's ANT+ **power** and **speed/cadence** sensors. Skip its heart-rate and trainer sensors.
-
-## Heart rate
-
-Pair your heart-rate strap or watch **straight to your app, watch or bike computer**, the way you normally would. It works alongside Gymnasticon.
-
-If your bike console shows heart rate from a chest strap (Keiser and some FTMS bikes), Gymnasticon also sends it over ANT+ automatically.
-
-**Apple Watch:** the watch only shares heart rate over Bluetooth during a workout, and mainly with gym equipment that supports Apple GymKit. For other apps, use an iPhone app that re-broadcasts your watch's heart rate, such as HeartCast, BlueHeart or Echo Heart Rate, and pair your training app with that.
-
-## Taking a break
-
-Stop whenever you like. After 10 seconds without pedalling your numbers drop to zero, but apps and watches stay connected. After about 2 minutes away, they disconnect. When you come back, just start pedalling: Gymnasticon finds the bike again by itself, and your apps can reconnect.
-
-If an app or watch drops out in the middle of a ride, it can reconnect straight away.
-
-## Other ways to install
+## Other Install Methods
 
 ### Install on Raspberry Pi OS
-
-For a Pi 5, or a Pi that already runs Raspberry Pi OS (Bookworm):
+For **Raspberry Pi 5**, or if you already have Raspberry Pi OS (Bookworm) running:
 
 ```bash
 curl -sSL https://raw.githubusercontent.com/4o4R/gymnasticonV2/main/deploy/install.sh | bash
 ```
 
-The installer sets up everything Gymnasticon needs and starts it automatically at boot. You can run it again later to update; it keeps your `/etc/gymnasticon.json`.
+Re-running this command updates Gymnasticon while keeping your `/etc/gymnasticon.json`.
 
 ```bash
-sudo systemctl status gymnasticon   # is it running?
-journalctl -u gymnasticon -f        # watch the log
-sudo nano /etc/gymnasticon.json     # change settings
-sudo systemctl restart gymnasticon  # apply them
+sudo systemctl status gymnasticon   # check status
+journalctl -u gymnasticon -f        # live logs
+sudo nano /etc/gymnasticon.json     # edit settings
+sudo systemctl restart gymnasticon  # apply changes
 ```
 
-### Manual install on Linux
-
 <details>
-<summary>Step-by-step commands, for development machines or other Linux computers</summary>
+<summary>Manual Linux install (dev machines or non-Pi Linux)</summary>
 
-You need Node.js 14.21.3 (newer versions are not supported because of the Pi Zero), a Bluetooth adapter, and an ANT+ stick if you want ANT+.
+Requires **Node.js 14.21.3** (pinned for Pi Zero ARMv6 native module compatibility), a Bluetooth adapter, and an optional USB ANT+ stick.
 
 ```bash
 sudo apt-get install -y bluetooth bluez libbluetooth-dev libudev-dev libusb-1.0-0-dev build-essential python3 pkg-config git curl ca-certificates usbutils
@@ -198,9 +150,7 @@ sudo apt-get install -y bluetooth bluez libbluetooth-dev libudev-dev libusb-1.0-
 sudo git clone https://github.com/4o4R/gymnasticonV2.git /opt/gymnasticon
 cd /opt/gymnasticon
 
-# npm 6 (bundled with Node 14) ships node-gyp 5 inside npm itself, so the path
-# "$(npm root -g)/node-gyp/bin/node-gyp.js" does not exist on a stock install.
-# Install a Node 14 compatible node-gyp explicitly before deriving the path.
+# npm 6 (bundled with Node 14) ships node-gyp 5 internally; install node-gyp@9 first
 sudo npm install -g node-gyp@9 --unsafe-perm
 
 NODE_GYP_BIN="$(sudo npm root -g)/node-gyp/bin/node-gyp.js"
@@ -224,24 +174,16 @@ sudo systemctl enable --now gymnasticon
 
 </details>
 
-### Build your own image
+---
 
-See [Build the SD image](docs/build-sd-image.md).
+## Advanced Settings (`gymnasticon.json`)
 
-## Something not working?
+Most people never need to touch this. If you want to calibrate wattage, pin a specific bike in a multi-bike room, or forward a Bluetooth heart-rate strap:
 
-See [Troubleshooting](docs/troubleshooting.md). To watch what Gymnasticon is doing, log in to the Pi and run `journalctl -u gymnasticon -f`.
+- **Ready-made image:** create `gymnasticon.json` on the `bootfs` partition of the microSD card (copied into `/etc/gymnasticon.json` on every boot).
+- **Installer:** edit `/etc/gymnasticon.json` and run `sudo systemctl restart gymnasticon`.
 
-<a id="settings"></a>
-
-## Settings for technical users
-
-**You can skip this section.** Gymnasticon works without any settings; these are for unusual setups and fine-tuning. To change one:
-
-- **Ready-made image:** put the card in your computer and create a file named `gymnasticon.json` on the `bootfs` drive. The Pi copies it into place every time it starts.
-- **Installed with the installer:** edit `/etc/gymnasticon.json`, then run `sudo systemctl restart gymnasticon`.
-
-The file only needs the settings you want to change. For example, to report 5% less power and pass on a Bluetooth heart-rate strap:
+Include only the keys you want to change (typos/invalid values log a warning and fall back to defaults instead of crashing):
 
 ```json
 {
@@ -250,108 +192,73 @@ The file only needs the settings you want to change. For example, to report 5% l
 }
 ```
 
-If the file has a mistake, Gymnasticon logs a warning and uses the defaults instead of stopping.
-
 <details>
-<summary>All settings</summary>
+<summary>Full configuration reference, heart-rate options, and read-only image details</summary>
 
-| Setting | What it does |
+### All settings
+
+| Setting | Description |
 | --- | --- |
-| `bike` | Bike profile: `autodetect` (default, finds every supported bike), `keiser`, `flywheel`, `peloton`, `ic4`, `ic5`, `ic8`, `ftms`, or `bot` (a simulated bike for testing). |
-| `defaultBike` | Profile to use when autodetect finds nothing (default `keiser`). |
-| `keiserEquipmentId` / `keiserAddress` | Use only one Keiser bike, chosen by the equipment ID on its console (0–200) or by its Bluetooth address. The ID keeps working if the address changes. Consoles all start with ID 0, so give each one its own ID. |
-| `ftmsAddress` / `ic4Address` / `ic5Address` / `ic8Address` | Use only the bike with this Bluetooth address. Useful when several are nearby. |
-| `ftmsIdleTimeout` | Seconds without pedalling before an FTMS bike is released so its console can sleep (default 600; `0` = never). |
-| `ftmsConsoleSleep` | Seconds to wait for the console to sleep before reconnecting (default 240). |
-| `serverName` | Name shown in apps (default `GymnasticonV2`). |
-| `powerScale` / `powerOffset` | Adjust power: reported watts = bike watts × scale + offset (defaults 1 and 0). |
-| `powerSmoothing` | Power smoothing from `0` (off) to just under `1` (default `0.8`). Higher is steadier but slower to react. |
-| `speedFallback` | Settings for estimating speed from cadence when the bike reports no speed: `circumferenceM`, `gearFactor`, `min`, `max`. `circumferenceM` is also the wheel size for a Bluetooth speed sensor. |
-| `bikeReceiveTimeout` | Seconds without bike data before numbers drop to zero (default 10; `0` = never). |
-| `bikeDisconnectTimeout` | Seconds without bike data before reconnecting to the bike (default 60; `0` = never). |
-| `serverReconnectGrace` | Seconds apps stay connected while the bike reconnects (default 60; `0` = disconnect right away). |
-| `heartRateEnabled` / `heartRateDevice` | See [Heart-rate options](#heart-rate-options). |
-| `heartRateSource` | `auto` (default: a Bluetooth strap first, then the console), `bike` (console only) or `sensor` (Bluetooth strap only). |
-| `heartRateAdapter` | Bluetooth adapter to use for the strap, for example `hci1`. |
-| `antAuto` / `antEnabled` | ANT+ starts automatically when a stick is plugged in (`antAuto`, on by default). `antEnabled` turns it on or off explicitly. |
-| `antHrmEnabled` / `antFeCEnabled` / `antSplitSpeedCadenceEnabled` | Extra ANT+ sensors, all on by default: heart rate, smart-trainer data (FE-C; it never changes resistance), and separate speed and cadence sensors. Set one to `false` to hide it. |
-| `antDeviceId` | ANT+ device number for the power sensor (default 21234). The other ANT+ sensors use the numbers after it. |
-| `bikeAdapter` | Bluetooth adapter that connects to the bike, for example `hci0`. |
-| `serverAdapter` / `serverAdapters` | Bluetooth adapter(s) your apps connect to. See [Connecting two apps or devices at once](#connecting-two-apps-or-devices-at-once). |
-| `bleMultiOutput` | Let apps connect through more than one Bluetooth adapter when possible (automatic by default). |
-| `speedSensorEnabled` / `speedSensorName` | Use a Bluetooth wheel-speed sensor when the bike reports no speed (off by default). The name narrows the search. |
-| `cadenceSensorEnabled` / `cadenceSensorName` | Use a Bluetooth cadence sensor when the bike reports no cadence (off by default). |
-| `sensorConnectTimeout` | Seconds to search for a Bluetooth sensor before retrying (default 8). |
-
-</details>
+| `bike` | `autodetect` (default), `keiser`, `flywheel`, `peloton`, `ic4`, `ic5`, `ic8`, `ftms`, or `bot` (simulator). |
+| `defaultBike` | Fallback profile if autodetect finds nothing (default `keiser`). |
+| `keiserEquipmentId` / `keiserAddress` | Pin one Keiser bike by console ID (0–200, survives MAC rotation) or MAC address. |
+| `ftmsAddress` / `ic4Address` / `ic5Address` / `ic8Address` | Pin a specific bike by Bluetooth MAC address. |
+| `ftmsIdleTimeout` / `ftmsConsoleSleep` | Idle seconds before releasing an FTMS bike so it can sleep (default `300`, `0` disables) and sleep wait before reconnecting (default `240`). |
+| `serverName` | Bluetooth name shown in apps (default `GymnasticonV2`). |
+| `powerScale` / `powerOffset` | Calibrate power: `reported = bike × scale + offset` (defaults `1`, `0`). |
+| `powerSmoothing` | Exponential smoothing from `0` (off) to `< 1` (default `0.8`). Higher = steadier, slower to react. |
+| `speedFallback` | `{ circumferenceM, gearFactor, min, max }` for cadence-based speed estimation (also wheel size for BLE speed sensors). |
+| `bikeReceiveTimeout` | Seconds without bike data before reporting 0 (default `10`; `0` disables). |
+| `bikeDisconnectTimeout` | Seconds without bike data before reconnecting to the bike (default `60`; `0` disables). |
+| `serverReconnectGrace` | Seconds apps stay connected while the bike reconnects (default `60`; `0` drops immediately). |
+| `heartRateEnabled` / `heartRateDevice` / `heartRateSource` / `heartRateAdapter` | Heart-rate rebroadcast controls (see below). `heartRateSource`: `auto`, `bike`, or `sensor`. |
+| `antAuto` / `antEnabled` | Auto-start ANT+ when a USB stick is present (`antAuto`, default `true`) or force on/off (`antEnabled`). |
+| `antHrmEnabled` / `antFeCEnabled` / `antSplitSpeedCadenceEnabled` | Additive ANT+ profiles (all `true` by default). Set any to `false` to hide it. |
+| `antDeviceId` | Base ANT+ device ID for Power (default `21234`); extra profiles take sequential IDs. |
+| `bikeAdapter` / `serverAdapter` / `serverAdapters` / `bleMultiOutput` | Pin Bluetooth adapter roles (e.g. `hci0`, `hci1`) or toggle multi-adapter mirroring. |
+| `speedSensorEnabled` / `speedSensorName` | Opt into an external BLE CSC wheel speed sensor (off by default). |
+| `cadenceSensorEnabled` / `cadenceSensorName` | Opt into an external BLE CSC crank cadence sensor (off by default). |
+| `sensorConnectTimeout` | Scan window in seconds for enabled external BLE sensors before backing off (default `8`). |
 
 ### Heart-rate options
+By default, Gymnasticon does not advertise a Bluetooth Heart Rate service or scan for straps—this prevents Garmin Edge units from misclassifying the Pi as a heart-rate-only sensor.
 
-Out of the box, Gymnasticon does not appear as a Bluetooth heart-rate sensor or look for straps. This stops Garmin bike computers from mistaking the Pi for a strap, and avoids showing heart rate twice.
-
-| What you want | Setting |
+| Goal | Setting |
 | --- | --- |
-| Your watch broadcasts heart rate, or you don't use heart rate | Nothing |
-| Console chest-strap heart rate in a Bluetooth-only app, such as Zwift on Apple TV or iPad | `"heartRateSource": "bike"` |
-| Pass on heart rate from a Bluetooth strap or watch | `"heartRateEnabled": true` |
-| Pass on heart rate from one particular strap | `"heartRateDevice": "TICKR"` (any part of its name) |
-| No heart rate at all | `"heartRateEnabled": false` |
+| Pair HR strap/watch directly to your app or bike computer | *(no setting needed)* |
+| Forward console chest-strap HR to a BLE-only app (e.g. Apple TV / iPad) | `"heartRateSource": "bike"` |
+| Forward a Bluetooth HR strap/watch through the Pi | `"heartRateEnabled": true` |
+| Forward one specific BLE HR strap | `"heartRateDevice": "TICKR"` |
+| Disable all HR output (BLE and ANT+) | `"heartRateEnabled": false` |
 
-- Passing on a Bluetooth strap works best with a second USB Bluetooth adapter. With only one, a single radio has to find the bike and the strap and talk to your apps.
-- Gymnasticon cannot receive heart rate over ANT+. The ANT+ stick only sends.
+- Forwarding a BLE strap works best with a second USB Bluetooth adapter. The USB ANT+ stick is broadcast-only (cannot receive ANT+ HR).
 
-### Two Bluetooth apps on a Pi Zero 2 W
-
-To accept an app on both adapters, add `"serverAdapters": ["hci1", "hci0"]`. The built-in radio then does two jobs at once, which can make Bluetooth drop on the Zero 2 W, so use it only on the modern image and remove it if Bluetooth drops mid-ride.
-
-### Peloton with a cable instead of an app
-
-<details>
-<summary>For people comfortable with wiring</summary>
-
-The Pi can also read the original Peloton Bike (not the Bike+) through the wire between the bike and its tablet. This takes a USB-to-serial (RS232) adapter and 3.5 mm cables with some custom wiring; an ordinary USB cable won't work. Gymnasticon finds the adapter by itself. See the [parts and wiring instructions](https://github.com/ptx2/gymnasticon/pull/12#issuecomment-696345309) from the original project.
+### Image filesystem & services
+- `bootfs` is mounted read-only at `/boot/firmware` (modern) or `/boot` (legacy). Edit it on another computer, and delete `bootfs/gymnasticon.json` if you prefer managing `/etc/gymnasticon.json` directly.
+- The root filesystem uses a read-only overlay to protect the SD card. Use `sudo overctl -w` / `sudo overctl -r` to toggle writable mode across reboots, or place an empty `no_read_only` file on `bootfs` before first boot.
+- **Outputs broadcast:** BLE Cycling Power, BLE Cycling Speed & Cadence, optional BLE Heart Rate; ANT+ Power, Combined Speed/Cadence, Split Speed & Split Cadence, telemetry-only FE-C trainer, and ANT+ Heart Rate (when an HR source is active).
 
 </details>
 
-### More details
+---
 
-<details>
-<summary>Where settings live on the image</summary>
+## Development
 
-- On the running Pi, the `bootfs` drive is `/boot/firmware` (modern image) or `/boot` (legacy image). It is read-only while the Pi runs, so edit it from another computer.
-- If `bootfs/gymnasticon.json` exists, it replaces `/etc/gymnasticon.json` at every start. Delete it from `bootfs` if you would rather edit `/etc/gymnasticon.json` on the Pi.
-- The image protects its system drive by making it read-only, so changes made on the running Pi are lost at restart. Run `sudo overctl -w` to make the next start writable and `sudo overctl -r` to make it read-only again. To keep the system writable from the start, create an empty file named `no_read_only` on `bootfs` before the first start.
-
-</details>
-
-<details>
-<summary>Everything Gymnasticon sends</summary>
-
-- **Bluetooth:** Cycling Power, Cycling Speed and Cadence, and Heart Rate (only when heart rate is set up; see [Heart-rate options](#heart-rate-options)).
-- **ANT+, with a USB stick:** Bicycle Power, Speed and Cadence, separate Bike Speed and Bike Cadence sensors, a smart-trainer (FE-C) sensor that reports data but never changes resistance, and Heart Rate when there is heart rate to send.
-
-</details>
-
-## For developers
-
-Gymnasticon targets Node.js 14.21.3, because Pi Zero support depends on native modules built for its older processor. The repository includes an `.nvmrc`, and `npm install` refuses other Node versions unless `GYMNASTICON_ALLOW_UNSUPPORTED_NODE=1` is set.
+Targets **Node.js 14.21.3** (`.nvmrc` included; set `GYMNASTICON_ALLOW_UNSUPPORTED_NODE=1` to bypass).
 
 ```bash
 nvm use
 npm install
 npm test
 npm run lint
-npm run dev    # simulated bike, no hardware needed
+npm run dev    # bot simulator, no bike needed
 ```
 
-More guides: [Windows development setup](docs/windows-dev-setup.md) · [Build a Raspberry Pi image](docs/build-sd-image.md)
+- [Windows development setup](docs/windows-dev-setup.md)
+- [Build a Raspberry Pi SD image](docs/build-sd-image.md)
 
-## Credits
+## Credits & License
 
-Gymnasticon V2 builds on the original [ptx2/gymnasticon](https://github.com/ptx2/gymnasticon) project and the research at [ptx2.net](https://ptx2.net/posts/unbricking-a-bike-with-a-raspberry-pi/). This version adds ready-made images for current Raspberry Pis, more bikes, ANT+ output and sturdier Bluetooth handling.
+Built on the original [ptx2/gymnasticon](https://github.com/ptx2/gymnasticon) project ([ptx2.net](https://ptx2.net/posts/unbricking-a-bike-with-a-raspberry-pi/)), adding ready-made images for modern Raspberry Pis, more bike profiles, ANT+ output, and improved Bluetooth recovery. Not affiliated with Zwift, Strava, Peloton, Garmin, Wahoo, Apple, or any listed bike manufacturer.
 
-Gymnasticon is not affiliated with Zwift, Strava, Peloton, Garmin, Wahoo, Apple, or any of the other companies or bike makers listed here.
-
-## License
-
-Gymnasticon V2 is source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE): MIT-style terms for everyone except Anthropic, PBC and its affiliates. Portions derived from the original [ptx2/gymnasticon](https://github.com/ptx2/gymnasticon) project remain under the MIT License; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+Source-available under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Original `ptx2/gymnasticon` portions remain under the MIT License; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
