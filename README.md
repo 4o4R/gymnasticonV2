@@ -54,16 +54,6 @@ Gymnasticon doesn't upload to Strava itself. Record the ride in something that d
 - **Apple Watch:** record the ride in Apple's Workout app, then import it in the Strava phone app within 30 days. Power and cadence come across too (needs iOS 17, watchOS 10 and a current Strava app).
 - **The Strava phone app on its own:** it pairs with Bluetooth heart-rate monitors only, not power or cadence. Strava suggests recording those with the Wahoo Fitness app, which can upload to Strava.
 
-### Not supported yet
-
-These could be added, but aren't there today:
-
-- **Uploading straight to Strava.** Use one of the [routes above](#strava) instead.
-- **Receiving heart rate over ANT+.** Pair an ANT+ strap straight to your watch or bike computer instead. Heart rate from some bike consoles already works, and is sent out over ANT+.
-- **Appearing as a smart trainer over Bluetooth (FTMS)**, for apps that only accept trainers. With an ANT+ stick, Gymnasticon already appears as an ANT+ smart trainer (FE-C). It sends your numbers but can't change the bike's resistance.
-
-If one matters to you, [open an issue](https://github.com/4o4R/gymnasticonV2/issues), or send a pull request. Apple GymKit's tap-to-pair is only for certified gym equipment, so we don't expect to support it. An Apple Watch can still show power and cadence by [pairing over Bluetooth](#watches).
-
 ## What you need
 
 - **A supported bike** (see the list below).
