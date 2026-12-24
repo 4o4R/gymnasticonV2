@@ -6,12 +6,21 @@ import {monotonicMs} from '../util/time.js';
 import {connectWithTimeout, disconnectPeripheral} from '../util/noble-wrapper.js';
 import {loadDependency, toDefaultExport} from '../util/optional-deps.js';
 import {FTMS_SERVICE_UUID, INDOOR_BIKE_DATA_UUID, IndoorBikeDataAssembler} from './ftms-indoor-bike.js';
+import {advertisesFtms, markRidden, restMachine} from './ftms-discovery.js';
 
 const debugModule = loadDependency('debug', '../../stubs/debug.cjs', import.meta);
 const debuglog = toDefaultExport(debugModule)('gym:bikes:ftms');
 
 // Consoles known to speak spec-compliant FTMS (variable-layout Indoor Bike Data).
-const FTMS_NAME_PATTERNS = [/^iconsole\+/i];
+// The Grupetto app on a Peloton tablet speaks FTMS too, but a tablet has no console sleep to protect.
+const GRUPETTO_NAME = /^grupetto/i;
+const FTMS_NAME_PATTERNS = [/^iconsole\+/i, GRUPETTO_NAME];
+const FAILED_GUESS_REST_MS = 30000;
+const NOT_A_BIKE_REST_MS = 600000; // e.g. a treadmill; not forever, in case the lookup was just a radio glitch
+
+function isGrupetto(peripheral) {
+  return GRUPETTO_NAME.test(peripheral?.advertisement?.localName || '');
+}
 
 export function matchesFtmsName(peripheral) {
   const name = peripheral?.advertisement?.localName || '';
@@ -25,11 +34,6 @@ export function createFtmsFilter(address) {
   return address
     ? createAddressFilter(address)
     : peripheral => advertisesFtms(peripheral) || matchesFtmsName(peripheral);
-}
-
-function advertisesFtms(peripheral) {
-  const uuids = peripheral?.advertisement?.serviceUuids || [];
-  return uuids.some(uuid => String(uuid).toLowerCase() === FTMS_SERVICE_UUID);
 }
 
 // Consoles stay awake while connected. After an idle release we hold off reconnecting
@@ -71,6 +75,7 @@ export class FtmsBikeClient extends EventEmitter {
    * @param {object} [options]
    * @param {object} [options.peripheral] - peripheral autodetect already matched
    * @param {number} [options.idleTimeoutMs] - release the bike after this long without power/cadence (0 disables)
+   * @param {number} [options.unriddenReleaseMs] - autodetect guessed this bike: release it if nobody pedals within this time (0 disables)
    * @param {number} [options.consoleSleepMs] - how long the console stays awake on its own once released
    * @param {number} [options.consoleQuietMs] - no advertisements for this long = console asleep
    * @param {number} [options.fieldStaleMs] - expire omitted power/cadence/heart-rate fields after this long
@@ -82,6 +87,7 @@ export class FtmsBikeClient extends EventEmitter {
     const {
       peripheral = null,
       idleTimeoutMs = 0,
+      unriddenReleaseMs = 0,
       consoleSleepMs = 0,
       consoleQuietMs = 30000,
       fieldStaleMs = 5000,
@@ -93,6 +99,7 @@ export class FtmsBikeClient extends EventEmitter {
     this.filter = filter;
     this.preDiscoveredPeripheral = peripheral;
     this.idleTimeoutMs = idleTimeoutMs;
+    this.unriddenReleaseMs = unriddenReleaseMs;
     this.consoleSleepMs = consoleSleepMs;
     this.consoleQuietMs = consoleQuietMs;
     this.fieldStaleMs = fieldStaleMs;
@@ -145,6 +152,9 @@ export class FtmsBikeClient extends EventEmitter {
     try {
       await Promise.race([this.establish(attempt), cancelled]);
     } catch (error) {
+      if (this.unriddenReleaseMs > 0 && this.peripheral) {
+        restMachine(this.peripheral, FAILED_GUESS_REST_MS); // Give other bikes a turn before trying it again.
+      }
       await this.cleanupFailedConnect();
       throw error;
     }
@@ -233,6 +243,9 @@ export class FtmsBikeClient extends EventEmitter {
     this.throwIfCancelled(attempt);
     const [indoorBikeData] = characteristics || [];
     if (!indoorBikeData) {
+      if (this.unriddenReleaseMs > 0 || isGrupetto(peripheral)) {
+        restMachine(peripheral, NOT_A_BIKE_REST_MS);
+      }
       throw new Error('FTMS Indoor Bike Data characteristic not found');
     }
     this.indoorBikeData = indoorBikeData;
@@ -240,6 +253,9 @@ export class FtmsBikeClient extends EventEmitter {
     await this.indoorBikeData.subscribeAsync();
     this.throwIfCancelled(attempt);
 
+    if (isGrupetto(peripheral)) {
+      this.idleTimeoutMs = 0;
+    }
     this.lastActive = monotonicMs();
     this.lastStatsAt = null;
     this.state = 'connected';
@@ -249,10 +265,11 @@ export class FtmsBikeClient extends EventEmitter {
 
   startIdleWatch() {
     this.stopIdleWatch();
-    if (!(this.idleTimeoutMs > 0)) {
+    const limits = [this.idleTimeoutMs, this.unriddenReleaseMs].filter(ms => ms > 0);
+    if (!limits.length) {
       return;
     }
-    const intervalMs = Math.max(10, Math.min(1000, this.idleTimeoutMs / 4));
+    const intervalMs = Math.max(10, Math.min(1000, Math.min(...limits) / 4));
     this.idleTimer = setInterval(() => this.checkIdle(), intervalMs);
     if (typeof this.idleTimer.unref === 'function') {
       this.idleTimer.unref();
@@ -423,6 +440,16 @@ export class FtmsBikeClient extends EventEmitter {
     const statsFresh = this.lastStatsAt !== null && now - this.lastStatsAt < this.fieldStaleMs;
     if (statsFresh && (this.stats.power > 0 || this.stats.cadence > 0)) {
       this.lastActive = now;
+      if (this.unriddenReleaseMs > 0) {
+        this.unriddenReleaseMs = 0;
+        markRidden(this.peripheral);
+      }
+      return;
+    }
+    if (this.unriddenReleaseMs > 0 && this.state === 'connected' && now - this.lastActive >= this.unriddenReleaseMs) {
+      console.log('[ftms] nobody is pedalling this bike; releasing it and looking for others');
+      restMachine(this.peripheral, Math.max(this.consoleSleepMs, FAILED_GUESS_REST_MS), now);
+      this.disconnect();
       return;
     }
     if (this.idleTimeoutMs > 0 && this.state === 'connected' &&

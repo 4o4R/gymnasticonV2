@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+### Added
+- Autodetect now finds any bike that uses the standard Bluetooth fitness machine service (FTMS), with no `"bike": "ftms"` setting. Bikes recognized by name get a 5-second head start; after that the FTMS bike with the strongest signal is used. If nobody pedals a bike chosen this way within 3 minutes, it is released so it cannot block the rider's own bike. Machines that announce themselves as something other than a bike are skipped, and nothing is guessed when a specific bike is set by address or equipment ID.
+- Peloton Bike and Bike+ work without a cable through the Grupetto app on the Peloton tablet, which autodetect recognizes. Checked against Grupetto's published data format; not yet confirmed on a real bike.
+
+### Fixed
+- A bike whose name had not arrived yet could be mistaken for a Schwinn IC8 when it advertised both speed/cadence and FTMS.
+
 ## [3.5.6] - 2026-12-22
 ### Changed
 - Heart-rate auto mode is now identical on one or two Bluetooth adapters: no BLE Heart Rate service and no BLE heart-rate scan unless configured. Console heart rate (Keiser/FTMS chest strap) still reaches ANT+ automatically. Two-adapter users who relied on the automatic BLE strap/watch relay should set `"heartRateEnabled": true` or `"heartRateDevice": "<name>"`. This prevents a 0 bpm BLE HR sensor (issue #21 on two-adapter setups), duplicate ANT+ HR sensors when a watch already broadcasts, and the bridge taking a strap's Bluetooth connection.

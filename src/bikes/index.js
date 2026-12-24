@@ -10,15 +10,33 @@ import {BotBikeClient} from './bot.js'; // Simulation/bot mode profile.
 import {createNameFilter, createAddressFilter} from '../util/ble-scan.js'; // BLE scanning utilities.
 import {Ic8BikeClient} from './ic8.js'; // Schwinn IC8 / Bowflex C6 profile.
 import {FtmsBikeClient, matchesFtmsName, createFtmsFilter, isIdleRestPending} from './ftms.js'; // Generic spec-compliant FTMS profile (e.g. iConsole+).
+import {UnnamedBikeFinder, isResting, isRidden, mayBeIndoorBike} from './ftms-discovery.js'; // Finds standard bikes we don't know by name.
 
 const NAME_MATCHERS = { // Heuristics used during autodetect to match advertising names.
   flywheel: createNameFilter(FLYWHEEL_LOCALNAME), // Flywheel bikes advertise a fixed prefix.
   ic4: matchesIc4OrSchwinn290, // Schwinn IC4 advertises "IC Bike" but Schwinn 290 variants reuse the same FTMS payloads.
   ic5: matchesIc5Name, // LifeFitness IC5 patterns.
-  ftms: matchesFtmsName, // Must precede ic8, whose matcher also recognizes FTMS advertisers.
-  ic8: Ic8BikeClient.matchesAdvertisement, // Narrow Schwinn IC8 / Bowflex C6 name or CSC+FTMS signature.
+  ftms: p => !isResting(p) && (matchesFtmsName(p) || isRidden(p)), // A bike ridden earlier reconnects without the head start.
+  // A nameless CSC+FTMS advert may just be missing its name so far, so classifyUnnamedBike() handles those.
+  ic8: p => Boolean(p?.advertisement?.localName) && Ic8BikeClient.matchesAdvertisement(p),
   keiser: matchesKeiserName, // Keiser M series broadcasts names that start with "M3".
 };
+
+const UNRIDDEN_RELEASE_MS = 180000; // Let go of a guessed bike nobody pedals, so it can't block the rider's own.
+
+// Riders who pinned a specific bike never want us to pick a different one.
+const PINNED_BIKE_OPTIONS = ['flywheelAddress', 'keiserAddress', 'keiserEquipmentId', 'ic4Address', 'ic5Address', 'ic8Address'];
+
+function classifyUnnamedBike(options) {
+  const acceptFtms = !PINNED_BIKE_OPTIONS.some(key => options[key] !== undefined && options[key] !== null);
+  const isFtmsBike = createFtmsFilter(options.ftmsAddress);
+  return peripheral => {
+    if (!peripheral?.advertisement?.localName && Ic8BikeClient.matchesAdvertisement(peripheral)) {
+      return 'ic8';
+    }
+    return acceptFtms && isFtmsBike(peripheral) && mayBeIndoorBike(peripheral) ? 'ftms' : null;
+  };
+}
 
 function createFlywheelBikeClient(options, noble, peripheral) { // Factory for Flywheel bikes using optional MAC filter override.
   const filter = options.flywheelAddress
@@ -54,11 +72,12 @@ function createIc8BikeClient(options, noble, peripheral) { // Factory for Schwin
   }); // Construct the dedicated IC8 client with the shared noble instance.
 }
 
-function createFtmsBikeClient(options, noble, peripheral) { // Factory for generic FTMS bikes, optionally pinned to a MAC address.
+function createFtmsBikeClient(options, noble, peripheral, {guessed = false} = {}) { // Factory for generic FTMS bikes, optionally pinned to a MAC address.
   return new FtmsBikeClient(noble, createFtmsFilter(options.ftmsAddress), {
     peripheral,
     idleTimeoutMs: (options.ftmsIdleTimeout ?? 0) * 1000,
     consoleSleepMs: (options.ftmsConsoleSleep ?? 0) * 1000,
+    unriddenReleaseMs: guessed ? UNRIDDEN_RELEASE_MS : 0,
     scanCoordinator: options.scanCoordinator,
   });
 }
@@ -168,7 +187,7 @@ async function autodetectBikeClient(options, noble) { // Attempt to identify the
     return createFtmsBikeClient(options, noble);
   }
 
-  const detector = new BikeAutoDetector(noble, NAME_MATCHERS); // Reuse the shared detector so matcher updates live in one place.
+  const detector = new BikeAutoDetector(noble, NAME_MATCHERS, new UnnamedBikeFinder(classifyUnnamedBike(options))); // Reuse the shared detector so matcher updates live in one place.
   const configuredTimeout = Number(options.bikeConnectTimeout);
   const scanTimeoutMs = Number.isFinite(configuredTimeout) && configuredTimeout > 0
     ? configuredTimeout * 1000
@@ -202,7 +221,7 @@ async function autodetectBikeClient(options, noble) { // Attempt to identify the
       const advertName = match.peripheral?.advertisement?.localName;
       const addr = match.peripheral?.address;
       console.log(`[gym-cli] Autodetect matched ${match.type} (name=${advertName ?? 'unknown'} address=${addr ?? 'unknown'})`);
-      return factory(options, noble, match.peripheral);
+      return factory(options, noble, match.peripheral, {guessed: match.guessed});
     }
   }
 
@@ -225,7 +244,7 @@ async function autodetectBikeClient(options, noble) { // Attempt to identify the
   if (seenCount === 0) {
     logDiscovery('[gym-cli]   • The radio saw no advertisements at all. This is a radio/scan issue, not a detection issue — a fixed bike type would see the same. Verify the radio works: run "sudo timeout 10 hcitool lescan"; if it lists nothing, restart Bluetooth (sudo systemctl restart bluetooth) or reset the adapter (sudo hciconfig hci0 down && sudo hciconfig hci0 up). Also confirm the bike is powered on, pedaled once, and not connected to a phone/watch/tablet.');
   } else {
-    logDiscovery('[gym-cli]   • Devices were seen, but none matched a supported bike profile. If your bike advertises under an unexpected name, set "bike" to its type in /etc/gymnasticon.json.');
+    logDiscovery('[gym-cli]   • Devices were seen, but none of them is a supported bike. Pedal to wake the bike, and close any phone or tablet app that is already connected to it.');
   }
   logDiscovery(`[gym-cli] Autodetect falling back to default bike: ${fallback}`);
   return fallbackFactory(options, noble);

@@ -14,9 +14,11 @@ export class BikeAutoDetector {
   /**
    * @param {Noble} noble - shared noble instance used for scanning.
    * @param {Object<string,function>} matchers - map of bike type => predicate.
+   * @param {UnnamedBikeFinder} [finder] - offers a bike when no matcher claims one.
    */
-  constructor(noble, matchers = {}) {
+  constructor(noble, matchers = {}, finder = null) {
     this.noble = noble;
+    this.finder = finder;
     // Store the matcher table so the detector can stay in sync with the bike
     // factories defined in src/bikes/index.js.
     this.matchers = {...matchers};
@@ -52,13 +54,18 @@ export class BikeAutoDetector {
    * Scan for a bike advertisement and classify it using the matcher map.
    * @param {string[]|null} serviceUuids - pass-through to noble.scan for FTMS/NUS filters.
    * @param {object} options - scan() options such as {allowDuplicates, active}.
-   * @returns {Promise<{type: string, peripheral: Peripheral}|null>}
+   * @returns {Promise<{type: string, peripheral: Peripheral, guessed: boolean|undefined}|null>}
    */
   async detectBike(serviceUuids = null, options = {allowDuplicates: true, active: true}) {
-    const peripheral = await scan(this.noble, serviceUuids, this.filter, options);
-    if (!peripheral) {
-      return null;
-    }
-    return this.identify(peripheral);
+    const filter = (peripheral) => {
+      if (this.filter(peripheral)) {
+        return true;
+      }
+      this.finder?.observe(peripheral);
+      return Boolean(this.finder?.ready());
+    };
+    const peripheral = await scan(this.noble, serviceUuids, filter, options);
+    // The scan can end on an unrelated advertisement once the finder is ready.
+    return (peripheral && this.identify(peripheral)) || this.finder?.pick() || null;
   }
 }

@@ -13,6 +13,7 @@ import '../src/test/bikes/autodetect.js';
 import '../src/test/bikes/bot.js';
 import '../src/test/bikes/flywheel.js';
 import '../src/test/bikes/ftms.js';
+import '../src/test/bikes/ftms-discovery.js';
 import '../src/test/bikes/ftms-indoor-bike.js';
 import '../src/test/bikes/ic4.js';
 import '../src/test/bikes/ic5.js';
