@@ -10,9 +10,52 @@
 
 Gymnasticon runs on a small Raspberry Pi computer next to your bike. It reads power, cadence and speed from the bike and sends them out as standard Bluetooth and ANT+ sensors, the same kind a power meter uses. Your apps, watch and bike computer pair with it like any other sensor.
 
-It works with Zwift, TrainerRoad, Rouvy, FulGaz, mPaceline, Garmin watches and bike computers, Wahoo ELEMNT computers, and anything else that pairs with standard cycling sensors.
+It works with Zwift, TrainerRoad, Rouvy, FulGaz, mPaceline, Apple Watch, Garmin watches and bike computers, Wahoo ELEMNT computers, and anything else that pairs with standard cycling sensors. Rides can reach Strava too. See [Works with](#works-with) for watches, bike computers and accessories.
 
 ![Bike → Raspberry Pi running Gymnasticon → apps and devices](docs/diagram.png)
+
+## Works with
+
+If a device or app can pair with a standard Bluetooth or ANT+ cycling power meter or speed/cadence sensor, it should work with Gymnasticon. We haven't tested every model below; the lists follow each maker's published sensor support. If yours works, or doesn't, please [open an issue](https://github.com/4o4R/gymnasticonV2/issues) and tell us.
+
+### Watches
+
+| Watch | See bike power and cadence on the watch | Send the watch's heart rate through Gymnasticon |
+| --- | --- | --- |
+| **Apple Watch** (watchOS 10 or later) | Yes, over Bluetooth, in cycling workouts | Use an iPhone app; see [Heart rate](#heart-rate) |
+| **Garmin** Fenix, Epix, Forerunner and others | Yes, over ANT+ or Bluetooth on models that support power meters | Yes, on models that can broadcast over Bluetooth |
+| **COROS** Pace, Apex, Vertix, Nomad | Yes; many current models are Bluetooth only | Yes, but not while the watch is paired with other sensors |
+| **Polar** Vantage, Grit X, Pacer and others | Yes, on models that support cycling power sensors | On models that can share heart rate over Bluetooth |
+| **Suunto** Race, Vertical | Yes; pair it as a power pod | On models that can share heart rate over Bluetooth |
+| **Amazfit** Balance, Cheetah, T-Rex | On some models, through a mini app from the Zepp app | On models that can share heart rate over Bluetooth |
+| **Samsung Galaxy Watch** | Not on the watch; pair with Samsung Health on the phone instead | Needs an app that broadcasts heart rate |
+| **Google Pixel Watch**, **Fitbit Charge 6** | No built-in way that we know of | May work: Pixel Watch 2 or later and Charge 6 can share heart rate, but may ask for a PIN or secure pairing |
+| **WHOOP** band | No screen | Yes; turn on **Broadcast Heart Rate** in the WHOOP app |
+
+To send heart rate through Gymnasticon, set `"heartRateEnabled": true`. You don't need this if your app or fan already gets heart rate straight from the watch.
+
+**Pairing an Apple Watch:** start pedalling, then on the watch open **Settings → Bluetooth** and choose **GymnasticonV2** under **Health Devices**. After that it connects by itself when you start a cycling workout, and power and cadence appear in the workout. No ANT+ stick is needed, but the watch uses one Bluetooth connection, so see [Connecting two apps or devices at once](#connecting-two-apps-or-devices-at-once) if you also ride with Zwift.
+
+### Bike computers and accessories
+
+| Device | How it connects |
+| --- | --- |
+| Garmin Edge, Wahoo ELEMNT, Hammerhead Karoo | ANT+ (with a USB stick in the Pi) or Bluetooth |
+| Wahoo KICKR HEADWIND fan | ANT+, or straight to your watch's heart rate; see [the setup below](#garmin-watch--wahoo-kickr-headwind) |
+| Bluetooth heart-rate straps and armbands, such as Wahoo TICKR, Polar H10 or Garmin HRM-Dual | Gymnasticon can pass their heart rate on to your apps |
+| Bluetooth speed and cadence sensors | Can fill in speed or cadence when your bike doesn't report it; see [Settings](#settings) |
+
+### Strava
+
+Gymnasticon doesn't upload to Strava itself. Record the ride in something that does:
+
+- **A training app or bike computer:** connect Zwift, TrainerRoad, Rouvy, Garmin Connect, Wahoo or COROS to your Strava account, and rides with power and cadence upload when you finish.
+- **Apple Watch:** record the ride in Apple's Workout app, then import it in the Strava phone app within 30 days. Power and cadence come across too (needs iOS 17, watchOS 10 and a current Strava app).
+- **The Strava phone app on its own:** it pairs with Bluetooth heart-rate monitors only, not power or cadence. Strava suggests recording those with the Wahoo Fitness app, which can upload to Strava.
+
+### Not supported yet
+
+These could be added, but aren't there today: uploading straight to Strava, receiving heart rate over ANT+, and appearing as a Bluetooth smart trainer (FTMS) for apps that only accept trainers. If one matters to you, [open an issue](https://github.com/4o4R/gymnasticonV2/issues), or send a pull request. Apple GymKit's tap-to-pair is only for certified gym equipment, so we don't expect to support it.
 
 ## What you need
 
@@ -281,7 +324,7 @@ More guides: [Windows development setup](docs/windows-dev-setup.md) · [Build a 
 
 Gymnasticon V2 builds on the original [ptx2/gymnasticon](https://github.com/ptx2/gymnasticon) project and the research at [ptx2.net](https://ptx2.net/posts/unbricking-a-bike-with-a-raspberry-pi/). This version adds ready-made images for current Raspberry Pis, more bikes, ANT+ output and sturdier Bluetooth handling.
 
-Gymnasticon is not affiliated with Zwift, Peloton, Garmin, Wahoo, Apple, or any of the bike makers listed here.
+Gymnasticon is not affiliated with Zwift, Strava, Peloton, Garmin, Wahoo, Apple, or any of the other companies or bike makers listed here.
 
 ## License
 
