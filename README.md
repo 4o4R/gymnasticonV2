@@ -32,7 +32,7 @@ If a device or app can pair with a standard Bluetooth or ANT+ cycling power mete
 | **Google Pixel Watch**, **Fitbit Charge 6** | No built-in way that we know of | May work: Pixel Watch 2 or later and Charge 6 can share heart rate, but may ask for a PIN or secure pairing |
 | **WHOOP** band | No screen | Yes; turn on **Broadcast Heart Rate** in the WHOOP app |
 
-To send heart rate through Gymnasticon, set `"heartRateEnabled": true`. You don't need this if your app or fan already gets heart rate straight from the watch.
+To send heart rate through Gymnasticon, set `"heartRateEnabled": true`. [Go here to see how to edit your settings](#settings). You don't need this if your app or fan already gets heart rate straight from the watch.
 
 **Pairing an Apple Watch:** start pedalling, then on the watch open **Settings → Bluetooth** and choose **GymnasticonV2** under **Health Devices**. After that it connects by itself when you start a cycling workout, and power and cadence appear in the workout. No ANT+ stick is needed, but the watch uses one Bluetooth connection, so see [Connecting two apps or devices at once](#connecting-two-apps-or-devices-at-once) if you also ride with Zwift.
 
