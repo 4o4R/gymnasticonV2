@@ -55,7 +55,13 @@ Gymnasticon doesn't upload to Strava itself. Record the ride in something that d
 
 ### Not supported yet
 
-These could be added, but aren't there today: uploading straight to Strava, receiving heart rate over ANT+, and appearing as a Bluetooth smart trainer (FTMS) for apps that only accept trainers. If one matters to you, [open an issue](https://github.com/4o4R/gymnasticonV2/issues), or send a pull request. Apple GymKit's tap-to-pair is only for certified gym equipment, so we don't expect to support it.
+These could be added, but aren't there today:
+
+- **Uploading straight to Strava.** Use one of the [routes above](#strava) instead.
+- **Receiving heart rate over ANT+.** Bluetooth heart-rate straps already work, and so does heart rate from some bike consoles. Gymnasticon can also send heart rate out over ANT+.
+- **Appearing as a smart trainer over Bluetooth (FTMS)**, for apps that only accept trainers. With an ANT+ stick, Gymnasticon already appears as an ANT+ smart trainer (FE-C). It sends your numbers but can't change the bike's resistance.
+
+If one matters to you, [open an issue](https://github.com/4o4R/gymnasticonV2/issues), or send a pull request. Apple GymKit's tap-to-pair is only for certified gym equipment, so we don't expect to support it. An Apple Watch can still show power and cadence by [pairing over Bluetooth](#watches).
 
 ## What you need
 
@@ -78,21 +84,19 @@ These could be added, but aren't there today: uploading straight to Strava, rece
 | Schwinn IC4 | Yes | |
 | Schwinn IC8, Bowflex C6 | Yes | Uses the bike's own power reading when it has one, otherwise estimates power from cadence and resistance. |
 | Flywheel Home Bike | Yes | |
-| Peloton Bike | Yes, when the cable is plugged in | Needs a USB cable setup; see the [original Gymnasticon project](https://github.com/ptx2/gymnasticon). |
+| Peloton Bike | Yes, when the adapter cable is plugged into the Pi | Needs a special cable; see [Peloton notes](#peloton-cable). Bike+ is not confirmed to work. |
 | Bikes with an iConsole+ console, such as the Abilica SP900 | Yes | |
 | Life Fitness IC5 | Yes | Sends power only if the console provides it. Not yet confirmed on a real bike. |
 | Schwinn 290 recumbent | Yes | Not yet confirmed on a real bike. |
 | Other bikes that use the Bluetooth fitness machine standard (FTMS) | No, set `"bike": "ftms"` | Many newer bikes use this standard. Add `ftmsAddress` if more than one is nearby. |
 
-<details>
-<summary>Good to know about specific bikes</summary>
+### Good to know about specific bikes
 
 - **Keiser:** if several Keiser bikes are nearby, choose yours with `keiserEquipmentId` (the ID shown on the console). Consoles all start with ID 0, so give each one its own ID.
 - **Keiser:** speed is worked out from distance, which the console only updates every 0.1 km or 0.1 mile, so it is an average. Gear, calories and ride time appear in the log but are not sent to apps.
+- <a id="peloton-cable"></a>**Peloton:** the bike sends its power and cadence to its tablet through a wire, not over Bluetooth, so the Pi has to connect to that wire. This takes a USB-to-serial (RS232) adapter and 3.5 mm cables with some custom wiring; an ordinary USB cable won't work. See the [parts and wiring instructions](https://github.com/ptx2/gymnasticon/pull/12#issuecomment-696345309) from the original project.
 - **FTMS and iConsole+ bikes:** after 10 minutes without pedalling, Gymnasticon lets go of the bike so its console can sleep, and reconnects when you ride again.
 - **Untested bikes (IC5, Schwinn 290):** if you own one, a log from a ride helps us confirm support. Please open an issue.
-
-</details>
 
 ## Set up with a ready-made image
 
