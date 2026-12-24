@@ -6,13 +6,14 @@ usage() {
 Usage: scripts/create-release-from-image.sh <tag> <asset-directory> [--draft]
 
 Creates a GitHub release, or updates an existing one, with both Raspberry Pi
-images and their SHA256 checksum files.
+images.
 
-The asset directory must contain files produced by build-release-images.sh:
+The asset directory must contain the images produced by build-release-images.sh:
   Gymnasticon-modern-<tag>.img.xz
-  Gymnasticon-modern-<tag>.img.xz.sha256
   Gymnasticon-legacy-<tag>.img.xz
-  Gymnasticon-legacy-<tag>.img.xz.sha256
+
+If matching .sha256 files are present in the asset directory, they are verified
+locally before upload and are not attached to the GitHub release.
 EOF
 }
 
@@ -65,17 +66,19 @@ for variant in modern legacy; do
   image_name="Gymnasticon-${variant}-${tag}.img.xz"
   checksum_name="${image_name}.sha256"
 
-  if [[ ! -f "${asset_dir}/${image_name}" || ! -f "${asset_dir}/${checksum_name}" ]]; then
-    echo "Missing ${variant} release image or checksum in ${asset_dir}." >&2
+  if [[ ! -f "${asset_dir}/${image_name}" ]]; then
+    echo "Missing ${variant} release image in ${asset_dir}." >&2
     exit 1
   fi
 
-  if ! (cd "${asset_dir}" && sha256sum --check --status "${checksum_name}"); then
-    echo "Checksum verification failed for ${image_name}." >&2
-    exit 1
+  if [[ -f "${asset_dir}/${checksum_name}" ]]; then
+    if ! (cd "${asset_dir}" && sha256sum --check --status "${checksum_name}"); then
+      echo "Checksum verification failed for ${image_name}." >&2
+      exit 1
+    fi
   fi
 
-  assets+=("${asset_dir}/${image_name}" "${asset_dir}/${checksum_name}")
+  assets+=("${asset_dir}/${image_name}")
 done
 
 if gh release view "${tag}" --repo "${repo_slug}" >/dev/null 2>&1; then

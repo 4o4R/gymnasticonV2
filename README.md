@@ -37,13 +37,12 @@ Flash a microSD card, plug it into your Pi, power it on, and start pedaling. No 
 That's it. Next time you ride, just hop on and pedal—Gymnasticon reconnects automatically.
 
 <details>
-<summary>Optional: Wi-Fi, SSH, and download checksums</summary>
+<summary>Optional: Wi-Fi and SSH</summary>
 
 You don't need Wi-Fi or SSH to ride. Only set these up if you want to log into the Pi over your network:
 
 - **Wi-Fi:** Open the `bootfs` partition on the microSD card, copy `gymnasticon-wifi.env.example` to `gymnasticon-wifi.env`, and fill in your country code, network name, and password.
 - **SSH:** Images ship with SSH disabled and no default password. Copy `gymnasticon-ssh.env.example` to `gymnasticon-ssh.env` on `bootfs`, set `SSH_ENABLE=1`, and add either `SSH_AUTHORIZED_KEY` or `SSH_PASSWORD`.
-- **Verify download:** Each release includes a `.sha256` file. In the same folder, run `sha256sum -c Gymnasticon-*-*.img.xz.sha256` (Linux) or `shasum -a 256 -c Gymnasticon-*-*.img.xz.sha256` (macOS).
 
 </details>
 
